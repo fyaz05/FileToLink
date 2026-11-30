@@ -11,6 +11,7 @@ venv/
 VPS.md
 PLAN.md
 log.text
+source.tar.gz
 .vscode/
 **/__pycache__/
 Thunder/logs/

@@ -1,9 +1,7 @@
 """Environment configuration, validated at import."""
 
-from dotenv import load_dotenv
 from typing import Optional, Set
 from Thunder.utils.config_values import (
-    CONFIG_FILE,
     ConfigError,
     CORRECTIONS,
     PROBLEMS,
@@ -11,6 +9,7 @@ from Thunder.utils.config_values import (
     int_env,
     int_set_env,
     is_valid_host,
+    load_config_env,
     mongo_uri_problem,
     normalise_host,
     str_env,
@@ -22,8 +21,7 @@ from Thunder.utils.public_host import (
     resolve_public_host,
 )
 
-_config_path = CONFIG_FILE
-load_dotenv(_config_path)
+load_config_env()
 
 
 class Var:

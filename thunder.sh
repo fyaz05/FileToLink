@@ -22,5 +22,24 @@ fi
 cd "$HERE" || exit 1
 export PYTHONUNBUFFERED=1
 
-"$PYTHON" update.py || echo "update skipped or failed; starting with current code"
+update_enabled="${SELF_UPDATE_ENABLED:-1}"
+update_enabled="${update_enabled#"${update_enabled%%[![:space:]]*}"}"
+update_enabled="${update_enabled%"${update_enabled##*[![:space:]]}"}"
+while [[ "$update_enabled" == [\"\']* ]]; do update_enabled="${update_enabled#?}"; done
+while [[ "$update_enabled" == *[\"\'] ]]; do update_enabled="${update_enabled%?}"; done
+case "${update_enabled:-1}" in
+    1|[Tt]|[Tt][Rr][Uu][Ee]|[Yy]|[Yy][Ee][Ss]|[Oo][Nn]|[Ee][Nn][Aa][Bb][Ll][Ee][Dd]) ;;
+    *) update_enabled=0 ;;
+esac
+if [ "$update_enabled" != "0" ] && [ -e .git ]; then
+    "$PYTHON" update.py
+    update_status=$?
+    if [ "$update_status" -eq 2 ]; then
+        echo "update aborted after dependency changes; repair the environment before restarting" >&2
+        exit "$update_status"
+    fi
+    if [ "$update_status" -ne 0 ]; then
+        echo "update skipped or failed; starting with current code"
+    fi
+fi
 exec "$PYTHON" -m Thunder "$@"

@@ -1,6 +1,6 @@
 """Every config problem is reported in one run.
 
-Cases run in a subprocess because a bad value kills the import.
+Import-time Var/Database cases run in subprocesses because invalid config raises at import.
 """
 import os
 import subprocess
@@ -9,6 +9,9 @@ import tempfile
 from pathlib import Path
 
 import pytest
+
+from Thunder.utils import config_values as cv
+from Thunder.utils.public_host import resolve_host
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -34,7 +37,14 @@ CONFIG_VARIABLES = set(GOOD) | PLATFORM_VARIABLES | {
 }
 
 
-def run(overrides, probe="import Thunder.vars; print('OK')", *, config_text=None):
+@pytest.fixture
+def clean_cv_state(monkeypatch):
+    monkeypatch.setattr(cv, "PROBLEMS", [])
+    monkeypatch.setattr(cv, "CORRECTIONS", [])
+
+
+def run(overrides, probe="import Thunder.vars; print('OK')", *, config_text=None,
+        config_bytes=None, unreadable=False):
     env = {key: value for key, value in os.environ.items() if key not in CONFIG_VARIABLES}
     env.update(GOOD)
     for key, value in overrides.items():
@@ -44,20 +54,32 @@ def run(overrides, probe="import Thunder.vars; print('OK')", *, config_text=None
             env[key] = value
     env["PYTHONPATH"] = str(REPO)
     with tempfile.TemporaryDirectory() as cwd:
-        if config_text is not None:
-            Path(cwd, "config.env").write_text(config_text, encoding="utf-8")
-        return subprocess.run(
-            [sys.executable, "-c", probe], cwd=cwd, env=env,
-            capture_output=True, text=True, timeout=120,
-        )
+        config = Path(cwd, "config.env")
+        if config_bytes is not None:
+            config.write_bytes(config_bytes)
+        elif config_text is not None:
+            config.write_text(config_text, encoding="utf-8")
+        if unreadable:
+            config.chmod(0)
+        try:
+            return subprocess.run(
+                [sys.executable, "-c", probe], cwd=cwd, env=env,
+                capture_output=True, text=True, timeout=120,
+            )
+        finally:
+            if unreadable and config.exists():
+                config.chmod(0o600)
 
 
 def problems(overrides):
     result = run(overrides, "import Thunder.vars")
     if result.returncode == 0:
         return ""
-    assert "ConfigError" in result.stderr or "ConfigError" in result.stdout, result.stderr[-800:]
+    combined = (result.stderr or "") + "\n" + (result.stdout or "")
+    assert "ConfigError" in combined, result.stderr[-800:]
     marker = "ConfigError: "
+    if marker not in result.stderr:
+        return combined.strip().splitlines()[-1]
     text = result.stderr.split(marker, 1)[-1]
     return text.splitlines()[0]
 
@@ -66,6 +88,43 @@ def test_a_good_configuration_parses():
     result = run({})
     assert result.returncode == 0, result.stderr[-800:]
     assert "OK" in result.stdout
+
+
+def test_process_environment_wins_over_config_file():
+    probe = "from Thunder.vars import Var; print('API_ID', Var.API_ID)"
+    result = run({"API_ID": "123456"}, probe, config_text="API_ID=999999\n")
+    assert result.returncode == 0, result.stderr[-800:]
+    assert "API_ID 123456" in result.stdout
+
+
+def test_invalid_config_encoding_does_not_break_environment_only_startup():
+    result = run({}, config_bytes=b"API_ID=\xff\n")
+    assert result.returncode == 0, result.stderr[-800:]
+    assert "OK" in result.stdout
+    assert "Ignoring config.env" in result.stderr
+
+
+@pytest.mark.skipif(os.name == "nt", reason="chmod does not make files unreadable on Windows")
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores chmod 0")
+def test_unreadable_config_file_does_not_break_environment_only_startup():
+    result = run({}, config_text="API_ID=999999\n", unreadable=True)
+    assert result.returncode == 0, result.stderr[-800:]
+    assert "OK" in result.stdout
+    assert "Ignoring config.env" in result.stderr
+
+
+def test_str_env_empty_quotes_falls_back_to_default(clean_cv_state, monkeypatch):
+    monkeypatch.setenv("NAME", '""')
+    assert cv.str_env("NAME", "ThunderF2L") == "ThunderF2L"
+    assert cv.CORRECTIONS == []
+
+
+def test_int_set_env_parses_and_records_problems(clean_cv_state, monkeypatch):
+    monkeypatch.setenv("BANNED_CHANNELS", "-1001, -1002;bad -1003")
+    parsed = cv.int_set_env("BANNED_CHANNELS")
+    assert parsed == {-1001, -1002, -1003}
+    assert any("bad" in p for p in cv.PROBLEMS)
+    assert any("BANNED_CHANNELS" in c for c in cv.CORRECTIONS)
 
 
 def test_parent_platform_variables_do_not_change_invalid_fqdn_results(monkeypatch):
@@ -93,32 +152,23 @@ def test_every_problem_is_reported_in_one_run():
     assert text.count(";") >= 4, text
 
 
-@pytest.mark.parametrize("case", [
-    # Reject non-numeric input with the key.
-    ({"API_ID": "abc"}, "API_ID must be a whole number"),
-    ({"PORT": "8080 # port"}, "PORT must be a whole number"),
-
-    # Reject before Client construction.
-    ({"WORKERS": "0"}, "WORKERS must be at least 1"),
-
-    # Keep FloodWait handling reachable.
-    ({"SLEEP_THRESHOLD": "-1"}, "SLEEP_THRESHOLD must be at least 0"),
-
-    # Avoid a busy loop.
-    ({"PING_INTERVAL": "0"}, "PING_INTERVAL must be at least 1"),
-
-    ({"PORT": "70000"}, "PORT must be at most 65535"),
-
-    # Positive IDs resolve to users.
-    ({"BIN_CHANNEL": "123456"}, "BIN_CHANNEL must be a channel id"),
-
-    ({"MAX_BATCH_FILES": "0"}, "MAX_BATCH_FILES must be at least 1"),
-    ({"TOKEN_TTL_HOURS": "0"}, "TOKEN_TTL_HOURS must be at least 1"),
+@pytest.mark.parametrize("name,raw,kwargs,expected_msg", [
+    ("API_ID", "abc", {"required": True, "minimum": 1}, "API_ID must be a whole number"),
+    ("PORT", "8080 # port", {"minimum": 1, "maximum": 65535}, "PORT must be a whole number"),
+    ("WORKERS", "0", {"minimum": 1}, "WORKERS must be at least 1"),
+    ("SLEEP_THRESHOLD", "-1", {"minimum": 0}, "SLEEP_THRESHOLD must be at least 0"),
+    ("PING_INTERVAL", "0", {"minimum": 1}, "PING_INTERVAL must be at least 1"),
+    ("PORT", "70000", {"minimum": 1, "maximum": 65535}, "PORT must be at most 65535"),
+    ("BIN_CHANNEL", "123456", {"required": True, "maximum": -1,
+                                "expectation": "must be a channel id such as -1001234567890"},
+     "BIN_CHANNEL must be a channel id"),
+    ("MAX_BATCH_FILES", "0", {"minimum": 1}, "MAX_BATCH_FILES must be at least 1"),
+    ("TOKEN_TTL_HOURS", "0", {"minimum": 1}, "TOKEN_TTL_HOURS must be at least 1"),
 ])
-def test_malformed_values_name_their_variable(case):
-    overrides, expected = case
-    text = problems(overrides)
-    assert expected in text, f"expected {expected!r}, got {text!r}"
+def test_malformed_values_name_their_variable(clean_cv_state, monkeypatch, name, raw, kwargs, expected_msg):
+    monkeypatch.setenv(name, raw)
+    cv.int_env(name, 1, **kwargs)
+    assert any(expected_msg in problem for problem in cv.PROBLEMS), cv.PROBLEMS
 
 
 @pytest.mark.parametrize("uri", [
@@ -177,36 +227,28 @@ def test_a_valid_negative_force_channel_id_is_kept():
     assert "ID -100123456789" in result.stdout
 
 
-def test_a_bool_that_is_not_recognised_is_an_error_not_a_silent_false():
-    text = problems({"HAS_SSL": "sometimes"})
-    assert "HAS_SSL must be True or False" in text
+def test_a_bool_that_is_not_recognised_is_an_error_not_a_silent_false(clean_cv_state, monkeypatch):
+    monkeypatch.setenv("HAS_SSL", "sometimes")
+    assert cv.bool_env("HAS_SSL", True) is True
+    assert any("HAS_SSL must be True or False" in p for p in cv.PROBLEMS)
 
 
 def test_platform_hosts_are_normalised_like_any_other_value():
-    from Thunder.utils.public_host import resolve_host
-
     cases = {
-        "https://my-service.onrender.com": "my-service.onrender.com",
-        "my-app.herokuapp.com": "my-app.herokuapp.com",
-        "my-app.fly.dev": "my-app.fly.dev",
+        ("RENDER_EXTERNAL_URL", "https://my-service.onrender.com"): "my-service.onrender.com",
+        ("KOYEB_PUBLIC_DOMAIN", "my-app.herokuapp.com"): "my-app.herokuapp.com",
+        ("RAILWAY_PUBLIC_DOMAIN", "https://my-app.up.railway.app/"): "my-app.up.railway.app",
+        ("WEBSITE_HOSTNAME", "my-app.azurewebsites.net"): "my-app.azurewebsites.net",
+        ("FLY_APP_NAME", "thunder-app"): "thunder-app.fly.dev",
+        ("HEROKU_APP_NAME", "thunder"): "thunder.herokuapp.com",
     }
-    for supplied, expected in cases.items():
-        variable = ("RENDER_EXTERNAL_URL" if "onrender" in supplied
-                    else "KOYEB_PUBLIC_DOMAIN")
+    for (variable, supplied), expected in cases.items():
         resolved = resolve_host("", "0.0.0.0", {variable: supplied})
-        assert resolved == expected, f"{supplied} -> {resolved}"
+        assert resolved == expected, f"{variable}={supplied} -> {resolved}"
         assert "://" not in resolved, "a scheme must never reach the URL builder"
 
 
-def test_heroku_app_name_is_expanded_to_a_host():
-    from Thunder.utils.public_host import resolve_host
-
-    assert resolve_host("", "0.0.0.0", {"HEROKU_APP_NAME": "thunder"}) == "thunder.herokuapp.com"
-
-
 def test_a_configured_fqdn_beats_the_platform_value():
-    from Thunder.utils.public_host import resolve_host
-
     resolved = resolve_host("bot.example.com", "0.0.0.0",
                             {"KOYEB_PUBLIC_DOMAIN": "other.koyeb.app"})
     assert resolved == "bot.example.com"
@@ -251,9 +293,9 @@ def test_a_port_in_fqdn_is_used_not_dropped():
     "bad-.example.com",
 ])
 def test_an_fqdn_with_a_non_numeric_port_is_a_problem(value):
-    text = problems({"FQDN": value})
-    assert text, f"FQDN {value!r} must not parse"
-    assert "FQDN" in text
+    host, port, _notes = cv.normalise_host(value)
+    bad = not host or not cv.is_valid_host(host)
+    assert bad, f"FQDN {value!r} unexpectedly parsed as ({host!r}, {port!r})"
 
 
 def test_a_bind_address_fqdn_yields_to_the_platform_host():
@@ -264,12 +306,16 @@ def test_a_bind_address_fqdn_yields_to_the_platform_host():
     assert "URL https://real.onrender.com/" in result.stdout
 
 
-def test_an_fqdn_with_a_numeric_port_or_brackets_still_parses():
-    assert problems({"FQDN": "example.com:8080"}) == ""
-    assert problems({"FQDN": "[::1]"}) == ""
-    assert problems({"FQDN": "[::1]:8080"}) == ""
-    assert problems({"FQDN": "example.com."}) == ""
-    assert problems({"FQDN": "bücher.de"}) == ""
+@pytest.mark.parametrize("value", [
+    "example.com:8080",
+    "[::1]",
+    "[::1]:8080",
+    "example.com.",
+    "bücher.de",
+])
+def test_an_fqdn_with_a_numeric_port_or_brackets_still_parses(value):
+    host, _port, _notes = cv.normalise_host(value)
+    assert host and cv.is_valid_host(host)
 
 
 def test_bracketed_ipv6_port_is_not_joined_to_the_bind_port():

@@ -1,9 +1,12 @@
 """Parse config without importing Thunder; collect all problems with usable defaults."""
 
 import ipaddress
+import logging
 import os
 import re
 from typing import List, Optional, Sequence, Set, Tuple
+
+from dotenv import load_dotenv
 
 PROBLEMS: List[str] = []
 CORRECTIONS: List[str] = []
@@ -19,6 +22,20 @@ _SCHEME = re.compile(r"^(?:https?|ftp)://", re.IGNORECASE)
 _SEPARATORS = re.compile(r"[,\s;]+")
 
 
+def load_config_env() -> bool:
+    """Load the optional local file without replacing process environment values."""
+    try:
+        return load_dotenv(CONFIG_FILE, override=False)
+    except FileNotFoundError:
+        return False
+    except (OSError, UnicodeError) as exc:
+        logging.getLogger(__name__).warning(
+            "Ignoring config.env (%s); using process environment only",
+            type(exc).__name__,
+        )
+        return False
+
+
 class ConfigError(ValueError):
     """Aggregate problems; ValueError keeps update.py probes compatible."""
 
@@ -26,6 +43,27 @@ class ConfigError(ValueError):
         self.problems = list(problems)
         self.corrections = list(corrections)
         super().__init__("; ".join(self.problems))
+
+
+def clean_env_str(raw: Optional[str], default: str = "") -> Tuple[str, bool]:
+    """Strip outer whitespace and quotes; return (value_or_default, changed)."""
+    if raw is None or not raw.strip():
+        return default, False
+    cleaned = raw.strip().strip("\"'")
+    if not cleaned:
+        return default, False
+    return cleaned, cleaned != raw
+
+
+def parse_bool_env(raw: Optional[str], default: bool) -> Tuple[Optional[bool], bool]:
+    """Parse an optional boolean env value; return (parsed_or_none, corrected)."""
+    if raw is None or not raw.strip():
+        return default, False
+    stripped = raw.strip()
+    text = stripped.strip("\"'").lower()
+    if text in _TRUTHY or text in _FALSY:
+        return (text in _TRUTHY), (raw != stripped or stripped.lower() != text)
+    return None, False
 
 
 def int_env(name: str, default: int, *, required: bool = False,
@@ -59,23 +97,18 @@ def int_env(name: str, default: int, *, required: bool = False,
 
 def bool_env(name: str, default: bool) -> bool:
     raw = os.getenv(name)
-    if raw is None or not raw.strip():
+    parsed, corrected = parse_bool_env(raw, default)
+    if parsed is None:
+        PROBLEMS.append(f"{name} must be True or False, not {raw.strip()!r}")
         return default
-    text = raw.strip().strip("\"'").lower()
-    if text in _TRUTHY or text in _FALSY:
-        if raw != raw.strip() or raw.strip().lower() != text:
-            CORRECTIONS.append(name)
-        return text in _TRUTHY
-    PROBLEMS.append(f"{name} must be True or False, not {raw.strip()!r}")
-    return default
+    if corrected:
+        CORRECTIONS.append(name)
+    return parsed
 
 
 def str_env(name: str, default: str = "") -> str:
-    raw = os.getenv(name)
-    if raw is None or not raw.strip():
-        return default
-    cleaned = raw.strip().strip("\"'")
-    if cleaned != raw:
+    cleaned, corrected = clean_env_str(os.getenv(name), default)
+    if corrected:
         CORRECTIONS.append(name)
     return cleaned
 
@@ -197,7 +230,7 @@ def render_config_error(exc: ConfigError, config_found: bool = True) -> str:
     lines = [HEADER]
     path = os.path.abspath(CONFIG_FILE)
     if config_found:
-        lines.append(f"   config.env: {path}")
+        lines.append(f"   config.env: {path} (optional; environment values take precedence)")
     else:
         lines.append("   config.env: NOT FOUND")
         lines.append(f"   Looked in: {path}")

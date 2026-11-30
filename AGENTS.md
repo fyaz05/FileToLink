@@ -13,7 +13,7 @@ python3 update.py
 
 Add `--verbose` to either Python command for full check output.
 
-`update.py` exits `0` when no update applies; nonzero means it tried and failed.
+`update.py` exit codes: `0` (updated or skipped), `1` (aborted safely before changing installed packages), `2` (dependency install/validation failed after dependency changes — `thunder.sh` refuses to start the bot).
 
 ## Structure
 
@@ -50,11 +50,11 @@ Independent checks must stay concurrent. Only the channel check waits for a stor
 
 ## Docker
 
-Runs as uid `10001` without a toolchain. `.dockerignore` excludes env files and tests.
+Local runs use uid `10001` without a toolchain. `.dockerignore` excludes env files and tests.
 
-- Mounted `config.env` must be readable by dedicated uid/gid `10001`, never world-readable. Use `chmod 600` plus `setfacl -m u:10001:r`, or `chgrp 10001` plus `chmod 640`. With shared IDs or rootless/`userns-remap`, use the environment-file alternative or mapped host identity.
-- Do not use `--env-file` with inline comments; mount `config.env`.
-- Self-update is skipped because the image has no `git`.
+- Container and Heroku settings come from process environment/config vars; mounted `config.env` files must be readable by uid `10001` without becoming world-readable (see [README.md](README.md)).
+- Heroku uses its own non-root UID and ignores `PORT`/`EXPOSE`; `/tmp/thunder` holds ephemeral logs and sessions.
+- Self-update defaults off in the image and requires `.git`/Git; rebuild and redeploy to update.
 
 ## Conventions
 
@@ -68,13 +68,11 @@ Runs as uid `10001` without a toolchain. `.dockerignore` excludes env files and 
 ## Testing
 
 ```bash
-PYYAML_FORCE_LIBYAML=0 pip install -r requirements-dev.txt
+pip install -r requirements-dev.txt
 python -m pytest -q
 python -m ruff check .
 ```
 
-PyYAML has no cp315 wheel. On Windows set `$env:PYYAML_FORCE_LIBYAML = "0"` first.
-
-There is intentionally no `uv.lock`; floating requirements let CI catch bad releases. Windows/3.14 without `wzgram`/`warpcrypto` fails environmentally.
+There is intentionally no `uv.lock`; floating requirements let CI catch bad releases. Windows/3.15 without `wzgram`/`warpcrypto` fails environmentally.
 
 Regression tests should fail against the old code. Logs: `Thunder/logs/bot.txt`. Health: `/status`.

@@ -28,6 +28,16 @@ def is_git_ignored(repo: Path, relative: str) -> bool:
     return result.returncode == 0
 
 
+def test_dockerignore_excludes_local_operational_secrets():
+    patterns = {
+        line.strip()
+        for line in (REPO / ".dockerignore").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    }
+    for name in ("VPS.md", "PLAN.md", "log.text", "**/source.tar.gz"):
+        assert name in patterns, f"{name} must not enter the image build context"
+
+
 def test_gitignore_keeps_generated_env_files_out_of_a_self_update_commit():
     tmp = Path(tempfile.mkdtemp(prefix="thunder_gitignore_"))
     try:
@@ -47,6 +57,9 @@ def test_gitignore_keeps_generated_env_files_out_of_a_self_update_commit():
 
         (tmp / "VPS.md").write_text("ssh deploy@example.invalid\n")
         assert is_git_ignored(tmp, "VPS.md"), "VPS.md carries an SSH credential"
+
+        (tmp / "source.tar.gz").write_bytes(b"deployment archive\n")
+        assert is_git_ignored(tmp, "source.tar.gz"), "deployment archives can carry secrets"
 
         (tmp / "venv" / "bin").mkdir(parents=True)
         (tmp / "venv" / "bin" / "python").write_text("")

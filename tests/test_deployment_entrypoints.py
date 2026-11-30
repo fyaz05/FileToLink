@@ -7,6 +7,8 @@ which has no default web process.
 """
 from pathlib import Path
 
+import yaml
+
 REPO = Path(__file__).resolve().parent.parent
 
 
@@ -14,6 +16,11 @@ def test_procfile_declares_the_web_process():
     procfile = (REPO / "Procfile").read_text(encoding="utf-8")
     assert procfile.startswith("web:"), "Heroku's buildpack needs a web process type"
     assert "python -m Thunder" in procfile, "the app's only entry point"
+
+
+def test_heroku_yml_selects_the_container_build():
+    manifest = yaml.safe_load((REPO / "heroku.yml").read_text(encoding="utf-8"))
+    assert manifest["build"]["docker"]["web"] == "Dockerfile"
 
 
 def test_platform_files_consumed_at_deploy_time_still_exist():

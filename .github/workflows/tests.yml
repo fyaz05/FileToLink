@@ -40,10 +40,6 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install
-        # PyYAML has no cp315 wheel; without this it builds its C extension,
-        # which needs MSVC on Windows.
-        env:
-          PYYAML_FORCE_LIBYAML: "0"
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt
@@ -75,7 +71,7 @@ jobs:
         with:
           username: fyaz05
           password: ${{ secrets.DOCKER_TOKEN }}
-      - name: Build and push
+      - name: Build test image
         id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
         with:
@@ -93,18 +89,23 @@ jobs:
         # This runs BEFORE anything is published, so a broken image is never the
         # one tagged latest. Importing the entry point is the strongest check that
         # needs no real credentials -- Thunder.vars validates its configuration at
-        # import, so placeholders stand in for a deployment's own values. That
-        # also means this proves the dependencies and the code, not the config.
+        # import, so placeholders stand in for a deployment's own values. Also
+        # verify flag forwarding through docker-entrypoint.sh -> thunder.sh.
         run: |
-          docker run --rm --entrypoint python \
+          docker run --rm --user 12345:12345 \
             -e API_ID=123456 \
             -e API_HASH=00000000000000000000000000000000 \
             -e BOT_TOKEN=123456:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA \
             -e BIN_CHANNEL=-1001234567890 \
             -e OWNER_ID=1 \
             -e DATABASE_URL=mongodb://localhost:27017/smoke \
-            fyaz05/thunder:test -c \
+            fyaz05/thunder:test python -c \
             "import Thunder, Thunder.__main__, uvloop, warpcrypto, aiohttp; print('ok', Thunder.__version__)"
+          set +e
+          docker run --rm --user 12345:12345 -e PORT=bad fyaz05/thunder:test --check
+          rc=$?
+          set -e
+          test "$rc" -eq 1
       - name: Publish
         # Only reached once the smoke test passed, and only for a push event: a
         # pull request never receives secrets. Rebuilds from the cache the tested

@@ -10,10 +10,12 @@ from Thunder.bot import (
 )
 from Thunder.utils.config_parser import TokenParser
 from Thunder.utils.logger import logger
+from Thunder.utils.messages import MSG_SECONDARY_CLIENT_START_FAILED
 from Thunder.utils.preflight import (
     FAIL, WARN, check_secondary_client, token_bot_id, token_rejected_message,
 )
 from Thunder.vars import Var
+
 
 def _client_active(client) -> bool:
     return bool(getattr(client, "is_initialized", False) or getattr(client, "is_connected", False))
@@ -56,8 +58,9 @@ async def cleanup_clients():
             if _client_active(client):
                 logger.error(f"Client {client_id} remained active after stop retries")
 
+
 async def initialize_clients(report=None):
-    print("╠══════════════════ INITIALIZING CLIENTS ═══════════════════╣")
+    print("╠═══════════════════ INITIALIZING CLIENTS ═══════════════════╣")
     multi_clients[0] = StreamBot
     work_loads[0] = 0
     Var.MULTI_CLIENT = False
@@ -103,7 +106,6 @@ async def initialize_clients(report=None):
             except FloodWait as e:
                 await asyncio.sleep(e.value)
                 await client.start()
-            work_loads[client_id] = 0
             print(f"   ◎ Client ID {client_id} started")
             return client_id, client, None
         except (asyncio.CancelledError, KeyboardInterrupt):
@@ -146,41 +148,63 @@ async def initialize_clients(report=None):
 
     if report is not None:
         started_ids = {client_id for client_id, _client in clients}
+        to_check = []
         for client_id, (key, token) in tokens.items():
             if client_id not in started_ids:
                 error = errors.get(client_id)
                 if isinstance(error, Unauthorized):
                     report.add(FAIL, token_rejected_message(key))
                 else:
-                    report.add(WARN, f"⚠ {key}: could not be started.\n"
-                                       f"  See the log for the reason. Remove the {key}\n"
-                                       f"  line from config.env to stop trying it.")
+                    report.add(WARN, MSG_SECONDARY_CLIENT_START_FAILED.format(key=key))
                 continue
+            to_check.append((client_id, key, token, clients_by_id[client_id]))
 
-            client = clients_by_id[client_id]
+        if to_check:
             try:
-                results = await check_secondary_client(
-                    client, key, Var.BIN_CHANNEL, token_bot_id(token))
-            except asyncio.CancelledError:
-                _remove_routing(client_id)
-                _retain_for_cleanup(client_id, client)
-                raise
-            report.extend(results)
-
-            # Broken clients would 404 their share of requests.
-            if any(status == FAIL for status, _text in results):
-                clients = [pair for pair in clients if pair[0] != client_id]
-                _remove_routing(client_id)
-                try:
-                    await client.stop()
-                except (asyncio.CancelledError, KeyboardInterrupt):
+                outcomes = await asyncio.gather(
+                    *(check_secondary_client(client, key, Var.BIN_CHANNEL, token_bot_id(token))
+                      for _cid, key, token, client in to_check),
+                    return_exceptions=True,
+                )
+            except (asyncio.CancelledError, KeyboardInterrupt):
+                for client_id, _key, _token, client in to_check:
+                    _remove_routing(client_id)
                     _retain_for_cleanup(client_id, client)
-                    raise
-                except Exception as e:
-                    logger.error(f"Error stopping unusable client {client_id}: {e}", exc_info=True)
-                _retain_for_cleanup(client_id, client)
-                if _client_active(client):
-                    raise RuntimeError(f"Unusable client {client_id} remained connected")
+                raise
+
+            cancelled = any(isinstance(outcome, asyncio.CancelledError) for outcome in outcomes)
+            for (client_id, _key, _token, client), outcome in zip(to_check, outcomes):
+                if isinstance(outcome, BaseException):
+                    _remove_routing(client_id)
+                    _retain_for_cleanup(client_id, client)
+            if cancelled:
+                raise asyncio.CancelledError
+
+            first_error = None
+            for (client_id, _key, _token, client), outcome in zip(to_check, outcomes):
+                if isinstance(outcome, BaseException):
+                    if first_error is None:
+                        first_error = outcome
+                    continue
+
+                report.extend(outcome)
+                # Broken clients would 404 their share of requests.
+                if any(status == FAIL for status, _text in outcome):
+                    clients = [pair for pair in clients if pair[0] != client_id]
+                    _remove_routing(client_id)
+                    try:
+                        await client.stop()
+                    except (asyncio.CancelledError, KeyboardInterrupt):
+                        _retain_for_cleanup(client_id, client)
+                        raise
+                    except Exception as e:
+                        logger.error(f"Error stopping unusable client {client_id}: {e}", exc_info=True)
+                    _retain_for_cleanup(client_id, client)
+                    if _client_active(client) and first_error is None:
+                        first_error = RuntimeError(f"Unusable client {client_id} remained connected")
+
+            if first_error is not None:
+                raise first_error
 
     kept = {client_id for client_id, _client in clients}
     for client_id, (key, token) in tokens.items():
@@ -192,7 +216,7 @@ async def initialize_clients(report=None):
 
     Var.MULTI_CLIENT = len(multi_clients) > 1
     if Var.MULTI_CLIENT:
-        print("╠══════════════════════ MULTI-CLIENT ═══════════════════════╣")
+        print("╠═══════════════════════ MULTI-CLIENT ═══════════════════════╣")
         print(f"   ◎ Total Clients: {len(multi_clients)} (Including primary client)")
 
         print("   ▶ Initial workload distribution:")
@@ -200,6 +224,6 @@ async def initialize_clients(report=None):
             print(f"   • Client {client_id}: {load} tasks")
 
     else:
-        print("╠═══════════════════════════════════════════════════════════╣")
+        print("╠════════════════════════════════════════════════════════════╣")
         print("   ▶ No additional clients were initialized")
         print("   ▶ Primary client will handle all requests")

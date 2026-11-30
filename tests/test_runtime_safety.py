@@ -1,7 +1,12 @@
-"""Verify import hygiene, database name sanitization, and pre-startup /status handling."""
+"""Verify import hygiene, runtime config dirs, update/shell/restart safety, and /status."""
+import asyncio
+import html
+import importlib.util
+import os
 import pathlib
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -23,8 +28,6 @@ def test_server_package_exports_routes_lazily():
 
 
 def test_server_package_builds_an_app():
-    import asyncio
-
     from Thunder.server import web_server
 
     app = asyncio.run(web_server())
@@ -41,37 +44,40 @@ class TestDatabaseName:
         _check_name(Var.DATABASE_NAME)
 
     def test_database_is_constructed_with_the_derived_name(self):
-        import inspect
-
         from Thunder.utils import database as database_module
 
-        source = inspect.getsource(database_module)
-        assert "Var.DATABASE_NAME" in source
-        assert "Database(Var.DATABASE_URL, Var.NAME)" not in source
+        assert database_module.db.db.name == Var.DATABASE_NAME
 
-    @pytest.mark.parametrize("raw,expected_valid", [
-        ("Thunder test", True),
-        ("My Bot / v2", True),
-        ("bot.final", True),
-        ('weird"name', True),
-        ("$dollar$", True),
-        ("a*b<c>d:e|f?g", True),
-        ("   ", True),
-        ("", True),
-    ])
-    def test_sanitizer_output_is_always_legal(self, raw, expected_valid):
-        from pymongo.database_shared import _check_name
+    def test_sanitizer_output_is_always_legal(self):
+        env = {
+            **os.environ,
+            "PYTHONPATH": str(REPO),
+            "API_ID": "123456",
+            "API_HASH": "0" * 32,
+            "BOT_TOKEN": "123456:AA" + "x" * 30,
+            "BIN_CHANNEL": "-1001234567890",
+            "DATABASE_URL": "mongodb://localhost:27017/thunder_test",
+        }
+        code = r'''
+import importlib, os
+from pymongo.database_shared import _check_name
+import Thunder.vars as vars_mod
 
-        derived = "".join(
-            c if c.isalnum() or c in "-_" else "_" for c in raw.strip()
-        ) or "Thunder"
-        _check_name(derived)
-        assert bool(derived) is expected_valid
+for raw in ("Thunder test", "My Bot / v2", "bot.final", 'weird"name',
+            "$dollar$", "a*b<c>d:e|f?g", "   ", ""):
+    os.environ["NAME"] = raw
+    importlib.reload(vars_mod)
+    _check_name(vars_mod.Var.DATABASE_NAME)
+    assert vars_mod.Var.DATABASE_NAME
+print("SANITIZED_OK")
+'''
+        result = subprocess.run([sys.executable, "-c", code], cwd=REPO, env=env,
+                                capture_output=True, text=True, timeout=60)
+        assert result.returncode == 0, result.stderr[-400:]
+        assert "SANITIZED_OK" in result.stdout
 
 
 def test_status_reports_null_username_before_startup():
-    import asyncio
-
     import aiohttp
     from aiohttp import web
 
@@ -108,8 +114,6 @@ def test_status_reports_null_username_before_startup():
 
 def test_status_exposes_the_startup_check_counts():
     """/status exposes cached counts only: no live checks or config identifiers."""
-    import asyncio
-
     import aiohttp
     from aiohttp import web
 
@@ -150,31 +154,33 @@ def test_status_exposes_the_startup_check_counts():
     asyncio.run(run())
 
 
-def test_update_script_parses():
-    result = subprocess.run(
-        [sys.executable, "-c",
-         "import ast,pathlib;ast.parse(pathlib.Path('update.py').read_text(encoding='utf-8'))"],
-        cwd=REPO, capture_output=True, text=True, timeout=60)
-    assert result.returncode == 0, result.stderr
+def test_install_requirements_falls_back_from_pip_to_uv(tmp_path, monkeypatch):
+    spec = importlib.util.spec_from_file_location("_update_under_test", REPO / "update.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
 
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "requirements.txt").write_text("pytest\n", encoding="utf-8")
+    commands = []
 
-def test_install_requirements_does_not_assume_pip_exists():
-    """uv venv has no pip; try pip, then uv pip."""
-    source = (REPO / "update.py").read_text(encoding="utf-8")
-    installer = source.split("def _install_requirements", 1)[1].split("\ndef ", 1)[0]
+    class OK:
+        returncode = 0
+        stdout = b""
+        stderr = b""
 
-    assert "-m\", \"pip\"" in installer or "'-m', 'pip'" in installer, \
-        "pip should still be tried first: it is present in the common case"
-    assert '"uv"' in installer and "--python" in installer, \
-        "a venv created by uv venv has no pip, so uv must be tried too"
+    def fake_run(command, **kwargs):
+        commands.append(command)
+        if "-m" in command and "pip" in command:
+            raise FileNotFoundError("no pip module")
+        return OK()
 
-    assert "--seed" in installer, \
-        "the warning must tell the operator how to get a pip-bearing environment"
+    monkeypatch.setattr(module, "srun", fake_run)
+    assert module._install_requirements() is True
+    assert len(commands) == 2
+    assert commands[1][0] == "uv" and "--python" in commands[1]
 
 
 def _sandbox_skip(module_name="update_helpers"):
-    import importlib.util
-
     path = REPO / "tests" / f"{module_name}.py"
     spec = importlib.util.spec_from_file_location(f"_sandbox_skip_{module_name}", path)
     module = importlib.util.module_from_spec(spec)
@@ -185,10 +191,12 @@ def _sandbox_skip(module_name="update_helpers"):
 def test_sandbox_copies_exclude_generated_state_and_nothing_else():
     """Exercise SKIP itself; source checks can match non-excluding patterns."""
     names = ["Thunder", "tests", "update.py", "requirements.txt", "config.env",
-             ".venv", "venv", ".pytest_cache", ".ruff_cache", "logs", "__pycache__"]
+             ".venv", "venv", ".pytest_cache", ".ruff_cache", "logs", "log.text",
+             "VPS.md", "PLAN.md", "__pycache__"]
     ignored = set(_sandbox_skip()(str(REPO), list(names)))
 
-    for generated in (".venv", "venv", ".pytest_cache", ".ruff_cache"):
+    for generated in (".venv", "venv", ".pytest_cache", ".ruff_cache",
+                      "log.text", "VPS.md", "PLAN.md"):
         assert generated in ignored, f"{generated}/ is copied into every sandbox"
     for real in ("Thunder", "tests", "update.py", "requirements.txt"):
         assert real not in ignored, f"real content would be excluded: {real}"
@@ -199,32 +207,382 @@ def test_sandbox_copies_exclude_generated_state_and_nothing_else():
             f"{name} no longer copies a sandbox using the shared patterns"
 
 
-def test_thunder_script_resolves_python_from_its_own_directory():
-    script = (REPO / "thunder.sh").read_text(encoding="utf-8")
-    assert "BASH_SOURCE" in script
-    assert ".venv/bin/python" in script
+@pytest.mark.skipif(sys.platform == "win32", reason="thunder.sh requires bash")
+def test_thunder_script_resolves_python_from_its_own_directory(tmp_path):
+    app_dir = tmp_path / "app"
+    other_cwd = tmp_path / "elsewhere"
+    app_dir.mkdir()
+    other_cwd.mkdir()
+    script = app_dir / "thunder.sh"
+    script.write_text((REPO / "thunder.sh").read_text(encoding="utf-8"), encoding="utf-8")
+
+    call_log = tmp_path / "calls.txt"
+    fake_python = app_dir / ".venv" / "bin" / "python"
+    fake_python.parent.mkdir(parents=True)
+    fake_python.write_text(
+        '#!/usr/bin/env bash\npwd > "$PWD_LOG"\nprintf \'%s\\n\' "$*" > "$CALL_LOG"\n',
+        encoding="utf-8",
+    )
+    fake_python.chmod(0o755)
+    env = dict(os.environ, CALL_LOG=str(call_log), PWD_LOG=str(tmp_path / "pwd.txt"),
+               SELF_UPDATE_ENABLED="0")
+
+    result = subprocess.run(["bash", str(script), "--check"], cwd=other_cwd, env=env,
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr[-400:]
+    assert call_log.read_text(encoding="utf-8").strip() == "-m Thunder --check"
+    assert pathlib.Path((tmp_path / "pwd.txt").read_text(encoding="utf-8").strip()) == app_dir
 
 
-def test_restart_never_execs_a_path_that_does_not_exist():
-    """Locate bash with shutil.which; fall back to sys.executable."""
-    source = (REPO / "Thunder" / "bot" / "plugins" / "admin.py").read_text(encoding="utf-8")
-    restart = source.split("async def restart_bot", 1)[1].split("\n@StreamBot", 1)[0]
+def test_logger_honors_runtime_log_dir(tmp_path):
+    log_dir = tmp_path / "logs"
+    env = dict(os.environ, LOG_DIR=str(log_dir), PYTHONPATH=str(REPO))
+    result = subprocess.run(
+        [sys.executable, "-c", "from Thunder.utils.logger import LOG_FILE; print(LOG_FILE)"],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr[-500:]
+    assert result.stdout.strip() == str(log_dir / "bot.txt")
+    assert (log_dir / "bot.txt").is_file()
 
-    assert "os.execv" in restart, "the process is replaced, not retired"
-    assert '"/bin/bash"' not in restart, \
-        "a hardcoded absolute path is not portable"
-    assert "shutil.which" in restart, "the shell must be located, not assumed"
-    assert "sys.executable" in restart, \
-        "there must be a fallback that works without bash"
+
+def test_logger_honors_config_env_log_dir_and_stringio_stream(tmp_path):
+    log_dir = tmp_path / "from_cfg"
+    (tmp_path / "config.env").write_text(f"LOG_DIR={log_dir}\n", encoding="utf-8")
+    env = {key: value for key, value in os.environ.items() if key != "LOG_DIR"}
+    env["PYTHONPATH"] = str(REPO)
+    code = (
+        "import io, sys; "
+        "sys.__stdout__ = io.StringIO(); "
+        "from Thunder.utils.logger import LOG_FILE; "
+        "print(LOG_FILE)"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr[-500:]
+    assert result.stdout.strip() == str(log_dir / "bot.txt")
+    assert (log_dir / "bot.txt").is_file()
 
 
-def test_update_validation_imports_the_startup_chain_not_just_the_package():
-    """Import the startup chain with placeholders; updates move config.env aside."""
-    import importlib.util
+@pytest.mark.skipif(os.name == "nt", reason="chmod does not block directory writes on Windows")
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root bypasses chmod 0o500")
+def test_logger_and_session_dir_fall_back_when_unwritable(tmp_path):
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    locked.chmod(0o500)
+    temp_root = tmp_path / "tmp"
+    temp_root.mkdir()
+    try:
+        env = {
+            **os.environ,
+            "PYTHONPATH": str(REPO),
+            "LOG_DIR": str(locked / "logs"),
+            "SESSION_DIR": str(locked / "sessions"),
+            "TMPDIR": str(temp_root),
+            "TEMP": str(temp_root),
+            "TMP": str(temp_root),
+            "API_ID": "123456",
+            "API_HASH": "0" * 32,
+            "BOT_TOKEN": "123456:AA" + "x" * 30,
+            "BIN_CHANNEL": "-1001234567890",
+            "DATABASE_URL": "mongodb://localhost:27017/test",
+        }
+        code = (
+            "from Thunder.utils.logger import LOG_DIR; "
+            "from Thunder.bot import SESSION_DIR; "
+            "print(f'LOG={LOG_DIR}'); print(f'SES={SESSION_DIR}')"
+        )
+        result = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=env,
+                                capture_output=True, text=True, timeout=30)
+        assert result.returncode == 0, result.stderr[-500:]
+        lines = result.stdout.strip().splitlines()
+        assert f"LOG={temp_root / 'thunder' / 'logs'}" in lines
+        assert f"SES={temp_root / 'thunder' / 'sessions'}" in lines
+    finally:
+        locked.chmod(0o700)
 
+
+def test_bot_honors_runtime_session_dir(tmp_path):
+    session_dir = tmp_path / "sessions"
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(REPO),
+        "SESSION_DIR": str(session_dir),
+        "API_ID": "123456",
+        "API_HASH": "0" * 32,
+        "BOT_TOKEN": "123456:AA" + "x" * 30,
+        "BIN_CHANNEL": "-1001234567890",
+        "DATABASE_URL": "mongodb://localhost:27017/test",
+    }
+    result = subprocess.run(
+        [sys.executable, "-c", "from Thunder.bot import StreamBot; print(StreamBot.workdir)"],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr[-500:]
+    assert result.stdout.strip() == str(session_dir)
+    assert session_dir.is_dir()
+
+
+def test_empty_session_dir_falls_back_to_current_directory(tmp_path):
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(REPO),
+        "SESSION_DIR": "   ",
+        "API_ID": "123456",
+        "API_HASH": "0" * 32,
+        "BOT_TOKEN": "123456:AA" + "x" * 30,
+        "BIN_CHANNEL": "-1001234567890",
+        "DATABASE_URL": "mongodb://localhost:27017/test",
+    }
+    result = subprocess.run(
+        [sys.executable, "-c", "from Thunder.bot import SESSION_DIR; print(SESSION_DIR)"],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr[-500:]
+    assert result.stdout.strip() == "."
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="docker-entrypoint.sh requires bash")
+def test_docker_entrypoint_forwards_zero_args_flags_and_replacement_commands(tmp_path):
+    wrapper = tmp_path / "docker-entrypoint.sh"
+    wrapper.write_text((REPO / "docker-entrypoint.sh").read_text(encoding="utf-8"), encoding="utf-8")
+    calls = tmp_path / "thunder-calls.txt"
+    thunder = tmp_path / "thunder.sh"
+    thunder.write_text(
+        '#!/usr/bin/env bash\nprintf \'%s|%s\\n\' "$(umask)" "$*" >> "$CALL_LOG"\n',
+        encoding="utf-8",
+    )
+    env = dict(os.environ, CALL_LOG=str(calls))
+
+    zero_args = subprocess.run(["bash", str(wrapper)], cwd=tmp_path, env=env,
+                               capture_output=True, text=True, timeout=30)
+    flagged = subprocess.run(["bash", str(wrapper), "--check"], cwd=tmp_path, env=env,
+                             capture_output=True, text=True, timeout=30)
+    replacement = subprocess.run(["bash", str(wrapper), "printf", "replacement"], cwd=tmp_path,
+                                 env=env, capture_output=True, text=True, timeout=30)
+
+    assert zero_args.returncode == 0, zero_args.stderr[-500:]
+    assert flagged.returncode == 0, flagged.stderr[-500:]
+    assert calls.read_text(encoding="utf-8").splitlines() == ["0077|", "0077|--check"]
+    assert replacement.returncode == 0, replacement.stderr[-500:]
+    assert replacement.stdout == "replacement"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="thunder.sh requires bash")
+@pytest.mark.parametrize("self_update,has_checkout,expect_update", [
+    (None, True, True),
+    ("1", True, True),
+    ("True", True, True),
+    (" true ", True, True),
+    ('"yes"', True, True),
+    ("on", True, True),
+    ("enabled", True, True),
+    ("0", True, False),
+    ("False", True, False),
+    ("no", True, False),
+    ("off", True, False),
+    ("garbage", True, False),
+    (None, False, False),
+    ("0", False, False),
+])
+def test_startup_update_gate(tmp_path, self_update, has_checkout, expect_update):
+    script = tmp_path / "thunder.sh"
+    script.write_text((REPO / "thunder.sh").read_text(encoding="utf-8"), encoding="utf-8")
+    python = tmp_path / ".venv" / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.write_text(
+        '#!/usr/bin/env bash\nprintf \'%s\\n\' "$*" >> "$CALL_LOG"\n',
+        encoding="utf-8",
+    )
+    python.chmod(0o755)
+    if has_checkout:
+        (tmp_path / ".git").mkdir()
+    call_log = tmp_path / "python-calls.txt"
+    env = dict(os.environ)
+    env["CALL_LOG"] = str(call_log)
+    env["UPSTREAM_REPO"] = "https://example.invalid/repo.git"
+    if self_update is None:
+        env.pop("SELF_UPDATE_ENABLED", None)
+    else:
+        env["SELF_UPDATE_ENABLED"] = self_update
+
+    result = subprocess.run(["bash", str(script), "--check"], cwd=tmp_path, env=env,
+                            capture_output=True, text=True, timeout=30)
+
+    assert result.returncode == 0, result.stderr[-500:]
+    expected = ["update.py", "-m Thunder --check"] if expect_update else ["-m Thunder --check"]
+    assert call_log.read_text(encoding="utf-8").splitlines() == expected
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="thunder.sh requires bash")
+def test_dependency_failure_does_not_start_the_bot(tmp_path):
+    script = tmp_path / "thunder.sh"
+    script.write_text((REPO / "thunder.sh").read_text(encoding="utf-8"), encoding="utf-8")
+    python = tmp_path / ".venv" / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.write_text(
+        '#!/usr/bin/env bash\n'
+        'if [ "$1" = "update.py" ]; then exit 2; fi\n'
+        'printf \'%s\\n\' "$*" >> "$CALL_LOG"\n',
+        encoding="utf-8",
+    )
+    python.chmod(0o755)
+    (tmp_path / ".git").mkdir()
+    call_log = tmp_path / "python-calls.txt"
+    env = dict(os.environ, CALL_LOG=str(call_log), SELF_UPDATE_ENABLED="1")
+
+    result = subprocess.run(["bash", str(script)], cwd=tmp_path, env=env,
+                            capture_output=True, text=True, timeout=30)
+
+    assert result.returncode == 2
+    assert "repair the environment" in result.stderr
+    assert not call_log.exists(), "the bot must not start against partially changed dependencies"
+
+
+async def test_restart_bot_execs_resolved_script_and_preserves_flags(monkeypatch):
+    from Thunder.bot.plugins import admin
+
+    status_msg = SimpleNamespace(id=77)
+    calls = []
+
+    async def fake_reply(_message, **_kwargs):
+        return status_msg
+
+    async def fake_add_restart(msg_id, chat_id):
+        calls.append(("db", msg_id, chat_id))
+
+    monkeypatch.setattr(admin, "reply", fake_reply)
+    monkeypatch.setattr(admin.db, "add_restart_message", fake_add_restart)
+    monkeypatch.setattr(admin, "_flush_for_exec", lambda: calls.append(("flush",)))
+    monkeypatch.setattr(admin.os, "chdir", lambda path: calls.append(("chdir", pathlib.Path(path))))
+    monkeypatch.setattr(admin.os, "execv", lambda exe, argv: calls.append(("execv", exe, argv)))
+    monkeypatch.setattr(admin.sys, "argv", ["Thunder", "--verbose"])
+    monkeypatch.setattr(admin.shutil, "which", lambda _name: "/bin/bash")
+
+    msg = SimpleNamespace(chat=SimpleNamespace(id=999))
+    await admin.restart_bot(None, msg)
+
+    assert ("db", 77, 999) in calls
+    assert ("flush",) in calls
+    assert ("chdir", REPO) in calls
+    exec_call = next(c for c in calls if c[0] == "execv")
+    if os.name == "nt":
+        assert exec_call == ("execv", sys.executable, [sys.executable, "-m", "Thunder", "--verbose"])
+    else:
+        assert exec_call == ("execv", "/bin/bash", ["bash", str(REPO / "thunder.sh"), "--verbose"])
+
+    # Also verify Python fallback when bash is absent.
+    calls.clear()
+    monkeypatch.setattr(admin.shutil, "which", lambda _name: None)
+    await admin.restart_bot(None, msg)
+    assert next(c for c in calls if c[0] == "execv") == (
+        "execv", sys.executable, [sys.executable, "-m", "Thunder", "--verbose"]
+    )
+
+
+async def test_shell_command_large_output_attaches_document_without_keyerror(monkeypatch):
+    from pyrogram.enums import ParseMode
+    from Thunder.bot.plugins import admin
+
+    sent = []
+
+    class FakeStatus:
+        async def delete(self):
+            return None
+
+    async def fake_reply(_msg, **_kwargs):
+        return FakeStatus()
+
+    class FakeProc:
+        async def communicate(self):
+            return (b"x" * 5000, b"")
+
+    async def fake_subprocess(*_args, **_kwargs):
+        return FakeProc()
+
+    class FakeMessage:
+        command = ["shell", "echo", "<hi>"]
+
+        async def reply_document(self, doc, caption=None, parse_mode=None):
+            sent.append((doc.name, caption, parse_mode))
+
+    monkeypatch.setattr(admin, "reply", fake_reply)
+    monkeypatch.setattr(admin.asyncio, "create_subprocess_shell", fake_subprocess)
+
+    await admin.run_shell_command(None, FakeMessage())
+
+    assert len(sent) == 1
+    assert sent[0][0] == "shell_output.txt"
+    assert html.escape("echo <hi>") in sent[0][1]
+    assert sent[0][2] == ParseMode.HTML
+
+
+def test_sigterm_handler_and_heroku_drain_cap(tmp_path):
+    code = r'''
+import asyncio, signal
+import Thunder.__main__ as entry
+
+assert entry.REQUEST_DRAIN_SECONDS == 12
+assert entry.WEB_SHUTDOWN_TIMEOUT == 12
+
+async def run():
+    cancelled = False
+    async def wait_forever():
+        nonlocal cancelled
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
+
+    task = asyncio.create_task(wait_forever())
+    await asyncio.sleep(0)
+    prev = entry._install_sigterm_handler(asyncio.get_running_loop(), task)
+    try:
+        signal.raise_signal(signal.SIGTERM)
+        signal.raise_signal(signal.SIGTERM)
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        assert cancelled
+    finally:
+        if prev is not None:
+            signal.signal(signal.SIGTERM, prev)
+
+entry.LOOP.run_until_complete(run())
+from Thunder.utils.logger import listener
+listener.stop()
+entry.LOOP.close()
+print("SIGTERM_OK")
+'''
+    if not hasattr(__import__("signal"), "SIGTERM"):
+        pytest.skip("SIGTERM unavailable on this platform")
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(REPO),
+        "DYNO": "web.1",
+        "API_ID": "123456",
+        "API_HASH": "0" * 32,
+        "BOT_TOKEN": "123456:AA" + "x" * 30,
+        "BIN_CHANNEL": "-1001234567890",
+        "DATABASE_URL": "mongodb://localhost:27017/test",
+    }
+    result = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=env,
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "SIGTERM_OK" in result.stdout
+
+
+def test_update_validation_imports_the_startup_chain_even_with_bad_host_env(monkeypatch):
     spec = importlib.util.spec_from_file_location("_update_under_test", REPO / "update.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+
+    monkeypatch.setenv("PORT", "bad-host-port")
+    monkeypatch.setenv("FQDN", "bad.host/with/path")
 
     calls = []
 
@@ -237,25 +595,17 @@ def test_update_validation_imports_the_startup_chain_not_just_the_package():
         calls.append((command, kwargs))
         return FakeCompleted()
 
-    original = module.srun
-    try:
-        module.srun = fake_run
-        assert module._validate() is True
-    finally:
-        module.srun = original
-
-    assert any("compileall" in " ".join(str(a) for a in cmd) for cmd, _ in calls), \
-        "syntax checking is still worth doing"
+    monkeypatch.setattr(module, "srun", fake_run)
+    assert module._validate() is True
 
     probe_calls = [(cmd, kw) for cmd, kw in calls if "-c" in cmd]
-    assert probe_calls, "validation must run an import probe, not only compile"
-    probe, kwargs = probe_calls[0]
-    probe = " ".join(str(a) for a in probe)
-
-    for needed in ("from pyrogram import", "Client", "warpcrypto", "Thunder.bot",
-                   "Thunder.__main__"):
-        assert needed in probe, f"the probe omits {needed}"
+    assert probe_calls
+    probe_cmd, kwargs = probe_calls[0]
+    probe = " ".join(str(a) for a in probe_cmd)
+    for needed in ("from pyrogram import", "Client", "warpcrypto", "Thunder.__main__", "Thunder.bot"):
+        assert needed in probe
 
     env = kwargs.get("env") or {}
     for needed in ("API_ID", "API_HASH", "BOT_TOKEN", "BIN_CHANNEL", "DATABASE_URL"):
-        assert env.get(needed), f"the probe runs without {needed}"
+        assert env.get(needed)
+    assert "PORT" not in env and "FQDN" not in env

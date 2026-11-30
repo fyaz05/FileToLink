@@ -105,7 +105,9 @@ User Uploads File → Telegram Bot → Forwards to Channel → Generates Direct 
 
 ## Configuration
 
-Copy `config_sample.env` to `config.env` and fill in your values.
+Process environment variables take precedence over `config.env` (an optional local
+fallback copied from `config_sample.env`). Container and Heroku deployments should
+use platform config vars, as env files are excluded from the image.
 
 ### Essential Configuration
 
@@ -153,7 +155,8 @@ Copy `config_sample.env` to `config.env` and fill in your values.
 | `MAX_QUEUE_SIZE` | Queue size | `100` |
 | `GLOBAL_RATE_LIMIT` | Global limiting | `False` |
 | `MAX_GLOBAL_REQUESTS_PER_MINUTE` | Global limit | `4` |
-| `UPSTREAM_REPO` | Git repo to self-update from; ignored without `.git` | `https://github.com/fyaz05/FileToLink` |
+| `SELF_UPDATE_ENABLED` | Allow self-update in git checkouts; container images disable it | `True` (`False` in the image) |
+| `UPSTREAM_REPO` | Git repo to self-update from; clean, fast-forward git checkouts only | `https://github.com/fyaz05/FileToLink` |
 | `UPSTREAM_BRANCH` | Branch `UPSTREAM_REPO` updates from | `main` |
 
 </details>
@@ -301,40 +304,66 @@ Covers setup from prerequisites to production.
 
 #### Docker Installation (Recommended)
 
+The image reads runtime environment variables; env files are excluded from the build.
+
 ```bash
 # 1. Clone repository
 git clone https://github.com/fyaz05/FileToLink.git
 cd FileToLink
 
-# 2. Configure privately before editing credentials
+# 2. Set values in your shell or secret manager
+export API_ID="12345678"
+export API_HASH="your_api_hash"
+export BOT_TOKEN="your_bot_token"
+export BIN_CHANNEL="-1001234567890"
+export OWNER_ID="12345678"
+export DATABASE_URL="mongodb+srv://user:password@cluster.example.com/thunder"
+export FQDN="bot.example.com"
+export HAS_SSL="True"
+export NO_PORT="True"
+export PORT="8080"
+
+# 3. Build and run; -e passes the current values without baking them into the image
+docker build -t thunder .
+docker run -d --stop-timeout 60 --name thunder -p 8080:8080 \
+  -e API_ID -e API_HASH -e BOT_TOKEN -e BIN_CHANNEL -e OWNER_ID \
+  -e DATABASE_URL -e FQDN -e HAS_SSL -e NO_PORT -e PORT thunder
+```
+
+On managed container platforms, set these values in platform config vars rather than
+baking secrets into the repository or image. `--stop-timeout 60` gives the web server
+and request executor time to drain (`docker stop` defaults to 10s).
+
+Local runs use uid `10001`; Heroku assigns a different non-root UID. Logs and Telegram
+sessions under `/tmp/thunder` are ephemeral. `SELF_UPDATE_ENABLED` defaults off and
+the image lacks `.git`/Git, so redeploy instead of restarting to update.
+
+<details>
+<summary>Alternative: mount a local config.env</summary>
+
+```bash
 cp config_sample.env config.env
 chmod 600 config.env
-nano config.env  # Edit your settings
+nano config.env
 
 # Linux: only when host uid/gid 10001 is dedicated (no rootless/userns-remap).
-# Otherwise use the environment-file alternative below.
 sudo setfacl -m u:10001:r config.env
 # If ACLs are unavailable, use the container's dedicated gid instead:
 # sudo chgrp 10001 config.env
 # chmod 640 config.env
 
-# 3. Build and run (the config is mounted — it is not baked into the image)
-docker build -t thunder .
 docker run -d --stop-timeout 60 --name thunder -p 8080:8080 \
   -v "$PWD/config.env:/app/config.env:ro" thunder
 ```
 
-(PowerShell: `-v "${PWD}\config.env:/app/config.env:ro"`.)
+PowerShell: `-v "${PWD}\config.env:/app/config.env:ro"`. Keep `config.env` private
+from other local accounts; avoid `chmod 644` on shared hosts. The mounted file must
+be readable by uid `10001`; environment variables avoid this permission constraint.
 
-Keep `config.env` private from other local accounts; avoid `chmod 644` on shared
-hosts. The `--stop-timeout 60` flag lets the web server and in-flight request
-executor each drain for up to 25 seconds (`docker stop` defaults to 10s).
-
-Runs as unprivileged uid `10001` with no build toolchain. `.dockerignore` excludes
-env files, so `config.env` is not baked in and must be supplied at runtime.
+</details>
 
 <details>
-<summary>Alternative: pass configuration as environment variables</summary>
+<summary>Alternative: generate a Docker environment file</summary>
 
 `--env-file` passes values verbatim, so inline comments/quotes in
 `config_sample.env` (`HAS_SSL="True" # ...`) corrupt variables. Generate a clean file
@@ -343,15 +372,14 @@ with `python-dotenv`:
 ```bash
 env_file=$(mktemp /tmp/thunder-docker.XXXXXX)
 trap 'rm -f "$env_file"' EXIT
-python3 -c "from dotenv import dotenv_values as d; [print(f'{k}={v}') for k, v in d('config.env').items()]" > "$env_file"
+python3 -c "from dotenv import dotenv_values as d; [print(f'{k}={v}') for k, v in d('config.env').items() if v is not None]" > "$env_file"
 docker run -d --stop-timeout 60 --name thunder -p 8080:8080 --env-file "$env_file" thunder
 rm -f "$env_file"
 trap - EXIT
 ```
 
-Needs `python-dotenv` locally (`pip install python-dotenv`); mounting `config.env`
-avoids this. Keep the generated file outside the repo so it cannot enter the build
-context, and remove it after Docker has read it.
+Needs `python-dotenv` locally (`pip install python-dotenv`). Keep the generated file
+outside the repository and remove it after Docker has read it.
 
 </details>
 
@@ -406,42 +434,35 @@ To add more environment variables after deployment, use the Koyeb dashboard unde
 
 ### Deploy to Heroku
 
+> **Note:** `heroku stack:set container` and `heroku.yml` apply to **Cedar**-generation apps only (unsupported on Fir).
+
 1. Install the [Heroku CLI](https://devcenter.heroku.com/articles/heroku-cli) and login.
-2. Create an app in the EU region (required for GDPR compliance):
+2. Create a Cedar-generation app in the EU region (required for GDPR compliance):
    ```bash
    heroku create your-app-name --region eu
    heroku stack:set container
    ```
-3. Set your config vars:
+3. Set your config vars (setting or removing one restarts the app and creates a new release; Heroku assigns `PORT` dynamically, so do not set `PORT` manually):
    ```bash
    heroku config:set API_ID="your_id" API_HASH="your_hash" BOT_TOKEN="your_token" \
      BIN_CHANNEL="-100xxx" OWNER_ID="your_id" FQDN="your-app-name.herokuapp.com" \
-     HAS_SSL="True" NO_PORT="True" PORT="8080"
+     HAS_SSL="True" NO_PORT="True"
    ```
 4. Set `DATABASE_URL` via the Heroku Dashboard or API (ampersand in MongoDB URL causes shell issues).
-5. Deploy via source upload (Heroku does not support direct git push with API key auth):
+5. Deploy with Git; `heroku.yml` builds the Dockerfile, and Heroku starts the image's `CMD`:
    ```bash
-   # Create source tarball
-   tar -czf source.tar.gz --exclude='.git' --exclude='__pycache__' .
-   # Upload via Heroku Builds API — see devcenter.heroku.com/articles/build-and-release-using-the-api
+   heroku git:remote -a your-app-name
+   git push heroku main
    ```
 6. Scale the dyno:
    ```bash
    heroku ps:scale web=1
    ```
-7. Restarts update from `UPSTREAM_REPO` only when a git checkout exists. A Heroku slug is built from a tarball (step 5) with no `.git`, so updates are skipped and the dyno runs the slug's code. Durable changes need a new slug:
-   ```bash
-   # Only takes effect on a deployment that has a .git directory (e.g. a VM checkout).
-   heroku config:set UPSTREAM_REPO="https://github.com/fyaz05/FileToLink" UPSTREAM_BRANCH="main"
-   ```
+7. A manual dyno restart only restarts the current image. The container has no `.git`
+   checkout or Git binary, so `UPSTREAM_REPO` and `UPSTREAM_BRANCH` are ignored and
+   self-update is disabled. Push updated code and deploy again to release a new image.
 
-> **Note:** Heroku provides HTTPS automatically. Set `FQDN` to `your-app-name.herokuapp.com` and `HAS_SSL` to `True`.
-
-> **Note:** `heroku.yml` builds this repo's `Dockerfile`, so the dyno runs as uid `10001`
-> and cannot read a root-only `config.env`. Config vars avoid the file, hence this path.
-> The image's `Thunder/logs` is already writable, so no `chmod` is needed here.
-
-> **Note:** See the [Configuration](#configuration) section for required environment variables.
+> **Note:** Heroku provides HTTPS (`FQDN=your-app-name.herokuapp.com`, `HAS_SSL=True`), ignores `USER` and `EXPOSE`, and kills stopping dynos 30s after `SIGTERM` (`R12`) — shutdown timeouts cap automatically when `DYNO` is set, and `/tmp/thunder` keeps runtime state writable (ephemeral). See [Configuration](#configuration) for variable details.
 
 ## Reverse Proxy Setup
 
@@ -548,8 +569,8 @@ Your reverse proxy now streams files securely behind Cloudflare!
 **Q: Why isn't my bot responding after setup?**
 A: Usually a configuration issue. Check:
 
-1. **Verify `config.env`**: All essential variables (`API_ID`, `API_HASH`, `BOT_TOKEN`, `BIN_CHANNEL`, `DATABASE_URL`) must be filled in.
-2. **Use environment settings**: Do not edit `vars.py` or `config_sample.env`. The bot reads environment variables and `config.env`; existing environment values win.
+1. **Verify environment/config vars**: Set all essential variables (`API_ID`, `API_HASH`, `BOT_TOKEN`, `BIN_CHANNEL`, `DATABASE_URL`). Local installs may use `config.env`.
+2. **Use environment settings**: Do not edit `vars.py` or `config_sample.env`. Process environment values always override `config.env`.
 3. **Check Logs**: Review console logs on your server or host (Koyeb, Render, Heroku) for startup errors.
 
 **Q: The bot reports a configuration problem and does not start. What now?**
@@ -619,13 +640,9 @@ Contributions welcome. To contribute:
 2. Create a new feature branch (`git checkout -b feature/amazing-feature`).
 3. Make your change and run the suite and linter:
    ```bash
-   PYYAML_FORCE_LIBYAML=0 pip install -r requirements-dev.txt   # POSIX
+   pip install -r requirements-dev.txt
    python -m pytest -q
    python -m ruff check .
-   ```
-   Needed on Python 3.15 (no `cp315` wheel). On Windows, set it first:
-   ```powershell
-   $env:PYYAML_FORCE_LIBYAML = "0"; pip install -r requirements-dev.txt
    ```
 4. Commit your changes (`git commit -m 'Add some amazing feature'`).
 5. Push to the branch (`git push origin feature/amazing-feature`).

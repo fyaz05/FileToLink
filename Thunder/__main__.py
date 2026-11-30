@@ -3,10 +3,11 @@
 import asyncio
 import glob
 import importlib.util
+import os
+import signal
 import sys
 from datetime import datetime
 from functools import partial
-
 from pathlib import Path
 
 # Parse --check before the Thunder imports, which validate config and may raise.
@@ -16,12 +17,10 @@ VERBOSE = "--verbose" in sys.argv[1:] or CHECK_ONLY
 # wzgram binds a client to the loop at creation, and Thunder.bot creates one on
 # import, so the loop must exist first.
 try:
-    from uvloop import install
-    install()
+    import uvloop
+    LOOP = uvloop.new_event_loop()
 except ImportError:
-    pass
-
-LOOP = asyncio.new_event_loop()
+    LOOP = asyncio.new_event_loop()
 asyncio.set_event_loop(LOOP)
 
 from aiohttp import web
@@ -57,9 +56,12 @@ except ConfigError as config_error:
     raise SystemExit(1) from None
 
 
-PLUGIN_PATH = "Thunder/bot/plugins/*.py"
+PLUGIN_PATH = str(Path(__file__).resolve().parent / "bot" / "plugins" / "*.py")
 VERSION = __version__
-REQUEST_DRAIN_SECONDS = 25
+_ON_HEROKU = bool(os.getenv("DYNO"))
+# Fit cleanup inside Heroku's 30s SIGTERM-to-SIGKILL window.
+REQUEST_DRAIN_SECONDS = 12 if _ON_HEROKU else 25
+WEB_SHUTDOWN_TIMEOUT = 12 if _ON_HEROKU else 25
 REQUEST_CANCEL_SECONDS = 5
 
 
@@ -362,7 +364,7 @@ async def _start_services(resources: dict):
         return await check_configuration_only()
 
     print_banner()
-    print("╔════════════════ INITIALIZING BOT SERVICES ════════════════╗")
+    print("╔═════════════════ INITIALIZING BOT SERVICES ════════════════╗")
 
     report = preflight.Report()
     print("   ▶ Starting Telegram Bot initialization...")
@@ -468,7 +470,7 @@ async def _start_services(resources: dict):
         app_runner = web.AppRunner(
             app,
             handler_cancellation=True,
-            shutdown_timeout=25,
+            shutdown_timeout=WEB_SHUTDOWN_TIMEOUT,
         )
         resources["app_runner"] = app_runner
         await app_runner.setup()
@@ -540,6 +542,7 @@ async def schedule_token_cleanup():
         except Exception as e:
             logger.error(f"Token cleanup error: {e}", exc_info=True)
 
+
 def _cancel_and_drain(task) -> None:
     """Cancel the main task and let its cleanup finish before loop shutdown."""
     if task is None or task.done():
@@ -558,11 +561,32 @@ def _cancel_and_drain(task) -> None:
             break
 
 
-if __name__ == '__main__':
+def _install_sigterm_handler(loop: asyncio.AbstractEventLoop, task: asyncio.Task):
+    """Cancel the main task once on SIGTERM so cleanup runs within container grace time."""
+    if not hasattr(signal, "SIGTERM") or task is None:
+        return None
+    previous = signal.getsignal(signal.SIGTERM)
+    triggered = False
+
+    def _handle_sigterm(_signum, _frame):
+        nonlocal triggered
+        if not triggered and not task.done():
+            triggered = True
+            loop.call_soon_threadsafe(task.cancel)
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+    return previous
+
+
+if __name__ == "__main__":
     main_task = None
+    previous_sigterm = None
     try:
         main_task = LOOP.create_task(start_services())
+        previous_sigterm = _install_sigterm_handler(LOOP, main_task)
         LOOP.run_until_complete(main_task)
+    except asyncio.CancelledError:
+        print("   ▶ Bot stopped on SIGTERM.")
     except KeyboardInterrupt:
         _cancel_and_drain(main_task)
         print("╔═══════════════════════════════════════════════════════════╗")
@@ -574,6 +598,8 @@ if __name__ == '__main__':
         logger.error(f"An unexpected error occurred: {e}", exc_info=True)
         raise SystemExit(1)
     finally:
+        if previous_sigterm is not None:
+            signal.signal(signal.SIGTERM, previous_sigterm)
         _cancel_and_drain(main_task)
         try:
             LOOP.run_until_complete(LOOP.shutdown_asyncgens())
