@@ -105,9 +105,10 @@ User Uploads File → Telegram Bot → Forwards to Channel → Generates Direct 
 
 ## Configuration
 
-Process environment variables take precedence over `config.env` (an optional local
-fallback copied from `config_sample.env`). Container and Heroku deployments should
-use platform config vars, as env files are excluded from the image.
+Process environment variables take precedence over `config.env` (set `CONFIG_FILE` for a
+custom path; `/etc/secrets/config.env` is checked automatically if local `config.env` is
+absent). On Heroku and container platforms, set individual config vars or pass a
+base64-encoded `config.env` via `CONFIG_ENV_B64` (direct env vars still win).
 
 ### Essential Configuration
 
@@ -158,6 +159,8 @@ use platform config vars, as env files are excluded from the image.
 | `SELF_UPDATE_ENABLED` | Allow self-update in git checkouts; container images disable it | `True` (`False` in the image) |
 | `UPSTREAM_REPO` | Git repo to self-update from; clean, fast-forward git checkouts only | `https://github.com/fyaz05/FileToLink` |
 | `UPSTREAM_BRANCH` | Branch `UPSTREAM_REPO` updates from | `main` |
+| `CONFIG_FILE` | Custom path to a `config.env` file | `config.env` (or `/etc/secrets/config.env`) |
+| `CONFIG_ENV_B64` | Base64-encoded `config.env` payload (direct env vars win) | *(empty)* |
 
 </details>
 
@@ -422,7 +425,7 @@ To add more environment variables after deployment, use the Koyeb dashboard unde
 
 1. Open [Render Dashboard](https://dashboard.render.com) → **New** → **Web Service**
 2. Choose **Existing Image**: `fyaz05/thunder:latest`
-3. Add your environment variables
+3. Add your environment variables (or upload `config.env` as a **Secret File** at `/etc/secrets/config.env`, or set `CONFIG_ENV_B64`)
 4. Click **Deploy**
 
 ### Deploy to Railway
@@ -448,7 +451,11 @@ To add more environment variables after deployment, use the Koyeb dashboard unde
      BIN_CHANNEL="-100xxx" OWNER_ID="your_id" FQDN="your-app-name.herokuapp.com" \
      HAS_SSL="True" NO_PORT="True"
    ```
-4. Set `DATABASE_URL` via the Heroku Dashboard or API (ampersand in MongoDB URL causes shell issues).
+   Or upload an entire local `config.env` (including MongoDB `&` URLs; Heroku's dynamic `PORT` still overrides `config.env`):
+   ```bash
+   heroku config:set CONFIG_ENV_B64="$(base64 < config.env | tr -d '\n')"
+   ```
+4. If setting vars individually, set `DATABASE_URL` via the Heroku Dashboard or API (ampersand in MongoDB URL causes shell issues).
 5. Deploy with Git; `heroku.yml` builds the Dockerfile, and Heroku starts the image's `CMD`:
    ```bash
    heroku git:remote -a your-app-name
@@ -569,7 +576,7 @@ Your reverse proxy now streams files securely behind Cloudflare!
 **Q: Why isn't my bot responding after setup?**
 A: Usually a configuration issue. Check:
 
-1. **Verify environment/config vars**: Set all essential variables (`API_ID`, `API_HASH`, `BOT_TOKEN`, `BIN_CHANNEL`, `DATABASE_URL`). Local installs may use `config.env`.
+1. **Verify environment/config vars**: Set all essential variables (`API_ID`, `API_HASH`, `BOT_TOKEN`, `BIN_CHANNEL`, `DATABASE_URL`). Local installs may use `config.env`, and containers may use `CONFIG_ENV_B64` or `CONFIG_FILE`.
 2. **Use environment settings**: Do not edit `vars.py` or `config_sample.env`. Process environment values always override `config.env`.
 3. **Check Logs**: Review console logs on your server or host (Koyeb, Render, Heroku) for startup errors.
 

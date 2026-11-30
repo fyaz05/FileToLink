@@ -1,5 +1,6 @@
 """Verify import hygiene, runtime config dirs, update/shell/restart safety, and /status."""
 import asyncio
+import base64
 import html
 import importlib.util
 import os
@@ -249,7 +250,10 @@ def test_logger_honors_runtime_log_dir(tmp_path):
 def test_logger_honors_config_env_log_dir_and_stringio_stream(tmp_path):
     log_dir = tmp_path / "from_cfg"
     (tmp_path / "config.env").write_text(f"LOG_DIR={log_dir}\n", encoding="utf-8")
-    env = {key: value for key, value in os.environ.items() if key != "LOG_DIR"}
+    env = {
+        key: value for key, value in os.environ.items()
+        if key not in {"LOG_DIR", "CONFIG_FILE", "CONFIG_ENV_B64"}
+    }
     env["PYTHONPATH"] = str(REPO)
     code = (
         "import io, sys; "
@@ -264,6 +268,39 @@ def test_logger_honors_config_env_log_dir_and_stringio_stream(tmp_path):
     assert result.returncode == 0, result.stderr[-500:]
     assert result.stdout.strip() == str(log_dir / "bot.txt")
     assert (log_dir / "bot.txt").is_file()
+
+
+def test_logger_and_bot_honor_config_env_b64(tmp_path):
+    log_dir = tmp_path / "b64_logs"
+    session_dir = tmp_path / "b64_sessions"
+    payload = (
+        f"LOG_DIR={log_dir}\n"
+        f"SESSION_DIR={session_dir}\n"
+        "API_ID=123456\n"
+        "API_HASH=" + "0" * 32 + "\n"
+        "BOT_TOKEN=123456:AA" + "x" * 30 + "\n"
+        "BIN_CHANNEL=-1001234567890\n"
+        "DATABASE_URL=mongodb://localhost:27017/test\n"
+    )
+    env = {
+        key: value for key, value in os.environ.items()
+        if key not in {"LOG_DIR", "SESSION_DIR", "CONFIG_FILE"}
+    }
+    env["PYTHONPATH"] = str(REPO)
+    env["CONFIG_ENV_B64"] = base64.b64encode(payload.encode("utf-8")).decode("ascii")
+    code = (
+        "from Thunder.utils.logger import LOG_FILE; "
+        "from Thunder.bot import StreamBot; "
+        "print(f'LOG={LOG_FILE}'); print(f'SES={StreamBot.workdir}')"
+    )
+    result = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=env,
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr[-500:]
+    lines = result.stdout.strip().splitlines()
+    assert f"LOG={log_dir / 'bot.txt'}" in lines
+    assert f"SES={session_dir}" in lines
+    assert (log_dir / "bot.txt").is_file()
+    assert session_dir.is_dir()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="chmod does not block directory writes on Windows")

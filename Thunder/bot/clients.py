@@ -60,7 +60,7 @@ async def cleanup_clients():
 
 
 async def initialize_clients(report=None):
-    print("╠═══════════════════ INITIALIZING CLIENTS ═══════════════════╣")
+    print("╠══════════════════ INITIALIZING CLIENTS ═══════════════════╣")
     multi_clients[0] = StreamBot
     work_loads[0] = 0
     Var.MULTI_CLIENT = False
@@ -216,7 +216,7 @@ async def initialize_clients(report=None):
 
     Var.MULTI_CLIENT = len(multi_clients) > 1
     if Var.MULTI_CLIENT:
-        print("╠═══════════════════════ MULTI-CLIENT ═══════════════════════╣")
+        print("╠══════════════════════ MULTI-CLIENT ═══════════════════════╣")
         print(f"   ◎ Total Clients: {len(multi_clients)} (Including primary client)")
 
         print("   ▶ Initial workload distribution:")
@@ -224,6 +224,6 @@ async def initialize_clients(report=None):
             print(f"   • Client {client_id}: {load} tasks")
 
     else:
-        print("╠════════════════════════════════════════════════════════════╣")
+        print("╠═══════════════════════════════════════════════════════════╣")
         print("   ▶ No additional clients were initialized")
         print("   ▶ Primary client will handle all requests")

@@ -2,6 +2,7 @@
 
 Import-time Var/Database cases run in subprocesses because invalid config raises at import.
 """
+import base64
 import os
 import subprocess
 import sys
@@ -29,6 +30,7 @@ GOOD = {
 PLATFORM_VARIABLES = {
     "KOYEB_PUBLIC_DOMAIN", "RENDER_EXTERNAL_URL", "RAILWAY_PUBLIC_DOMAIN",
     "HEROKU_APP_NAME", "FLY_APP_NAME", "WEBSITE_HOSTNAME",
+    "CONFIG_FILE", "CONFIG_ENV_B64",
 }
 CONFIG_VARIABLES = set(GOOD) | PLATFORM_VARIABLES | {
     line.partition("=")[0].strip()
@@ -398,3 +400,107 @@ def test_the_placeholder_config_still_imports():
                       "DATABASE_URL": "mongodb://localhost:27017/t"})
     result = run(overrides)
     assert result.returncode == 0, result.stderr[-1200:]
+
+
+def test_config_env_b64_loads_config_with_direct_env_precedence():
+    raw_cfg = (
+        "\ufeff"
+        "API_ID=123456 # from b64\n"
+        "API_HASH=0123456789abcdef0123456789abcdef\n"
+        "BOT_TOKEN=123456:AA" + "x" * 30 + "\n"
+        "BIN_CHANNEL=-1001234567890\n"
+        "DATABASE_URL=mongodb+srv://u:p&q@cluster.example.com/db\n"
+        "OWNER_ID=222222\n"
+        "PORT=8080 # default in sample\n"
+    )
+    encoded = base64.b64encode(raw_cfg.encode("utf-8")).decode("ascii")
+    wrapped = "\n".join(encoded[i:i + 40] for i in range(0, len(encoded), 40))
+    probe = (
+        "from Thunder.vars import Var; "
+        "print('PORT', Var.PORT); "
+        "print('OWNER_ID', Var.OWNER_ID); "
+        "print('DB', Var.DATABASE_URL)"
+    )
+    result = run(
+        {
+            "API_ID": None,
+            "API_HASH": None,
+            "BOT_TOKEN": None,
+            "BIN_CHANNEL": None,
+            "DATABASE_URL": None,
+            "OWNER_ID": "999999",
+            "PORT": "43210",
+            "CONFIG_ENV_B64": wrapped,
+        },
+        probe,
+        config_text="OWNER_ID=111111\n",
+    )
+    assert result.returncode == 0, result.stderr[-800:]
+    assert "PORT 43210" in result.stdout
+    assert "OWNER_ID 999999" in result.stdout
+    assert "DB mongodb+srv://u:p&q@cluster.example.com/db" in result.stdout
+
+
+def test_config_env_b64_beats_config_file():
+    encoded = base64.b64encode(b"OWNER_ID=777777\n").decode("ascii").rstrip("=")
+    probe = "from Thunder.vars import Var; print('OWNER_ID', Var.OWNER_ID)"
+    result = run(
+        {"OWNER_ID": None, "CONFIG_ENV_B64": encoded},
+        probe,
+        config_text="OWNER_ID=111111\n",
+    )
+    assert result.returncode == 0, result.stderr[-800:]
+    assert "OWNER_ID 777777" in result.stdout
+
+
+@pytest.mark.parametrize("bad_b64", ["!!!not-base64!!!", "A==="])
+def test_invalid_config_env_b64_warns_without_breaking_startup(bad_b64):
+    result = run({"CONFIG_ENV_B64": bad_b64})
+    assert result.returncode == 0, result.stderr[-800:]
+    assert "OK" in result.stdout
+    assert "Ignoring CONFIG_ENV_B64" in result.stderr
+
+
+def test_custom_config_file_env_override_loads_and_reports_errors(tmp_path):
+    custom = tmp_path / "custom.env"
+    custom.write_text("OWNER_ID=555555\n", encoding="utf-8")
+    probe = "from Thunder.vars import Var; print('OWNER_ID', Var.OWNER_ID)"
+    result = run(
+        {"OWNER_ID": None, "CONFIG_FILE": str(custom)},
+        probe,
+        config_text="OWNER_ID=111111\n",
+    )
+    assert result.returncode == 0, result.stderr[-800:]
+    assert "OWNER_ID 555555" in result.stdout
+
+
+def test_resolve_config_file_checks_secret_path_when_local_absent(tmp_path, monkeypatch):
+    secret = tmp_path / "secret.env"
+    secret.write_text("API_ID=1\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CONFIG_FILE", raising=False)
+    monkeypatch.setattr(cv, "_SECRET_CONFIG_FILE", str(secret))
+    if os.name == "nt":
+        assert cv.resolve_config_file() == "config.env"
+    else:
+        assert cv.resolve_config_file() == str(secret)
+        (tmp_path / "config.env").write_text("API_ID=2\n", encoding="utf-8")
+        assert cv.resolve_config_file() == "config.env"
+
+
+def test_render_config_error_notes_config_env_b64_and_custom_path(tmp_path, monkeypatch):
+    err = cv.ConfigError(["API_ID is not set"])
+    monkeypatch.setenv("CONFIG_ENV_B64", "QVBJX0lEPTEK")
+    rendered_b64 = cv.render_config_error(err, False, str(tmp_path / "config.env"))
+    assert "CONFIG_ENV_B64: set" in rendered_b64
+    assert "NOT FOUND" not in rendered_b64
+
+    custom = tmp_path / "secret.env"
+    rendered_both = cv.render_config_error(err, True, str(custom))
+    assert str(custom) in rendered_both
+    assert "CONFIG_ENV_B64: set" in rendered_both
+
+    monkeypatch.delenv("CONFIG_ENV_B64")
+    rendered_custom = cv.render_config_error(err, True, str(custom))
+    assert str(custom) in rendered_custom
+    assert "CONFIG_ENV_B64" not in rendered_custom

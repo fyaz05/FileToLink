@@ -1,5 +1,8 @@
 """Parse config without importing Thunder; collect all problems with usable defaults."""
 
+import base64
+import binascii
+import io
 import ipaddress
 import logging
 import os
@@ -15,25 +18,12 @@ HEADER = "╠═════════════════ CHECKING CONFIG
 FOOTER = "╚═══════════════════════════════════════════════════════════╝"
 
 CONFIG_FILE = "config.env"
+_SECRET_CONFIG_FILE = "/etc/secrets/config.env"
 
 _TRUTHY = {"true", "1", "yes", "t", "y", "on", "enabled"}
 _FALSY = {"false", "0", "no", "f", "n", "off", "disabled"}
 _SCHEME = re.compile(r"^(?:https?|ftp)://", re.IGNORECASE)
 _SEPARATORS = re.compile(r"[,\s;]+")
-
-
-def load_config_env() -> bool:
-    """Load the optional local file without replacing process environment values."""
-    try:
-        return load_dotenv(CONFIG_FILE, override=False)
-    except FileNotFoundError:
-        return False
-    except (OSError, UnicodeError) as exc:
-        logging.getLogger(__name__).warning(
-            "Ignoring config.env (%s); using process environment only",
-            type(exc).__name__,
-        )
-        return False
 
 
 class ConfigError(ValueError):
@@ -64,6 +54,54 @@ def parse_bool_env(raw: Optional[str], default: bool) -> Tuple[Optional[bool], b
     if text in _TRUTHY or text in _FALSY:
         return (text in _TRUTHY), (raw != stripped or stripped.lower() != text)
     return None, False
+
+
+def resolve_config_file() -> str:
+    """Return CONFIG_FILE env override, local config.env, or container secret path."""
+    explicit, _ = clean_env_str(os.getenv("CONFIG_FILE"), "")
+    if explicit:
+        return explicit
+    if os.path.isfile(CONFIG_FILE):
+        return CONFIG_FILE
+    if os.name != "nt" and os.path.isfile(_SECRET_CONFIG_FILE):
+        return _SECRET_CONFIG_FILE
+    return CONFIG_FILE
+
+
+def _load_config_env_b64() -> bool:
+    raw, _ = clean_env_str(os.getenv("CONFIG_ENV_B64"), "")
+    if not raw:
+        return False
+    compact = "".join(raw.split())
+    if "=" not in compact and len(compact) % 4 in (2, 3):
+        compact += "=" * (4 - len(compact) % 4)
+    try:
+        decoded = base64.b64decode(compact, validate=True).decode("utf-8-sig")
+        return load_dotenv(stream=io.StringIO(decoded), override=False)
+    except (binascii.Error, UnicodeError, ValueError) as exc:
+        logging.getLogger(__name__).warning(
+            "Ignoring CONFIG_ENV_B64 (%s); using process environment and config file only",
+            type(exc).__name__,
+        )
+        return False
+
+
+def load_config_env() -> bool:
+    """Load optional config env sources without replacing process environment values."""
+    config_path = resolve_config_file()
+    loaded_b64 = _load_config_env_b64()
+    try:
+        loaded_file = load_dotenv(config_path, override=False)
+    except FileNotFoundError:
+        loaded_file = False
+    except (OSError, UnicodeError) as exc:
+        logging.getLogger(__name__).warning(
+            "Ignoring %s (%s); using process environment only",
+            config_path,
+            type(exc).__name__,
+        )
+        loaded_file = False
+    return loaded_b64 or loaded_file
 
 
 def int_env(name: str, default: int, *, required: bool = False,
@@ -225,13 +263,17 @@ def normalise_host(raw: str) -> Tuple[str, Optional[int], List[str]]:
     return host, (int(port) if separator else None), notes
 
 
-def render_config_error(exc: ConfigError, config_found: bool = True) -> str:
+def render_config_error(exc: ConfigError, config_found: bool = True,
+                        config_path: Optional[str] = None) -> str:
     """Distinguish a missing config file from invalid values."""
     lines = [HEADER]
-    path = os.path.abspath(CONFIG_FILE)
+    path = os.path.abspath(config_path or resolve_config_file())
+    has_b64 = bool(clean_env_str(os.getenv("CONFIG_ENV_B64"), "")[0])
     if config_found:
         lines.append(f"   config.env: {path} (optional; environment values take precedence)")
-    else:
+    if has_b64:
+        lines.append("   CONFIG_ENV_B64: set (optional; direct environment variables take precedence)")
+    if not config_found and not has_b64:
         lines.append("   config.env: NOT FOUND")
         lines.append(f"   Looked in: {path}")
         lines.append("   Values below came from the environment only.")

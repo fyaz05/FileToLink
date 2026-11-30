@@ -30,7 +30,7 @@ from pyrogram.errors import FloodWait, MessageNotModified, Unauthorized
 from Thunder import __version__
 
 # Import ConfigError before the package can raise it.
-from Thunder.utils.config_values import CONFIG_FILE, ConfigError, render_config_error
+from Thunder.utils.config_values import ConfigError, render_config_error, resolve_config_file
 
 try:
     from Thunder.bot import StreamBot
@@ -52,7 +52,8 @@ try:
     )
     from Thunder.vars import CORRECTIONS, Var
 except ConfigError as config_error:
-    print(render_config_error(config_error, Path(CONFIG_FILE).is_file()), flush=True)
+    _config_path = resolve_config_file()
+    print(render_config_error(config_error, Path(_config_path).is_file(), _config_path), flush=True)
     raise SystemExit(1) from None
 
 
@@ -364,7 +365,7 @@ async def _start_services(resources: dict):
         return await check_configuration_only()
 
     print_banner()
-    print("╔═════════════════ INITIALIZING BOT SERVICES ════════════════╗")
+    print("╔════════════════ INITIALIZING BOT SERVICES ════════════════╗")
 
     report = preflight.Report()
     print("   ▶ Starting Telegram Bot initialization...")

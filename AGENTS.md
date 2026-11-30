@@ -52,7 +52,7 @@ Independent checks must stay concurrent. Only the channel check waits for a stor
 
 Local runs use uid `10001` without a toolchain. `.dockerignore` excludes env files and tests.
 
-- Container and Heroku settings come from process environment/config vars; mounted `config.env` files must be readable by uid `10001` without becoming world-readable (see [README.md](README.md)).
+- Container and Heroku settings come from process environment/config vars, `CONFIG_ENV_B64`, or mounted `config.env` (`CONFIG_FILE` / `/etc/secrets/config.env`; uid `10001` readable, never world-readable).
 - Heroku uses its own non-root UID and ignores `PORT`/`EXPOSE`; `/tmp/thunder` holds ephemeral logs and sessions.
 - Self-update defaults off in the image and requires `.git`/Git; rebuild and redeploy to update.
 
