@@ -1,4 +1,5 @@
 """Shared isolated repositories and subprocess fixtures for update.py tests."""
+import importlib.util
 import os
 import shutil
 import stat
@@ -9,7 +10,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 
-# Fixed metadata gives independent fixtures the same base commit for fast-forward tests.
+# Fixed metadata gives fixtures a shared base commit.
 GIT_ENV = {
     **os.environ,
     "GIT_AUTHOR_DATE": "2020-01-01T00:00:00Z",
@@ -29,12 +30,12 @@ CONFIG_VARIABLES = PLATFORM_VARIABLES | {
     if line.strip() and not line.lstrip().startswith("#") and "=" in line
 }
 
-# Isolated environment for update.py subprocess runs.
 BASE_ENV = {
     key: value for key, value in os.environ.items()
     if not key.startswith(("UPSTREAM", "GIT_"))
     and key not in CONFIG_VARIABLES
-    and key not in {"SELF_UPDATE_ENABLED", "DYNO", "LOG_DIR", "SESSION_DIR", "PYTHONPATH"}
+    and key not in {"SELF_UPDATE_ENABLED", "DYNO", "LOG_DIR", "SESSION_DIR", "PYTHONPATH",
+                    "THUNDER_DRY_ARGS"}
 }
 BASE_ENV.update({
     "SELF_UPDATE_ENABLED": "1",
@@ -52,6 +53,34 @@ BASE_ENV.update({
 SKIP = shutil.ignore_patterns("__pycache__", "logs", "*.session*", "*.env", "*.tar.gz",
                               ".git", ".venv", "venv", ".pytest_cache", ".ruff_cache",
                               "log.text", "VPS.md", "PLAN.md")
+
+
+def load_update():
+    """Import update.py so its helpers can be called directly."""
+    spec = importlib.util.spec_from_file_location("_update_under_test", REPO / "update.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def stub_installers(monkeypatch, module, *, pip=True, uv=True):
+    """Control the availability probes _install_requirements consults."""
+    monkeypatch.setattr(
+        module.importlib.util, "find_spec",
+        lambda name, package=None: object() if pip and name == "pip" else None)
+    monkeypatch.setattr(module, "which", lambda name: "uv" if uv and name == "uv" else None)
+
+
+def bash_executable():
+    """A POSIX shell that can run thunder.sh."""
+    for candidate in (
+        r"C:\Program Files\Git\bin\bash.exe",
+        r"C:\Program Files (x86)\Git\bin\bash.exe",
+        shutil.which("bash"),
+    ):
+        if candidate and Path(candidate).is_file() and "system32" not in candidate.lower():
+            return candidate
+    return None
 
 
 def force_rmtree(target):
@@ -160,6 +189,17 @@ def make_sandbox():
     git("branch", "-M", "main")
     (target / ".git" / "CANARY").write_text("history that must survive\n", encoding="utf-8")
     return target
+
+
+def make_source_deployment():
+    """A source-only deployment: no .git, but generated local state to protect."""
+    root = Path(tempfile.mkdtemp(prefix="thunder_source_"))
+    app = root / "app"
+    shutil.copytree(REPO, app, ignore=SKIP)
+    (app / "config.env").write_text("KEEP_ME=1\n", encoding="utf-8")
+    (app / "Thunder" / "logs").mkdir(parents=True, exist_ok=True)
+    (app / "Thunder" / "logs" / "bot.txt").write_text("live log\n", encoding="utf-8")
+    return root, app
 
 
 def make_deployment(history: bool = True):

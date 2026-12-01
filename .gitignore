@@ -12,6 +12,8 @@ VPS.md
 PLAN.md
 log.text
 source.tar.gz
+*.tar.gz
+logs/
 .vscode/
 **/__pycache__/
 Thunder/logs/

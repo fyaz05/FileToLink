@@ -30,7 +30,7 @@ log_queue = queue.Queue(maxsize=10000)
 
 formatter = logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 
-_log_dir_warnings: list[str] = []
+first_warning: str | None = None
 file_handler = None
 for _candidate_dir in dict.fromkeys((LOG_DIR, _fallback_log_dir)):
     _candidate_file = os.path.join(_candidate_dir, "bot.txt")
@@ -44,9 +44,8 @@ for _candidate_dir in dict.fromkeys((LOG_DIR, _fallback_log_dir)):
         LOG_FILE = _candidate_file
         break
     except OSError as exc:
-        _log_dir_warnings.append(
-            f"LOG_DIR {_candidate_dir} is not writable ({exc}); falling back"
-        )
+        if first_warning is None:
+            first_warning = f"LOG_DIR {_candidate_dir} is not writable ({exc}); falling back"
 
 handlers: list[logging.Handler] = []
 if file_handler is not None:
@@ -70,8 +69,8 @@ logger.addHandler(QueueHandler(log_queue))
 
 if file_handler is None:
     logger.warning("File logging disabled; no writable log directory found")
-elif _log_dir_warnings:
-    logger.warning("%s; using %s", _log_dir_warnings[0], LOG_DIR)
+elif first_warning is not None:
+    logger.warning("%s; using %s", first_warning, LOG_DIR)
 
 atexit.register(listener.stop)
 

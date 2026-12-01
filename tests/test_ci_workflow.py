@@ -52,6 +52,12 @@ def test_nothing_publishes_before_the_tests_pass():
     for step in logins:
         assert PUSH_EVENT in step.get("if", ""), "no secret may be requested on a pull request"
 
+    pushes = [step for step in doc["jobs"]["build"]["steps"]
+              if "docker push" in str(step.get("run", ""))]
+    assert pushes, "nothing publishes the tested image"
+    for step in pushes:
+        assert PUSH_EVENT in step.get("if", ""), "no push may happen on a pull request"
+
     builds = uses_of(doc, "build", "docker/build-push-action")
     assert builds, "the build job must build something"
     for step in builds:
@@ -72,13 +78,46 @@ def test_a_publish_is_reached_only_after_the_image_has_been_run():
 
     for i, step in enumerate(steps):
         publishes = (step.get("with") or {}).get("push") in (True, "true") or \
-            str((step.get("with") or {}).get("push", "")).startswith("${{") and \
-            "== 'push'" in str((step.get("with") or {}).get("push"))
+            "docker push" in str(step.get("run", ""))
         if publishes:
             assert i > first_smoke, (
                 f"step {i} ({step.get('name')}) publishes before the smoke test at "
                 f"{first_smoke}, so a broken image can reach latest"
             )
+
+
+def test_the_image_is_built_only_once():
+    builds = uses_of(workflow(), "build", "docker/build-push-action")
+    assert len(builds) == 1, (
+        "publish must push the tested image instead of rebuilding it"
+    )
+
+
+def test_publish_pushes_the_tested_image():
+    steps = workflow()["jobs"]["build"]["steps"]
+    publishes = [step for step in steps if "docker push" in str(step.get("run", ""))]
+    assert len(publishes) == 1, "publish must be a single docker push of the tested image"
+
+    run = str(publishes[0].get("run", ""))
+    assert re.search(r"docker tag\s+fyaz05/thunder:test\s+fyaz05/thunder:latest\b", run), (
+        "publish must tag the smoke-tested image"
+    )
+    assert re.search(r"docker push\s+fyaz05/thunder:latest\b", run), (
+        "publish must push fyaz05/thunder:latest"
+    )
+    assert PUSH_EVENT in publishes[0].get("if", ""), "publish must be gated on a push event"
+
+
+def test_flag_forwarding_is_asserted_with_the_dry_run_sentinel():
+    runs = [str(step.get("run", "")) for step in workflow()["jobs"]["build"]["steps"]
+            if "docker run" in str(step.get("run", ""))]
+    raw = "\n".join(runs)
+    assert "THUNDER_DRY_ARGS=1" in raw, (
+        "the smoke test must set the dry-run sentinel to see forwarded arguments"
+    )
+    assert 'test "$output" = "--check"' in raw, (
+        "an exit code alone cannot prove that --check reached Thunder"
+    )
 
 
 def test_actions_are_pinned_to_commits():

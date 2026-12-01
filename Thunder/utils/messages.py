@@ -443,19 +443,21 @@ MSG_PREFLIGHT_CHECK_CRASHED = "⚠ A configuration check failed. See the log."
 # Secondary clients
 MSG_SECONDARY_CLIENT_START_FAILED = (
     "⚠ {key}: could not be started.\n"
-    "  See the log for the reason. Unset {key} in the environment or local config.env."
+    "  See the log for the reason. Unset {key} in the environment, CONFIG_ENV_B64, config.env, or CONFIG_FILE."
 )
 MSG_PREFLIGHT_SECONDARY_THROTTLED = (
-    "⚠ {key}: {reason}. Wait before restarting; unset {key} in the environment or local config.env if this repeats."
+    "⚠ {key}: {reason}. Wait before restarting; unset {key} in the environment, "
+    "CONFIG_ENV_B64, config.env, or CONFIG_FILE if this repeats."
 )
 MSG_PREFLIGHT_SECONDARY_START_FAILED = (
-    "⚠ {key}: could not start ({reason}). Unset {key} in the environment or local config.env."
+    "⚠ {key}: could not start ({reason}). Unset {key} in the environment, CONFIG_ENV_B64, config.env, or CONFIG_FILE."
 )
 MSG_PREFLIGHT_SECONDARY_WRONG_BOT = (
     "✖ {key}: wrong bot. Token ID {expected_bot_id}; Telegram returned {actual_id}. Use the token from @BotFather."
 )
 MSG_PREFLIGHT_SECONDARY_NOT_IN_CHANNEL = (
-    "✖ {key} {name}: not in BIN_CHANNEL {channel_id}. Add it as an administrator or unset {key} in the environment or local config.env."
+    "✖ {key} {name}: not in BIN_CHANNEL {channel_id}. "
+    "Add it as an administrator or unset {key} in the environment, CONFIG_ENV_B64, config.env, or CONFIG_FILE."
 )
 MSG_PREFLIGHT_SECONDARY_CHANNEL_DENIED = (
     "✖ {key} {name}: cannot access BIN_CHANNEL {channel_id}. Add it as an administrator or unset {key}."

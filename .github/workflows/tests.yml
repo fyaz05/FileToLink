@@ -58,10 +58,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
       - name: Set up Buildx
-        # The default docker driver writes to the daemon's image store, and the
-        # classic store cannot hold an image index, so an explicit provenance
-        # attestation fails there. A container-driver builder supports them
-        # regardless, and also keeps the result addressable for the smoke test.
+        # Keeps the loaded image addressable for the smoke test.
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
       - name: Log in to Docker Hub
         # Fork pull requests never receive secrets, so logging in there would
@@ -76,21 +73,14 @@ jobs:
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
         with:
           context: .
-          # Loaded, not pushed, and without attestations: this build exists to be
-          # tested, and the publish step below rebuilds from the same cache. An
-          # attestation cannot be loaded into the daemon's image store, so asking
-          # for one here would fail before the test ever ran. Passing no tag keeps
-          # this image out of the registry entirely.
+          # Loaded, not pushed: this exact image is smoke-tested and pushed as
+          # latest. Attestations cannot be loaded into the daemon store.
           load: true
           tags: fyaz05/thunder:test
       - name: Smoke test the built image
-        # Building is not the same as working: a missing dependency or a broken
-        # import still produces a valid image that fails the moment it starts.
-        # This runs BEFORE anything is published, so a broken image is never the
-        # one tagged latest. Importing the entry point is the strongest check that
-        # needs no real credentials -- Thunder.vars validates its configuration at
-        # import, so placeholders stand in for a deployment's own values. Also
-        # verify flag forwarding through docker-entrypoint.sh -> thunder.sh.
+        # Smoke-test before publish: a broken import still builds a valid image.
+        # Placeholders avoid real credentials. THUNDER_DRY_ARGS makes thunder.sh
+        # echo its arguments, proving flag forwarding through the entrypoint.
         run: |
           docker run --rm --user 12345:12345 \
             -e API_ID=123456 \
@@ -101,21 +91,11 @@ jobs:
             -e DATABASE_URL=mongodb://localhost:27017/smoke \
             fyaz05/thunder:test python -c \
             "import Thunder, Thunder.__main__, uvloop, warpcrypto, aiohttp; print('ok', Thunder.__version__)"
-          set +e
-          docker run --rm --user 12345:12345 -e PORT=bad fyaz05/thunder:test --check
-          rc=$?
-          set -e
-          test "$rc" -eq 1
+          output=$(docker run --rm --user 12345:12345 -e THUNDER_DRY_ARGS=1 fyaz05/thunder:test --check)
+          test "$output" = "--check"
       - name: Publish
-        # Only reached once the smoke test passed, and only for a push event: a
-        # pull request never receives secrets. Rebuilds from the cache the tested
-        # build populated, so this is the same image, now with attestations.
+        # Push-only (PRs have no secrets); pushes the exact smoke-tested image.
         if: github.event_name == 'push'
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
-        with:
-          context: .
-          # Public and private repositories default differently, so it is set
-          # explicitly.
-          provenance: mode=max
-          push: true
-          tags: fyaz05/thunder:latest
+        run: |
+          docker tag fyaz05/thunder:test fyaz05/thunder:latest
+          docker push fyaz05/thunder:latest

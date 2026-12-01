@@ -1,9 +1,10 @@
 import errno
+import importlib.util
+import os
 from fnmatch import fnmatch
-from hashlib import sha256
 from os import chdir, chmod, environ, listdir, path, remove, replace, rmdir, stat
 from pathlib import Path, PurePath
-from shutil import copy2, copytree, ignore_patterns, rmtree
+from shutil import copy2, copytree, ignore_patterns, rmtree, which
 from sqlite3 import connect as sqlite_connect
 from stat import S_IWRITE
 from subprocess import DEVNULL, TimeoutExpired, run as srun
@@ -15,7 +16,11 @@ from Thunder.utils.config_values import clean_env_str, load_config_env, parse_bo
 from Thunder.utils.logger import logger
 
 # Rollback state lives beside the tree, so replacing the tree cannot overwrite it.
+_BOOTSTRAP = "bootstrap"
 _BACKUP = path.join("..", "thunder_rollback")
+_REBOOTSTRAP = path.join("..", ".thunder-rebootstrap")
+_BOOTSTRAP_MARKER = path.join("..", ".thunder-bootstrap")
+_LOCK = path.join("..", ".thunder-update.lock")
 _CONFIG_BACKUP = path.join("..", ".config.env.thunder.tmp")
 _GIT_NETWORK_TIMEOUT = 30
 _INSTALL_TIMEOUT = 300
@@ -121,12 +126,12 @@ def _on_rmtree_error(func, target, exc):
     func(target)
 
 
-def _preflight(repo: str, branch: str) -> bool | None:
+def _preflight(repo: str, branch: str) -> bool | str | None:
     """Decide whether this deployment can self-update at all.
 
     Returns True to proceed, None when the deployment structurally cannot update
-    (container image or no checkout), False when it should be able to but
-    something is wrong.
+    (container image or dyno), _BOOTSTRAP when a checkout must be created, and
+    False when something is wrong.
     """
     enabled, _ = parse_bool_env(environ.get("SELF_UPDATE_ENABLED"), True)
     if enabled is not True:
@@ -141,16 +146,9 @@ def _preflight(repo: str, branch: str) -> bool | None:
             "Rebuild and redeploy to update; nothing has been changed.")
         return None
 
-    if not path.exists(".git"):
-        # Without a checkout there is nothing to update in place, whether or not
-        # git happens to be installed. A tarball unpacked onto a host with git is
-        # the common case, and re-initialising a repository here would replace
-        # the deployment instead of updating it.
-        logger.info(
-            "Self-update is not applicable in this deployment: no .git checkout "
-            "to update. Redeploy from updated source to refresh this deployment; "
-            "nothing has been changed.")
-        return None
+    if not path.lexists(".git"):
+        # A source-only deployment gets a checkout created in _run_update.
+        return _BOOTSTRAP
 
     try:
         probe = _git("--version")
@@ -164,6 +162,36 @@ def _preflight(repo: str, branch: str) -> bool | None:
             f"git is not runnable ({detail}). Install git and put it on PATH "
             f"before updating; nothing has been changed.")
         return False
+
+    if path.exists(_REBOOTSTRAP):
+        _drop_checkout()
+        if path.lexists(".git"):
+            logger.error("Could not remove the stale checkout; retry on the next start.")
+            return False
+        try:
+            remove(_REBOOTSTRAP)
+        except OSError:
+            pass
+        return _BOOTSTRAP
+
+    try:
+        head = _git("rev-parse", "--verify", "--quiet", "HEAD")
+    except OSError as e:
+        logger.error(f"Could not inspect the checkout: {e}.")
+        return False
+    if head.returncode != 0:
+        # Only an interrupted bootstrap may be replaced; user checkouts stay untouched.
+        if not path.exists(_BOOTSTRAP_MARKER):
+            logger.error(
+                "The checkout has no commits and no bootstrap was in progress; "
+                "refusing to replace it.")
+            return False
+        logger.warning("Rebuilding the empty checkout left by an interrupted bootstrap.")
+        _drop_checkout()
+        if path.lexists(".git"):
+            logger.error("Could not remove the empty checkout; retry on the next start.")
+            return False
+        return _BOOTSTRAP
 
     try:
         status = _git("status", "--porcelain")
@@ -287,7 +315,7 @@ def _apply_upstream(repo: str, branch: str) -> bool:
     """Fast-forward the current branch without replacing history or local state."""
     safe_repo = _redact_url(repo)
     try:
-        fetched = _git("fetch", "--prune", "--quiet", "--", repo, branch,
+        fetched = _git("fetch", "--quiet", "--", repo, branch,
                        timeout=_GIT_NETWORK_TIMEOUT)
     except TimeoutExpired:
         logger.error(f"Could not fetch {safe_repo} (timed out after {_GIT_NETWORK_TIMEOUT}s).")
@@ -331,50 +359,143 @@ def _apply_upstream(repo: str, branch: str) -> bool:
     return True
 
 
-def _file_digest(filepath: str) -> bytes | None:
-    if not path.isfile(filepath):
-        return None
+def _drop_checkout() -> None:
+    if not path.lexists(".git"):
+        return
     try:
-        with open(filepath, "rb") as handle:
-            return sha256(handle.read()).digest()
-    except OSError:
-        return None
+        if path.isdir(".git") and not path.islink(".git"):
+            rmtree(".git", onexc=_on_rmtree_error)
+        else:
+            remove(".git")
+    except OSError as e:
+        logger.error(f"Could not remove the bootstrap checkout: {e}")
+        # Marker lets the next run recover a stale index.
+        try:
+            with open(_REBOOTSTRAP, "w", encoding="utf-8"):
+                pass
+        except OSError:
+            pass
 
 
-def _install_requirements() -> bool:
-    # A failed install aborts the update instead of validating against a partial environment.
-    if not path.exists("requirements.txt"):
+def _bootstrap_checkout(repo: str, branch: str) -> bool:
+    """Give a source-only deployment a git checkout at the upstream commit."""
+    created = False
+    ok = False
+    try:
+        if path.lexists(".git"):
+            logger.error("A git checkout appeared during bootstrap; refusing to replace it.")
+            return False
+        try:
+            with open(_BOOTSTRAP_MARKER, "w", encoding="utf-8"):
+                pass
+        except OSError as e:
+            logger.error(f"Could not record the bootstrap state: {e}")
+            return False
+        if _git("init", "--quiet").returncode != 0:
+            logger.error("Could not initialise a git checkout for self-update.")
+            return False
+        created = True
+        if _git("fetch", "--quiet", "--", repo, branch,
+                timeout=_GIT_NETWORK_TIMEOUT).returncode != 0:
+            logger.error(f"Could not fetch {_redact_url(repo)} during bootstrap.")
+            return False
+        collision = _local_state_collision()
+        if collision is None:
+            return False
+        if collision:
+            logger.error(
+                f"Upstream tracks local-only path {collision}; refusing to overwrite it.")
+            return False
+        if _git("reset", "--hard", "--quiet", "FETCH_HEAD").returncode != 0:
+            logger.error("Could not apply upstream files during bootstrap.")
+            return False
+        ok = True
+        try:
+            remove(_BOOTSTRAP_MARKER)
+        except OSError:
+            pass
+        logger.warning(
+            "Initialised a git checkout from upstream; local code edits were replaced, "
+            "generated files were kept.")
         return True
+    except (OSError, TimeoutExpired) as e:
+        logger.error(f"Could not bootstrap a git checkout: {e}")
+        return False
+    finally:
+        if created and not ok:
+            _drop_checkout()
 
-    # uv venv may omit pip; try pip, then uv pip.
+
+def _take_snapshot() -> bool:
+    try:
+        _snapshot()
+    except OSError as e:
+        logger.error(
+            f"Could not create a rollback copy in {path.dirname(_BACKUP)} ({e}). "
+            f"That directory must be writable for an update to be safe. "
+            f"Nothing has been changed.")
+        return False
+    return True
+
+
+def _install_requirements() -> tuple[bool, bool]:
+    """Return (success, environment_touched) after trying pip, then uv pip."""
+    if not path.exists("requirements.txt"):
+        return True, False
+
+    try:
+        pip_available = importlib.util.find_spec("pip") is not None
+    except (ImportError, ValueError, OSError):
+        pip_available = False
+    uv_available = which("uv") is not None
+    if not pip_available and not uv_available:
+        logger.error(
+            "No package installer is available (pip module and uv are both missing); "
+            "update aborted. Nothing in the environment was changed.")
+        return False, False
+
+    # A running command may have changed packages; the digest cannot see that.
     attempts = (
         [executable, "-m", "pip", "install", "-q", "-r", "requirements.txt"],
         ["uv", "pip", "install", "--python", executable, "-q", "-r", "requirements.txt"],
     )
     last_error = ""
-    ran_installer = False
+    command_ran = False
     for command in attempts:
+        if command[0] == "uv" and not uv_available:
+            continue
+        if command[0] != "uv" and not pip_available:
+            continue
         try:
             result = srun(command, capture_output=True, stdin=DEVNULL, timeout=_INSTALL_TIMEOUT)
         except OSError as e:
             last_error = f"could not run {command[0]}: {e}"
             continue
         except TimeoutExpired:
-            ran_installer = True
+            command_ran = True
             last_error = f"{command[0]} timed out after {_INSTALL_TIMEOUT}s"
             continue
-        ran_installer = True
+        detail = (result.stderr or b"").decode("utf-8", "replace")
+        if "No module named pip" in detail and command[0] != "uv":
+            # find_spec can see pip while the interpreter cannot load it.
+            if not uv_available:
+                logger.error(
+                    "pip is unavailable to the interpreter and uv is not installed; "
+                    "update aborted. Nothing in the environment was changed.")
+                return False, False
+            last_error = "pip module is unavailable to the running interpreter"
+            continue
+        command_ran = True
         if result.returncode == 0:
-            return True
-        tail = (result.stderr or b"").decode("utf-8", "replace").strip().splitlines()
+            return True, True
+        tail = detail.strip().splitlines()
         last_error = tail[-1] if tail else f"{command[0]} exited {result.returncode}"
 
-    if not ran_installer:
+    if not command_ran:
         logger.error(
-            f"No package installer could run ({last_error}); update rolled back. "
-            "Nothing in the environment was changed."
-        )
-        return False
+            f"No package installer could run ({last_error}); update aborted. "
+            "Nothing in the environment was changed.")
+        return False, False
 
     logger.error(
         f"Dependencies could not be installed ({last_error}); update aborted and "
@@ -530,9 +651,58 @@ def _stale_sessions() -> list[str]:
     return stale
 
 
+def _acquire_lock() -> int | None:
+    """Serialize updaters: every state file lives at a fixed path beside the tree."""
+    for _attempt in range(2):
+        try:
+            fd = os.open(_LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            try:
+                with open(_LOCK, encoding="utf-8") as handle:
+                    owner = int(handle.read().strip())
+                os.kill(owner, 0)
+            except (OSError, ValueError):
+                try:
+                    remove(_LOCK)
+                except OSError:
+                    return None
+                continue
+            logger.error("Another update is already running; skipping this one.")
+            return None
+        except OSError as e:
+            logger.error(f"Could not create the update lock: {e}")
+            return None
+        try:
+            os.write(fd, str(os.getpid()).encode("ascii"))
+        except OSError:
+            os.close(fd)
+            return None
+        return fd
+    return None
+
+
+def _release_lock(fd: int) -> None:
+    try:
+        os.close(fd)
+    finally:
+        try:
+            remove(_LOCK)
+        except OSError:
+            pass
+
+
 def _run_update(repo: str, branch: str) -> bool | None:
-    _recover_config_env()
     preflight = _preflight(repo, branch)
+    bootstrapped = False
+    if preflight == _BOOTSTRAP:
+        if not _take_snapshot():
+            return False
+        if not _bootstrap_checkout(repo, branch):
+            _rollback("")
+            _drop_checkout()
+            return False
+        bootstrapped = True
+        preflight = True
     if preflight is not True:
         # False: preconditions failed. None: self-update does not apply here.
         return preflight
@@ -540,21 +710,20 @@ def _run_update(repo: str, branch: str) -> bool | None:
     try:
         original = _git("rev-parse", "HEAD")
     except OSError as e:
-        logger.error(f"Could not record the current Git commit: {e}. Nothing has been changed.")
+        logger.error(f"Could not record the current Git commit: {e}.")
+        if bootstrapped:
+            _rollback("")
+            _drop_checkout()
         return False
     head = (original.stdout or b"").decode("utf-8", "replace").strip()
     if original.returncode != 0 or not head:
-        logger.error("Could not record the current Git commit; nothing has been changed.")
+        logger.error("Could not record the current Git commit.")
+        if bootstrapped:
+            _rollback("")
+            _drop_checkout()
         return False
 
-    try:
-        _snapshot()
-    except OSError as e:
-        # Nothing has been changed yet, so report rather than risk a half state.
-        logger.error(
-            f"Could not create a rollback copy in {path.dirname(_BACKUP)} ({e}). "
-            f"That directory must be writable for an update to be safe. "
-            f"Nothing has been changed.")
+    if not bootstrapped and not _take_snapshot():
         return False
 
     # Move config aside: the reset below replaces tracked files, and config.env
@@ -566,23 +735,31 @@ def _run_update(repo: str, branch: str) -> bool | None:
         try:
             _move_file("config.env", _CONFIG_BACKUP)
         except OSError as e:
-            logger.error(f"Could not protect config.env before update ({e}); nothing has been changed.")
+            logger.error(f"Could not protect config.env before update ({e}).")
+            if bootstrapped:
+                _rollback("")
+                _drop_checkout()
             return False
 
-    reqs_before = _file_digest("requirements.txt")
-    reqs_installed = False
+    def restore():
+        # After bootstrap the snapshot is the only rollback source.
+        _rollback("" if bootstrapped else head)
+        # The next run re-bootstraps from the source-only tree.
+        if bootstrapped:
+            _drop_checkout()
+
+    installed = False
     try:
         ok = _apply_upstream(repo, branch)
         if ok:
-            reqs_after = _file_digest("requirements.txt")
-            ok = _install_requirements()
-            reqs_installed = ok and (reqs_before != reqs_after)
+            ok, installed = _install_requirements()
         if ok:
             ok = _validate()
         if not ok:
-            _rollback(head)
-            if reqs_installed:
+            if installed:
+                # The except below owns the only rollback, so this cannot run twice.
                 raise DependencyUpdateError("validation failed after dependency changes")
+            restore()
             return False
 
         logger.info("Successfully updated with Latest Updates!")
@@ -599,7 +776,7 @@ def _run_update(repo: str, branch: str) -> bool | None:
 
         return True
     except DependencyUpdateError:
-        _rollback(head)
+        restore()
         raise
     finally:
         if path.exists(_CONFIG_BACKUP) and not path.islink(_CONFIG_BACKUP):
@@ -617,10 +794,15 @@ def main() -> int:
     if not repo:
         logger.info("No UPSTREAM_REPO set, skipping update")
         return 0
+    lock = _acquire_lock()
+    if lock is None:
+        return 1
     try:
         result = _run_update(repo, branch)
     except DependencyUpdateError:
         return 2
+    finally:
+        _release_lock(lock)
     return 0 if result in (True, None) else 1
 
 

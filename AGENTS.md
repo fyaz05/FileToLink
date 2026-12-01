@@ -13,7 +13,7 @@ python3 update.py
 
 Add `--verbose` to either Python command for full check output.
 
-`update.py` exit codes: `0` (updated or skipped), `1` (aborted safely before changing installed packages), `2` (dependency install/validation failed after dependency changes — `thunder.sh` refuses to start the bot).
+`update.py` exit codes: `0` updated/skipped; `1` safe abort (no installer included); `2` install/validation failed after an installer ran — `thunder.sh` refuses to start.
 
 ## Structure
 
@@ -47,14 +47,15 @@ Independent checks must stay concurrent. Only the channel check waits for a stor
 - `db` is a `Database` wrapper, not the raw Mongo client.
 - `is_admin()` and `owner_only()` are async functions. Use `filters.user(Var.OWNER_ID)` on handlers.
 - A failed channel probe is not proof of lost access.
+- With `DYNO` set, cleanup is capped per step and globally (~25s + up to 1s for DB close); R12 risk drops but is not eliminated.
 
 ## Docker
 
 Local runs use uid `10001` without a toolchain. `.dockerignore` excludes env files and tests.
 
-- Container and Heroku settings come from process environment/config vars, `CONFIG_ENV_B64`, or mounted `config.env` (`CONFIG_FILE` / `/etc/secrets/config.env`; uid `10001` readable, never world-readable).
-- Heroku uses its own non-root UID and ignores `PORT`/`EXPOSE`; `/tmp/thunder` holds ephemeral logs and sessions.
-- Self-update defaults off in the image and requires `.git`/Git; rebuild and redeploy to update.
+- Container/Heroku config: process env, `CONFIG_ENV_B64`, or mounted `config.env` (`CONFIG_FILE` / `/etc/secrets/config.env`; uid `10001` readable, never world-readable).
+- Heroku injects `$PORT` (bound via `Var.PORT`), uses its own non-root UID, ignores `EXPOSE`/`USER`; `/tmp/thunder` is ephemeral.
+- Self-update is off in images/dynos. Source-only installs bootstrap from `UPSTREAM_REPO` (generated files kept, local `.py` edits replaced); images/dynos need redeploy.
 
 ## Conventions
 

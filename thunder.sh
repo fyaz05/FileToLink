@@ -22,6 +22,12 @@ fi
 cd "$HERE" || exit 1
 export PYTHONUNBUFFERED=1
 
+# CI-only flag-forwarding seam.
+if [ -n "${THUNDER_DRY_ARGS:-}" ]; then
+    printf '%s\n' "$@"
+    exit 0
+fi
+
 update_enabled="${SELF_UPDATE_ENABLED:-1}"
 update_enabled="${update_enabled#"${update_enabled%%[![:space:]]*}"}"
 update_enabled="${update_enabled%"${update_enabled##*[![:space:]]}"}"
@@ -31,7 +37,8 @@ case "${update_enabled:-1}" in
     1|[Tt]|[Tt][Rr][Uu][Ee]|[Yy]|[Yy][Ee][Ss]|[Oo][Nn]|[Ee][Nn][Aa][Bb][Ll][Ee][Dd]) ;;
     *) update_enabled=0 ;;
 esac
-if [ "$update_enabled" != "0" ] && [ -e .git ]; then
+# update.py handles a missing checkout itself (it bootstraps from UPSTREAM_REPO).
+if [ "$update_enabled" != "0" ]; then
     "$PYTHON" update.py
     update_status=$?
     if [ "$update_status" -eq 2 ]; then

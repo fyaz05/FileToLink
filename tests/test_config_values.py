@@ -43,6 +43,9 @@ CONFIG_VARIABLES = set(GOOD) | PLATFORM_VARIABLES | {
 def clean_cv_state(monkeypatch):
     monkeypatch.setattr(cv, "PROBLEMS", [])
     monkeypatch.setattr(cv, "CORRECTIONS", [])
+    monkeypatch.setattr(cv, "CONFIG_SOURCE_NOTES", [])
+    monkeypatch.setattr(cv, "_CONFIG_ENV_B64_SET", False)
+    monkeypatch.setattr(cv, "_CONFIG_ENV_B64_LOADED", False)
 
 
 def run(overrides, probe="import Thunder.vars; print('OK')", *, config_text=None,
@@ -92,6 +95,24 @@ def test_a_good_configuration_parses():
     assert "OK" in result.stdout
 
 
+def test_vars_rejects_an_out_of_range_port():
+    text = problems({"PORT": "70000"})
+    assert "PORT" in text
+    assert "65535" in text
+
+
+def test_vars_enforces_the_workers_minimum():
+    text = problems({"WORKERS": "0"})
+    assert "WORKERS" in text
+    assert "at least 1" in text
+
+
+def test_vars_rejects_a_non_channel_bin_channel():
+    text = problems({"BIN_CHANNEL": "0"})
+    assert "BIN_CHANNEL" in text
+    assert "channel id" in text
+
+
 def test_process_environment_wins_over_config_file():
     probe = "from Thunder.vars import Var; print('API_ID', Var.API_ID)"
     result = run({"API_ID": "123456"}, probe, config_text="API_ID=999999\n")
@@ -119,6 +140,12 @@ def test_str_env_empty_quotes_falls_back_to_default(clean_cv_state, monkeypatch)
     monkeypatch.setenv("NAME", '""')
     assert cv.str_env("NAME", "ThunderF2L") == "ThunderF2L"
     assert cv.CORRECTIONS == []
+
+
+def test_only_matching_quotes_are_stripped(clean_cv_state):
+    assert cv.parse_bool_env(' " true " ', False) == (True, True)
+    assert cv.clean_env_str("'foo'", "fallback") == ("foo", True)
+    assert cv.clean_env_str('"foo\'', "fallback") == ('"foo\'', False)
 
 
 def test_int_set_env_parses_and_records_problems(clean_cv_state, monkeypatch):
@@ -441,6 +468,33 @@ def test_config_env_b64_loads_config_with_direct_env_precedence():
     assert "DB mongodb+srv://u:p&q@cluster.example.com/db" in result.stdout
 
 
+def test_bom_in_config_file_does_not_hide_the_first_key(tmp_path, monkeypatch):
+    config = tmp_path / "config.env"
+    config.write_text("\ufeffAPI_ID=424242\n", encoding="utf-8")
+    monkeypatch.setenv("CONFIG_FILE", str(config))
+    monkeypatch.delenv("API_ID", raising=False)
+    try:
+        cv.load_config_env()
+        assert os.getenv("API_ID") == "424242"
+    finally:
+        os.environ.pop("API_ID", None)
+
+
+def test_config_file_supplied_by_b64_is_loaded(tmp_path):
+    config = tmp_path / "from-b64.env"
+    config.write_text("FROM_B64_FILE=888888\n", encoding="utf-8")
+    encoded = base64.b64encode(
+        f'CONFIG_FILE="{config.as_posix()}"\n'.encode("utf-8")
+    ).decode("ascii")
+    probe = (
+        "from Thunder.utils.config_values import load_config_env; "
+        "import os; load_config_env(); print('VALUE', os.getenv('FROM_B64_FILE'))"
+    )
+    result = run({"CONFIG_ENV_B64": encoded}, probe)
+    assert result.returncode == 0, result.stderr[-800:]
+    assert "VALUE 888888" in result.stdout
+
+
 def test_config_env_b64_beats_config_file():
     encoded = base64.b64encode(b"OWNER_ID=777777\n").decode("ascii").rstrip("=")
     probe = "from Thunder.vars import Var; print('OWNER_ID', Var.OWNER_ID)"
@@ -488,19 +542,48 @@ def test_resolve_config_file_checks_secret_path_when_local_absent(tmp_path, monk
         assert cv.resolve_config_file() == "config.env"
 
 
-def test_render_config_error_notes_config_env_b64_and_custom_path(tmp_path, monkeypatch):
-    err = cv.ConfigError(["API_ID is not set"])
-    monkeypatch.setenv("CONFIG_ENV_B64", "QVBJX0lEPTEK")
-    rendered_b64 = cv.render_config_error(err, False, str(tmp_path / "config.env"))
-    assert "CONFIG_ENV_B64: set" in rendered_b64
-    assert "NOT FOUND" not in rendered_b64
+def test_malformed_b64_and_missing_file_are_both_reported(tmp_path, monkeypatch):
+    missing = tmp_path / "missing.env"
+    monkeypatch.setenv("CONFIG_ENV_B64", "!!!not-base64!!!")
+    monkeypatch.setenv("CONFIG_FILE", str(missing))
+    cv.load_config_env()
+    rendered = cv.render_config_error(cv.ConfigError(["API_ID is not set"]), False, str(missing))
+    assert "CONFIG_ENV_B64: set but could not be decoded; ignored" in rendered
+    assert "could not be decoded" in rendered
+    assert "missing.env: NOT FOUND" in rendered
+    assert "Looked in:" in rendered
+    assert str(missing) in rendered
 
-    custom = tmp_path / "secret.env"
-    rendered_both = cv.render_config_error(err, True, str(custom))
-    assert str(custom) in rendered_both
-    assert "CONFIG_ENV_B64: set" in rendered_both
+
+def test_render_config_error_reports_actual_b64_and_file_state(tmp_path, monkeypatch):
+    err = cv.ConfigError(["API_ID is not set"])
+    missing = tmp_path / "config.env"
+    monkeypatch.setenv("CONFIG_FILE", str(missing))
+
+    previous_api_id = os.environ.get("API_ID")
+    monkeypatch.setenv("CONFIG_ENV_B64", "QVBJX0lEPTEK")
+    cv.load_config_env()
+    loaded = cv.render_config_error(err, False, str(missing))
+    assert "CONFIG_ENV_B64: loaded" in loaded
+    assert "config.env: NOT FOUND" in loaded
+    assert "Looked in:" in loaded
+    assert "set but could not be decoded" not in loaded
+
+    monkeypatch.setenv("CONFIG_ENV_B64", "!!!not-base64!!!")
+    cv.load_config_env()
+    failed = cv.render_config_error(err, False, str(missing))
+    assert "CONFIG_ENV_B64: set but could not be decoded" in failed
+    assert "NOT FOUND" in failed
 
     monkeypatch.delenv("CONFIG_ENV_B64")
+    cv.load_config_env()
+    custom = tmp_path / "secret.env"
     rendered_custom = cv.render_config_error(err, True, str(custom))
     assert str(custom) in rendered_custom
+    assert "secret.env:" in rendered_custom
     assert "CONFIG_ENV_B64" not in rendered_custom
+    # load_dotenv mutates os.environ directly; monkeypatch cannot undo that.
+    if previous_api_id is None:
+        os.environ.pop("API_ID", None)
+    else:
+        os.environ["API_ID"] = previous_api_id

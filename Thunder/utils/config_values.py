@@ -1,7 +1,6 @@
 """Parse config without importing Thunder; collect all problems with usable defaults."""
 
 import base64
-import binascii
 import io
 import ipaddress
 import logging
@@ -13,6 +12,9 @@ from dotenv import load_dotenv
 
 PROBLEMS: List[str] = []
 CORRECTIONS: List[str] = []
+CONFIG_SOURCE_NOTES: list[str] = []
+_CONFIG_ENV_B64_SET = False
+_CONFIG_ENV_B64_LOADED = False
 
 HEADER = "╠═════════════════ CHECKING CONFIGURATION ══════════════════╣"
 FOOTER = "╚═══════════════════════════════════════════════════════════╝"
@@ -35,11 +37,19 @@ class ConfigError(ValueError):
         super().__init__("; ".join(self.problems))
 
 
+def _strip_matching_quotes(text: str) -> str:
+    """Remove one matching quote pair only, then trim again."""
+    stripped = text.strip()
+    if len(stripped) >= 2 and stripped[0] in "\"'" and stripped[-1] == stripped[0]:
+        stripped = stripped[1:-1].strip()
+    return stripped
+
+
 def clean_env_str(raw: Optional[str], default: str = "") -> Tuple[str, bool]:
-    """Strip outer whitespace and quotes; return (value_or_default, changed)."""
+    """Strip outer whitespace and a matching quote pair; return (value_or_default, changed)."""
     if raw is None or not raw.strip():
         return default, False
-    cleaned = raw.strip().strip("\"'")
+    cleaned = _strip_matching_quotes(raw)
     if not cleaned:
         return default, False
     return cleaned, cleaned != raw
@@ -50,7 +60,7 @@ def parse_bool_env(raw: Optional[str], default: bool) -> Tuple[Optional[bool], b
     if raw is None or not raw.strip():
         return default, False
     stripped = raw.strip()
-    text = stripped.strip("\"'").lower()
+    text = _strip_matching_quotes(stripped).lower()
     if text in _TRUTHY or text in _FALSY:
         return (text in _TRUTHY), (raw != stripped or stripped.lower() != text)
     return None, False
@@ -69,16 +79,24 @@ def resolve_config_file() -> str:
 
 
 def _load_config_env_b64() -> bool:
+    """Decode CONFIG_ENV_B64 into the process environment without overriding it."""
+    global _CONFIG_ENV_B64_SET, _CONFIG_ENV_B64_LOADED
+    _CONFIG_ENV_B64_SET = False
+    _CONFIG_ENV_B64_LOADED = False
     raw, _ = clean_env_str(os.getenv("CONFIG_ENV_B64"), "")
     if not raw:
         return False
+    _CONFIG_ENV_B64_SET = True
     compact = "".join(raw.split())
     if "=" not in compact and len(compact) % 4 in (2, 3):
         compact += "=" * (4 - len(compact) % 4)
     try:
         decoded = base64.b64decode(compact, validate=True).decode("utf-8-sig")
-        return load_dotenv(stream=io.StringIO(decoded), override=False)
-    except (binascii.Error, UnicodeError, ValueError) as exc:
+        loaded = load_dotenv(stream=io.StringIO(decoded), override=False)
+        _CONFIG_ENV_B64_LOADED = True
+        return loaded
+    except ValueError as exc:
+        CONFIG_SOURCE_NOTES.append(f"CONFIG_ENV_B64 could not be decoded ({type(exc).__name__}); ignored")
         logging.getLogger(__name__).warning(
             "Ignoring CONFIG_ENV_B64 (%s); using process environment and config file only",
             type(exc).__name__,
@@ -88,13 +106,14 @@ def _load_config_env_b64() -> bool:
 
 def load_config_env() -> bool:
     """Load optional config env sources without replacing process environment values."""
-    config_path = resolve_config_file()
+    CONFIG_SOURCE_NOTES.clear()
     loaded_b64 = _load_config_env_b64()
+    # CONFIG_FILE may itself come from the decoded payload.
+    config_path = resolve_config_file()
     try:
-        loaded_file = load_dotenv(config_path, override=False)
-    except FileNotFoundError:
-        loaded_file = False
+        loaded_file = load_dotenv(config_path, override=False, encoding="utf-8-sig")
     except (OSError, UnicodeError) as exc:
+        CONFIG_SOURCE_NOTES.append(f"{config_path} could not be read ({type(exc).__name__}); ignored")
         logging.getLogger(__name__).warning(
             "Ignoring %s (%s); using process environment only",
             config_path,
@@ -226,7 +245,7 @@ def is_valid_host(host: str) -> bool:
 def normalise_host(raw: str) -> Tuple[str, Optional[int], List[str]]:
     """Split host/port; return invalid input unchanged for aggregate reporting."""
     notes: List[str] = []
-    text = raw.strip().strip("\"'")
+    text = _strip_matching_quotes(raw)
     if text != raw.strip():
         notes.append("quotes and spaces")
     while _SCHEME.match(text):
@@ -265,18 +284,27 @@ def normalise_host(raw: str) -> Tuple[str, Optional[int], List[str]]:
 
 def render_config_error(exc: ConfigError, config_found: bool = True,
                         config_path: Optional[str] = None) -> str:
-    """Distinguish a missing config file from invalid values."""
+    """Distinguish a missing config file from invalid values.
+
+    Source labels reflect the most recent load_config_env() call.
+    """
     lines = [HEADER]
     path = os.path.abspath(config_path or resolve_config_file())
-    has_b64 = bool(clean_env_str(os.getenv("CONFIG_ENV_B64"), "")[0])
+    label = os.path.basename(path) or CONFIG_FILE
     if config_found:
-        lines.append(f"   config.env: {path} (optional; environment values take precedence)")
-    if has_b64:
-        lines.append("   CONFIG_ENV_B64: set (optional; direct environment variables take precedence)")
-    if not config_found and not has_b64:
-        lines.append("   config.env: NOT FOUND")
+        lines.append(f"   {label}: {path} (optional; environment values take precedence)")
+    else:
+        lines.append(f"   {label}: NOT FOUND")
         lines.append(f"   Looked in: {path}")
+    if _CONFIG_ENV_B64_LOADED:
+        lines.append("   CONFIG_ENV_B64: loaded (optional; direct environment variables take precedence)")
+    elif _CONFIG_ENV_B64_SET:
+        lines.append("   CONFIG_ENV_B64: set but could not be decoded; ignored")
+    if not config_found and not _CONFIG_ENV_B64_LOADED:
         lines.append("   Values below came from the environment only.")
+    if CONFIG_SOURCE_NOTES:
+        lines.append("   Sources ignored:")
+        lines.extend(f"     - {note}" for note in CONFIG_SOURCE_NOTES)
     lines.append("")
     for problem in exc.problems:
         lines.append(f"   ✖ {problem}")

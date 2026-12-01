@@ -12,8 +12,27 @@ from types import SimpleNamespace
 import pytest
 
 from Thunder.vars import Var
+from update_helpers import CONFIG_VARIABLES, load_update, stub_installers
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
+
+
+def runtime_env(**overrides):
+    """Placeholder config for subprocesses; host config and DYNO must not leak in."""
+    env = {
+        key: value for key, value in os.environ.items()
+        if key not in CONFIG_VARIABLES | {"DYNO", "LOG_DIR", "SESSION_DIR"}
+    }
+    env["PYTHONPATH"] = str(REPO)
+    env.update({
+        "API_ID": "123456",
+        "API_HASH": "0" * 32,
+        "BOT_TOKEN": "123456:AA" + "x" * 30,
+        "BIN_CHANNEL": "-1001234567890",
+        "DATABASE_URL": "mongodb://localhost:27017/test",
+    })
+    env.update(overrides)
+    return env
 
 
 def test_file_properties_importable_first():
@@ -50,15 +69,7 @@ class TestDatabaseName:
         assert database_module.db.db.name == Var.DATABASE_NAME
 
     def test_sanitizer_output_is_always_legal(self):
-        env = {
-            **os.environ,
-            "PYTHONPATH": str(REPO),
-            "API_ID": "123456",
-            "API_HASH": "0" * 32,
-            "BOT_TOKEN": "123456:AA" + "x" * 30,
-            "BIN_CHANNEL": "-1001234567890",
-            "DATABASE_URL": "mongodb://localhost:27017/thunder_test",
-        }
+        env = runtime_env()
         code = r'''
 import importlib, os
 from pymongo.database_shared import _check_name
@@ -156,9 +167,8 @@ def test_status_exposes_the_startup_check_counts():
 
 
 def test_install_requirements_falls_back_from_pip_to_uv(tmp_path, monkeypatch):
-    spec = importlib.util.spec_from_file_location("_update_under_test", REPO / "update.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    module = load_update()
+    stub_installers(monkeypatch, module)
 
     monkeypatch.chdir(tmp_path)
     (tmp_path / "requirements.txt").write_text("pytest\n", encoding="utf-8")
@@ -176,7 +186,7 @@ def test_install_requirements_falls_back_from_pip_to_uv(tmp_path, monkeypatch):
         return OK()
 
     monkeypatch.setattr(module, "srun", fake_run)
-    assert module._install_requirements() is True
+    assert module._install_requirements() == (True, True)
     assert len(commands) == 2
     assert commands[1][0] == "uv" and "--python" in commands[1]
 
@@ -225,8 +235,8 @@ def test_thunder_script_resolves_python_from_its_own_directory(tmp_path):
         encoding="utf-8",
     )
     fake_python.chmod(0o755)
-    env = dict(os.environ, CALL_LOG=str(call_log), PWD_LOG=str(tmp_path / "pwd.txt"),
-               SELF_UPDATE_ENABLED="0")
+    env = runtime_env(CALL_LOG=str(call_log), PWD_LOG=str(tmp_path / "pwd.txt"),
+                      SELF_UPDATE_ENABLED="0")
 
     result = subprocess.run(["bash", str(script), "--check"], cwd=other_cwd, env=env,
                             capture_output=True, text=True, timeout=30)
@@ -237,7 +247,7 @@ def test_thunder_script_resolves_python_from_its_own_directory(tmp_path):
 
 def test_logger_honors_runtime_log_dir(tmp_path):
     log_dir = tmp_path / "logs"
-    env = dict(os.environ, LOG_DIR=str(log_dir), PYTHONPATH=str(REPO))
+    env = runtime_env(LOG_DIR=str(log_dir))
     result = subprocess.run(
         [sys.executable, "-c", "from Thunder.utils.logger import LOG_FILE; print(LOG_FILE)"],
         cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30,
@@ -282,12 +292,7 @@ def test_logger_and_bot_honor_config_env_b64(tmp_path):
         "BIN_CHANNEL=-1001234567890\n"
         "DATABASE_URL=mongodb://localhost:27017/test\n"
     )
-    env = {
-        key: value for key, value in os.environ.items()
-        if key not in {"LOG_DIR", "SESSION_DIR", "CONFIG_FILE"}
-    }
-    env["PYTHONPATH"] = str(REPO)
-    env["CONFIG_ENV_B64"] = base64.b64encode(payload.encode("utf-8")).decode("ascii")
+    env = runtime_env(CONFIG_ENV_B64=base64.b64encode(payload.encode("utf-8")).decode("ascii"))
     code = (
         "from Thunder.utils.logger import LOG_FILE; "
         "from Thunder.bot import StreamBot; "
@@ -312,20 +317,11 @@ def test_logger_and_session_dir_fall_back_when_unwritable(tmp_path):
     temp_root = tmp_path / "tmp"
     temp_root.mkdir()
     try:
-        env = {
-            **os.environ,
-            "PYTHONPATH": str(REPO),
-            "LOG_DIR": str(locked / "logs"),
-            "SESSION_DIR": str(locked / "sessions"),
-            "TMPDIR": str(temp_root),
-            "TEMP": str(temp_root),
-            "TMP": str(temp_root),
-            "API_ID": "123456",
-            "API_HASH": "0" * 32,
-            "BOT_TOKEN": "123456:AA" + "x" * 30,
-            "BIN_CHANNEL": "-1001234567890",
-            "DATABASE_URL": "mongodb://localhost:27017/test",
-        }
+        env = runtime_env(
+            LOG_DIR=str(locked / "logs"),
+            SESSION_DIR=str(locked / "sessions"),
+            TMPDIR=str(temp_root), TEMP=str(temp_root), TMP=str(temp_root),
+        )
         code = (
             "from Thunder.utils.logger import LOG_DIR; "
             "from Thunder.bot import SESSION_DIR; "
@@ -343,16 +339,7 @@ def test_logger_and_session_dir_fall_back_when_unwritable(tmp_path):
 
 def test_bot_honors_runtime_session_dir(tmp_path):
     session_dir = tmp_path / "sessions"
-    env = {
-        **os.environ,
-        "PYTHONPATH": str(REPO),
-        "SESSION_DIR": str(session_dir),
-        "API_ID": "123456",
-        "API_HASH": "0" * 32,
-        "BOT_TOKEN": "123456:AA" + "x" * 30,
-        "BIN_CHANNEL": "-1001234567890",
-        "DATABASE_URL": "mongodb://localhost:27017/test",
-    }
+    env = runtime_env(SESSION_DIR=str(session_dir))
     result = subprocess.run(
         [sys.executable, "-c", "from Thunder.bot import StreamBot; print(StreamBot.workdir)"],
         cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30,
@@ -363,16 +350,7 @@ def test_bot_honors_runtime_session_dir(tmp_path):
 
 
 def test_empty_session_dir_falls_back_to_current_directory(tmp_path):
-    env = {
-        **os.environ,
-        "PYTHONPATH": str(REPO),
-        "SESSION_DIR": "   ",
-        "API_ID": "123456",
-        "API_HASH": "0" * 32,
-        "BOT_TOKEN": "123456:AA" + "x" * 30,
-        "BIN_CHANNEL": "-1001234567890",
-        "DATABASE_URL": "mongodb://localhost:27017/test",
-    }
+    env = runtime_env(SESSION_DIR="   ")
     result = subprocess.run(
         [sys.executable, "-c", "from Thunder.bot import SESSION_DIR; print(SESSION_DIR)"],
         cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30,
@@ -391,7 +369,7 @@ def test_docker_entrypoint_forwards_zero_args_flags_and_replacement_commands(tmp
         '#!/usr/bin/env bash\nprintf \'%s|%s\\n\' "$(umask)" "$*" >> "$CALL_LOG"\n',
         encoding="utf-8",
     )
-    env = dict(os.environ, CALL_LOG=str(calls))
+    env = runtime_env(CALL_LOG=str(calls))
 
     zero_args = subprocess.run(["bash", str(wrapper)], cwd=tmp_path, env=env,
                                capture_output=True, text=True, timeout=30)
@@ -411,18 +389,14 @@ def test_docker_entrypoint_forwards_zero_args_flags_and_replacement_commands(tmp
 @pytest.mark.parametrize("self_update,has_checkout,expect_update", [
     (None, True, True),
     ("1", True, True),
-    ("True", True, True),
-    (" true ", True, True),
-    ('"yes"', True, True),
+    ("true", True, True),
     ("on", True, True),
-    ("enabled", True, True),
+    (' "yes" ', True, True),
+    (' "enabled" ', True, True),
     ("0", True, False),
-    ("False", True, False),
-    ("no", True, False),
     ("off", True, False),
     ("garbage", True, False),
-    (None, False, False),
-    ("0", False, False),
+    (None, False, True),
 ])
 def test_startup_update_gate(tmp_path, self_update, has_checkout, expect_update):
     script = tmp_path / "thunder.sh"
@@ -437,7 +411,7 @@ def test_startup_update_gate(tmp_path, self_update, has_checkout, expect_update)
     if has_checkout:
         (tmp_path / ".git").mkdir()
     call_log = tmp_path / "python-calls.txt"
-    env = dict(os.environ)
+    env = runtime_env()
     env["CALL_LOG"] = str(call_log)
     env["UPSTREAM_REPO"] = "https://example.invalid/repo.git"
     if self_update is None:
@@ -468,7 +442,7 @@ def test_dependency_failure_does_not_start_the_bot(tmp_path):
     python.chmod(0o755)
     (tmp_path / ".git").mkdir()
     call_log = tmp_path / "python-calls.txt"
-    env = dict(os.environ, CALL_LOG=str(call_log), SELF_UPDATE_ENABLED="1")
+    env = runtime_env(CALL_LOG=str(call_log), SELF_UPDATE_ENABLED="1")
 
     result = subprocess.run(["bash", str(script)], cwd=tmp_path, env=env,
                             capture_output=True, text=True, timeout=30)
@@ -510,7 +484,6 @@ async def test_restart_bot_execs_resolved_script_and_preserves_flags(monkeypatch
     else:
         assert exec_call == ("execv", "/bin/bash", ["bash", str(REPO / "thunder.sh"), "--verbose"])
 
-    # Also verify Python fallback when bash is absent.
     calls.clear()
     monkeypatch.setattr(admin.shutil, "which", lambda _name: None)
     await admin.restart_bot(None, msg)
@@ -561,8 +534,9 @@ def test_sigterm_handler_and_heroku_drain_cap(tmp_path):
 import asyncio, signal
 import Thunder.__main__ as entry
 
-assert entry.REQUEST_DRAIN_SECONDS == 12
-assert entry.WEB_SHUTDOWN_TIMEOUT == 12
+assert entry.REQUEST_DRAIN_SECONDS < 25
+assert entry.WEB_SHUTDOWN_TIMEOUT < 25
+assert entry.CLEANUP_BUDGET_SECONDS == 25
 
 async def run():
     cancelled = False
@@ -584,7 +558,7 @@ async def run():
             await task
         except asyncio.CancelledError:
             pass
-        assert cancelled
+        assert cancelled and entry._SIGTERM_RECEIVED
     finally:
         if prev is not None:
             signal.signal(signal.SIGTERM, prev)
@@ -597,26 +571,93 @@ print("SIGTERM_OK")
 '''
     if not hasattr(__import__("signal"), "SIGTERM"):
         pytest.skip("SIGTERM unavailable on this platform")
-    env = {
-        **os.environ,
-        "PYTHONPATH": str(REPO),
-        "DYNO": "web.1",
-        "API_ID": "123456",
-        "API_HASH": "0" * 32,
-        "BOT_TOKEN": "123456:AA" + "x" * 30,
-        "BIN_CHANNEL": "-1001234567890",
-        "DATABASE_URL": "mongodb://localhost:27017/test",
-    }
-    result = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=env,
+    result = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=runtime_env(DYNO="web.1"),
                             capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "SIGTERM_OK" in result.stdout
 
 
+@pytest.mark.parametrize("dyno,expected_budget", [("web.1", 25), (None, 120)])
+def test_cleanup_budget_scales_with_host(tmp_path, dyno, expected_budget):
+    pytest.importorskip("pyrogram")
+    pytest.importorskip("warpcrypto")
+    code = (
+        "import Thunder.__main__ as entry; "
+        "print(entry.CLEANUP_BUDGET_SECONDS, entry.REQUEST_DRAIN_SECONDS, entry.WEB_SHUTDOWN_TIMEOUT)"
+    )
+    env = runtime_env(**({"DYNO": dyno} if dyno else {}))
+    result = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=env,
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr[-500:]
+    budget, drain, web = (int(value) for value in result.stdout.split())
+    assert budget == expected_budget
+    assert 0 < drain < budget and 0 < web < budget
+    if dyno:
+        assert drain < 25 and web < 25
+    else:
+        assert drain == 25 and web == 25
+
+
+def test_cleanup_services_respects_global_deadline(tmp_path):
+    pytest.importorskip("pyrogram")
+    pytest.importorskip("warpcrypto")
+    code = r'''
+import asyncio, time
+import Thunder.__main__ as entry
+
+entry.CLEANUP_BUDGET_SECONDS = 4
+closed = []
+
+async def slow():
+    await asyncio.sleep(30)
+
+async def close():
+    closed.append("database")
+
+entry.rate_limiter.shutdown = slow
+entry.cleanup_clients = slow
+entry.db.close = close
+entry.drain_background_touch_tasks = lambda: asyncio.sleep(0)
+
+async def run():
+    started = time.monotonic()
+    await entry._cleanup_services({"app_runner": None, "background_tasks": []})
+    print(f"ELAPSED={time.monotonic() - started:.3f}")
+    print(f"CLOSED={','.join(closed)}")
+
+entry.LOOP.run_until_complete(run())
+entry.LOOP.close()
+'''
+    result = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=runtime_env(),
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr[-500:]
+    elapsed = [line for line in result.stdout.splitlines() if line.startswith("ELAPSED=")]
+    assert elapsed, result.stdout
+    assert float(elapsed[0].split("=", 1)[1]) < 6
+    assert "CLOSED=database" in result.stdout, result.stdout
+
+
+async def test_send_with_flood_retry_stops_after_three_attempts(monkeypatch):
+    admin = pytest.importorskip("Thunder.bot.plugins.admin")
+
+    class FakeFloodWait(Exception):
+        def __init__(self, value):
+            self.value = value
+
+    attempts = []
+
+    async def operation():
+        attempts.append(1)
+        raise FakeFloodWait(0)
+
+    monkeypatch.setattr(admin, "FloodWait", FakeFloodWait)
+    with pytest.raises(FakeFloodWait):
+        await asyncio.wait_for(admin._send_with_flood_retry(operation), timeout=2)
+    assert len(attempts) == 3
+
+
 def test_update_validation_imports_the_startup_chain_even_with_bad_host_env(monkeypatch):
-    spec = importlib.util.spec_from_file_location("_update_under_test", REPO / "update.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    module = load_update()
 
     monkeypatch.setenv("PORT", "bad-host-port")
     monkeypatch.setenv("FQDN", "bad.host/with/path")

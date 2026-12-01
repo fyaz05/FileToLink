@@ -172,18 +172,16 @@ async def initialize_clients(report=None):
                     _retain_for_cleanup(client_id, client)
                 raise
 
-            cancelled = any(isinstance(outcome, asyncio.CancelledError) for outcome in outcomes)
+            cancelled_error = None
+            first_error = None
             for (client_id, _key, _token, client), outcome in zip(to_check, outcomes):
                 if isinstance(outcome, BaseException):
                     _remove_routing(client_id)
                     _retain_for_cleanup(client_id, client)
-            if cancelled:
-                raise asyncio.CancelledError
-
-            first_error = None
-            for (client_id, _key, _token, client), outcome in zip(to_check, outcomes):
-                if isinstance(outcome, BaseException):
-                    if first_error is None:
+                    if isinstance(outcome, asyncio.CancelledError):
+                        if cancelled_error is None:
+                            cancelled_error = outcome
+                    elif first_error is None:
                         first_error = outcome
                     continue
 
@@ -203,6 +201,8 @@ async def initialize_clients(report=None):
                     if _client_active(client) and first_error is None:
                         first_error = RuntimeError(f"Unusable client {client_id} remained connected")
 
+            if cancelled_error is not None:
+                raise cancelled_error
             if first_error is not None:
                 raise first_error
 

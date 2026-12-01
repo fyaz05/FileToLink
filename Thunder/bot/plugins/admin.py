@@ -121,11 +121,13 @@ async def _run_secondary_client_checks(report) -> None:
 
 
 async def _send_with_flood_retry(operation) -> None:
-    while True:
+    for attempt in range(3):
         try:
             await operation()
             return
         except FloodWait as e:
+            if attempt == 2:
+                raise
             logger.debug(f"FloodWait during Telegram delivery: sleep {e.value}s")
             await asyncio.sleep(e.value)
 
@@ -291,11 +293,18 @@ async def restart_bot(client: Client, message: Message):
     script = repo_dir / "thunder.sh"
     bash = shutil.which("bash")
     extra_args = sys.argv[1:]
-    _flush_for_exec()
     os.chdir(repo_dir)
-    if os.name != "nt" and bash and script.is_file():
-        os.execv(bash, ["bash", str(script), *extra_args])
-    os.execv(sys.executable, [sys.executable, "-m", "Thunder", *extra_args])
+    try:
+        # Flush only once exec is imminent: a failed exec must leave logging on.
+        if os.name != "nt" and bash and script.is_file():
+            _flush_for_exec()
+            os.execv(bash, ["bash", str(script), *extra_args])
+        _flush_for_exec()
+        os.execv(sys.executable, [sys.executable, "-m", "Thunder", *extra_args])
+    except OSError as e:
+        listener.start()
+        logger.error(f"Could not restart the bot: {e}", exc_info=True)
+        await reply(message, text=MSG_ERROR_GENERIC)
 
 
 @StreamBot.on_message(filters.command("log") & owner_filter)

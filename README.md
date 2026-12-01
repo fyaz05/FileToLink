@@ -156,8 +156,8 @@ base64-encoded `config.env` via `CONFIG_ENV_B64` (direct env vars still win).
 | `MAX_QUEUE_SIZE` | Queue size | `100` |
 | `GLOBAL_RATE_LIMIT` | Global limiting | `False` |
 | `MAX_GLOBAL_REQUESTS_PER_MINUTE` | Global limit | `4` |
-| `SELF_UPDATE_ENABLED` | Allow self-update in git checkouts; container images disable it | `True` (`False` in the image) |
-| `UPSTREAM_REPO` | Git repo to self-update from; clean, fast-forward git checkouts only | `https://github.com/fyaz05/FileToLink` |
+| `SELF_UPDATE_ENABLED` | Allow self-update; container images and Heroku dynos disable it | `True` (`False` in the image) |
+| `UPSTREAM_REPO` | Git repo to self-update from; a missing checkout is initialised from it on first update | `https://github.com/fyaz05/FileToLink` |
 | `UPSTREAM_BRANCH` | Branch `UPSTREAM_REPO` updates from | `main` |
 | `CONFIG_FILE` | Custom path to a `config.env` file | `config.env` (or `/etc/secrets/config.env`) |
 | `CONFIG_ENV_B64` | Base64-encoded `config.env` payload (direct env vars win) | *(empty)* |
@@ -341,6 +341,10 @@ Local runs use uid `10001`; Heroku assigns a different non-root UID. Logs and Te
 sessions under `/tmp/thunder` are ephemeral. `SELF_UPDATE_ENABLED` defaults off and
 the image lacks `.git`/Git, so redeploy instead of restarting to update.
 
+For a source-only install (no `.git`), the first self-update creates a checkout from
+`UPSTREAM_REPO`. Generated files (`config.env`, logs, sessions, venvs) are preserved;
+local `.py` edits are replaced. Containers and dynos still require a redeploy.
+
 <details>
 <summary>Alternative: mount a local config.env</summary>
 
@@ -445,7 +449,7 @@ To add more environment variables after deployment, use the Koyeb dashboard unde
    heroku create your-app-name --region eu
    heroku stack:set container
    ```
-3. Set your config vars (setting or removing one restarts the app and creates a new release; Heroku assigns `PORT` dynamically, so do not set `PORT` manually):
+3. Set config vars (changing one restarts the app; `PORT` is injected — do not set it):
    ```bash
    heroku config:set API_ID="your_id" API_HASH="your_hash" BOT_TOKEN="your_token" \
      BIN_CHANNEL="-100xxx" OWNER_ID="your_id" FQDN="your-app-name.herokuapp.com" \
@@ -465,11 +469,10 @@ To add more environment variables after deployment, use the Koyeb dashboard unde
    ```bash
    heroku ps:scale web=1
    ```
-7. A manual dyno restart only restarts the current image. The container has no `.git`
-   checkout or Git binary, so `UPSTREAM_REPO` and `UPSTREAM_BRANCH` are ignored and
-   self-update is disabled. Push updated code and deploy again to release a new image.
+7. A dyno restart keeps the current image: there is no `.git`, so self-update is
+   skipped. Push updated code and redeploy.
 
-> **Note:** Heroku provides HTTPS (`FQDN=your-app-name.herokuapp.com`, `HAS_SSL=True`), ignores `USER` and `EXPOSE`, and kills stopping dynos 30s after `SIGTERM` (`R12`) — shutdown timeouts cap automatically when `DYNO` is set, and `/tmp/thunder` keeps runtime state writable (ephemeral). See [Configuration](#configuration) for variable details.
+> **Heroku:** HTTPS via `FQDN=app.herokuapp.com` + `HAS_SSL=True`; `PORT` is injected, `USER`/`EXPOSE` ignored, UID is non-root. `SIGTERM`→`SIGKILL` is ~30s (R12): cleanup caps (~25s +1s DB) reduce risk, not eliminate it. `/tmp/thunder` is ephemeral. See [Configuration](#configuration).
 
 ## Reverse Proxy Setup
 
@@ -576,7 +579,7 @@ Your reverse proxy now streams files securely behind Cloudflare!
 **Q: Why isn't my bot responding after setup?**
 A: Usually a configuration issue. Check:
 
-1. **Verify environment/config vars**: Set all essential variables (`API_ID`, `API_HASH`, `BOT_TOKEN`, `BIN_CHANNEL`, `DATABASE_URL`). Local installs may use `config.env`, and containers may use `CONFIG_ENV_B64` or `CONFIG_FILE`.
+1. **Verify config**: Set `API_ID`, `API_HASH`, `BOT_TOKEN`, `BIN_CHANNEL`, `DATABASE_URL`. Locally use `config.env`; containers use `CONFIG_ENV_B64` or `CONFIG_FILE`.
 2. **Use environment settings**: Do not edit `vars.py` or `config_sample.env`. Process environment values always override `config.env`.
 3. **Check Logs**: Review console logs on your server or host (Koyeb, Render, Heroku) for startup errors.
 
