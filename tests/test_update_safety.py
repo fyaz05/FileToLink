@@ -18,6 +18,16 @@ SESSIONS_COLS = ("dc_id INTEGER PRIMARY KEY, api_id INTEGER, test_mode INTEGER, 
 SESSIONS_COLS_V7 = SESSIONS_COLS + ", server_address TEXT, port INTEGER"
 
 
+@pytest.fixture(autouse=True)
+def clean_shared_markers(tmp_path):
+    markers = [tmp_path.parent / name for name in (".thunder-bootstrap", ".thunder-rebootstrap")]
+    for marker in markers:
+        marker.unlink(missing_ok=True)
+    yield
+    for marker in markers:
+        marker.unlink(missing_ok=True)
+
+
 def _write_session(path, version, columns=SESSIONS_COLS, update_state=True,
                    username_peer_id=False, extra_columns=0):
     """Write a session shaped like the claimed version."""
@@ -190,6 +200,51 @@ def test_rebootstrap_marker_recovers_a_stale_checkout(tmp_path, monkeypatch):
     assert not (tmp_path / ".thunder-rebootstrap").exists()
 
 
+def test_local_state_collision_detects_generated_descendants(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    module = load_update()
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "local.env").write_text("secret\n", encoding="utf-8")
+
+    class Tracked:
+        returncode = 0
+        stdout = b"data\0"
+        stderr = b""
+
+    monkeypatch.setattr(module, "_git", lambda *args, **kwargs: Tracked())
+
+    assert module._local_state_collision() == str(Path("data") / "local.env")
+
+
+def test_validation_timeout_is_a_failed_validation(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    module = load_update()
+
+    def timeout(command, **kwargs):
+        raise subprocess.TimeoutExpired(command, kwargs.get("timeout", 1))
+
+    monkeypatch.setattr(module, "srun", timeout)
+
+    assert module._validate() is False
+
+
+def test_bootstrap_timeout_does_not_log_upstream_credentials(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    module = load_update()
+    messages = []
+    monkeypatch.setattr(module.logger, "error", messages.append)
+
+    def timeout(*command, **kwargs):
+        if "init" in command:
+            return type("Done", (), {"returncode": 0})()
+        raise subprocess.TimeoutExpired(command, kwargs.get("timeout", 1))
+
+    monkeypatch.setattr(module, "_git", timeout)
+
+    assert module._bootstrap_checkout("https://user:secret-token@example.invalid/repo.git", "main") is False
+    assert "secret-token" not in " ".join(messages)
+
+
 def test_remote_probe_timeout_is_reported(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     module = load_update()
@@ -357,8 +412,8 @@ def test_missing_installers_do_not_raise_dependency_update_error(tmp_path, monke
     assert module._install_requirements() == (False, False)
 
 
-def test_pip_reports_no_module_without_uv_is_a_safe_abort(tmp_path, monkeypatch):
-    """A pip that cannot load itself changed nothing; without uv this is exit 1."""
+def test_failed_pip_without_uv_is_treated_as_unsafe(tmp_path, monkeypatch):
+    """A failed pip invocation is assumed to have touched packages."""
     monkeypatch.chdir(tmp_path)
     module = load_update()
     stub_installers(monkeypatch, module, pip=True, uv=False)
@@ -371,11 +426,12 @@ def test_pip_reports_no_module_without_uv_is_a_safe_abort(tmp_path, monkeypatch)
 
     monkeypatch.setattr(module, "srun", lambda *args, **kwargs: MissingPip())
 
-    assert module._install_requirements() == (False, False)
+    with pytest.raises(module.DependencyUpdateError):
+        module._install_requirements()
 
 
-def test_broken_pip_and_uv_that_cannot_launch_is_a_safe_abort(tmp_path, monkeypatch):
-    """Neither attempt can have touched packages, so this must not become exit 2."""
+def test_failed_pip_and_uv_that_cannot_launch_is_treated_as_unsafe(tmp_path, monkeypatch):
+    """Only the availability probes can prove nothing was installed."""
     monkeypatch.chdir(tmp_path)
     module = load_update()
     stub_installers(monkeypatch, module)
@@ -393,7 +449,8 @@ def test_broken_pip_and_uv_that_cannot_launch_is_a_safe_abort(tmp_path, monkeypa
 
     monkeypatch.setattr(module, "srun", fake_run)
 
-    assert module._install_requirements() == (False, False)
+    with pytest.raises(module.DependencyUpdateError):
+        module._install_requirements()
 
 
 def test_no_module_named_pip_falls_back_to_uv(tmp_path, monkeypatch):
@@ -426,7 +483,7 @@ def test_no_module_named_pip_falls_back_to_uv(tmp_path, monkeypatch):
 def test_no_installer_exits_one_and_thunder_starts_the_bot(tmp_path):
     """An unavailable installer aborts safely; thunder.sh then starts the bot on rc 1."""
     upstream_root, bare = make_upstream()
-    sandbox = make_sandbox()
+    root, sandbox = make_sandbox()
     try:
         # Hide pip from find_spec and make -m pip fail; uv stays off PATH.
         stub = tmp_path / "pythonpath"
@@ -460,7 +517,7 @@ def test_no_installer_exits_one_and_thunder_starts_the_bot(tmp_path):
         assert (sandbox / "config.env").read_text(encoding="utf-8").startswith("KEEP_ME")
         assert "Nothing in the environment was changed" in result.stdout + result.stderr
     finally:
-        force_rmtree(sandbox)
+        force_rmtree(root)
         force_rmtree(upstream_root)
 
     bash = bash_executable()
@@ -491,9 +548,19 @@ def test_no_installer_exits_one_and_thunder_starts_the_bot(tmp_path):
     assert "FAKE PYTHON: -m Thunder --verbose" in launched.stdout, \
         "rc 1 must fall through to starting the bot"
 
+    launch_env["FAKE_UPDATE_RC"] = "3"
+    busy = subprocess.run([bash, "thunder.sh", "--verbose"], cwd=launch, env=launch_env,
+                          capture_output=True, text=True, timeout=60)
+    assert busy.returncode == 3, busy.stderr[-500:]
+    assert "another update is running" in busy.stderr
+    assert "FAKE PYTHON: -m Thunder" not in busy.stdout
 
-def test_main_returns_unsafe_status_after_dependency_failure(monkeypatch):
+
+def test_main_returns_unsafe_status_after_dependency_failure(tmp_path, monkeypatch):
     module = load_update()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(module, "__file__", str(tmp_path / "update.py"))
+    monkeypatch.delenv("UPSTREAM_REPO", raising=False)
     monkeypatch.setattr(module, "UPSTREAM_REPO", "https://example.invalid/repo.git")
 
     def fail(*args, **kwargs):
@@ -505,17 +572,17 @@ def test_main_returns_unsafe_status_after_dependency_failure(monkeypatch):
 
 
 def test_refuses_when_upstream_unset():
-    sandbox = make_sandbox()
+    root, sandbox = make_sandbox()
     try:
         result = run_update(sandbox, upstream="")
         assert result.returncode == 0
         assert (sandbox / ".git" / "CANARY").exists()
     finally:
-        force_rmtree(sandbox)
+        force_rmtree(root)
 
 
 def test_refuses_when_git_is_missing():
-    sandbox = make_sandbox()
+    root, sandbox = make_sandbox()
     try:
         env = dict(BASE_ENV)
         env["UPSTREAM_REPO"] = "https://example.invalid/x.git"
@@ -526,32 +593,33 @@ def test_refuses_when_git_is_missing():
         assert result.returncode == 1
         assert (sandbox / ".git" / "CANARY").exists(), "history must survive"
     finally:
-        force_rmtree(sandbox)
+        force_rmtree(root)
 
 
-def test_concurrent_update_is_skipped_without_touching_the_tree():
-    sandbox = make_sandbox()
-    lock = sandbox.parent / ".thunder-update.lock"
+def test_concurrent_update_is_skipped_without_touching_the_tree(monkeypatch):
+    root, sandbox = make_sandbox()
+    monkeypatch.chdir(sandbox)
+    module = load_update()
+    lock_fd = module._acquire_lock()
+    assert lock_fd is not None
     try:
-        lock.write_text(str(os.getpid()), encoding="utf-8")
         env = dict(BASE_ENV)
         env["UPSTREAM_REPO"] = "https://example.invalid/x.git"
         result = subprocess.run([sys.executable, "update.py"], cwd=sandbox, env=env,
                                 capture_output=True, text=True, timeout=180)
 
-        assert result.returncode == 1, result.stderr[-500:]
+        assert result.returncode == 3, result.stderr[-500:]
         assert "already running" in (result.stdout + result.stderr)
-        assert lock.exists(), "the other process's lock must be left alone"
         assert (sandbox / "config.env").read_text(encoding="utf-8") == "KEEP_ME=1\n"
         assert not (sandbox / "UPSTREAM_MARKER.txt").exists()
     finally:
-        lock.unlink(missing_ok=True)
-        force_rmtree(sandbox)
+        module._release_lock(lock_fd)
+        force_rmtree(root)
 
 
 def test_bootstrap_without_git_fails_safely():
     """A bootstrap that cannot run git leaves a source-only deployment untouched."""
-    sandbox = make_sandbox()
+    root, sandbox = make_sandbox()
     try:
         force_rmtree(sandbox / ".git")
         assert not (sandbox / ".git").exists()
@@ -567,35 +635,35 @@ def test_bootstrap_without_git_fails_safely():
         assert (sandbox / "config.env").exists(), "nothing may be touched"
         assert (sandbox / "update.py").exists(), "code must be left intact"
     finally:
-        force_rmtree(sandbox)
+        force_rmtree(root)
 
 
 def test_refuses_unreachable_remote(tmp_path):
-    sandbox = make_sandbox()
+    root, sandbox = make_sandbox()
     try:
         missing = (tmp_path / "missing.git").as_uri()
         result = run_update(sandbox, upstream=missing)
         assert result.returncode == 1
         assert (sandbox / ".git" / "CANARY").exists(), "history must survive"
     finally:
-        force_rmtree(sandbox)
+        force_rmtree(root)
 
 
 def test_refuses_missing_branch():
     root, bare = make_upstream()
-    sandbox = make_sandbox()
+    root, sandbox = make_sandbox()
     try:
         result = run_update(sandbox, upstream=str(bare), branch="does-not-exist")
         assert result.returncode == 1
         assert (sandbox / ".git" / "CANARY").exists()
     finally:
-        force_rmtree(sandbox)
+        force_rmtree(root)
         force_rmtree(root)
 
 
 def test_successful_update_applies_upstream_and_keeps_config_and_history():
     root, bare = make_upstream()
-    sandbox = make_sandbox()
+    root, sandbox = make_sandbox()
     try:
         result = run_update(sandbox, upstream=str(bare))
         assert result.returncode == 0, result.stderr[-500:]
@@ -608,26 +676,26 @@ def test_successful_update_applies_upstream_and_keeps_config_and_history():
                                  capture_output=True, text=True, timeout=120)
         assert not remotes.stdout.strip(), "the updater must not add or change remotes"
     finally:
-        force_rmtree(sandbox)
+        force_rmtree(root)
         force_rmtree(root)
 
 
 def test_update_is_idempotent():
     root, bare = make_upstream()
-    sandbox = make_sandbox()
+    root, sandbox = make_sandbox()
     try:
         assert run_update(sandbox, upstream=str(bare)).returncode == 0
         assert run_update(sandbox, upstream=str(bare)).returncode == 0
         assert (sandbox / "config.env").exists()
     finally:
-        force_rmtree(sandbox)
+        force_rmtree(root)
         force_rmtree(root)
 
 
 def test_broken_upstream_rolls_back():
     """A broken upstream that fails bytecode compilation is rolled back."""
     root, bare = make_upstream(broken=True)
-    sandbox = make_sandbox()
+    root, sandbox = make_sandbox()
     try:
         result = run_update(sandbox, upstream=str(bare))
         # Installer ran: exit 2.
@@ -637,5 +705,5 @@ def test_broken_upstream_rolls_back():
         assert (sandbox / "config.env").exists()
         assert (sandbox / "update.py").exists(), "original code restored"
     finally:
-        force_rmtree(sandbox)
+        force_rmtree(root)
         force_rmtree(root)

@@ -156,7 +156,7 @@ def bool_env(name: str, default: bool) -> bool:
     raw = os.getenv(name)
     parsed, corrected = parse_bool_env(raw, default)
     if parsed is None:
-        PROBLEMS.append(f"{name} must be True or False, not {raw.strip()!r}")
+        PROBLEMS.append(f"{name} must be True or False, not {(raw or '').strip()!r}")
         return default
     if corrected:
         CORRECTIONS.append(name)

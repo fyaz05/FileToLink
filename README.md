@@ -441,7 +441,11 @@ To add more environment variables after deployment, use the Koyeb dashboard unde
 
 ### Deploy to Heroku
 
-> **Note:** `heroku stack:set container` and `heroku.yml` apply to **Cedar**-generation apps only (unsupported on Fir).
+<a href="https://colab.research.google.com/github/fyaz05/Resources/blob/main/FileToLink/FileToLink_Heroku_Deploy.ipynb"><img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab" height="40"></a>
+
+Deploy a branch or your own fork. Manual steps below.
+
+> **Note:** Cedar only; Fir does not support the `container` stack.
 
 1. Install the [Heroku CLI](https://devcenter.heroku.com/articles/heroku-cli) and login.
 2. Create a Cedar-generation app in the EU region (required for GDPR compliance):

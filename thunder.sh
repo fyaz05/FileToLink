@@ -45,6 +45,10 @@ if [ "$update_enabled" != "0" ]; then
         echo "update aborted after dependency changes; repair the environment before restarting" >&2
         exit "$update_status"
     fi
+    if [ "$update_status" -eq 3 ]; then
+        echo "another update is running; not starting the bot" >&2
+        exit "$update_status"
+    fi
     if [ "$update_status" -ne 0 ]; then
         echo "update skipped or failed; starting with current code"
     fi

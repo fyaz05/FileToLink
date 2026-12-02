@@ -23,8 +23,8 @@ LOG_DIR, _ = clean_env_str(os.getenv("LOG_DIR"), _default_log_dir)
 LOG_FILE = os.path.join(LOG_DIR, "bot.txt")
 
 logging._srcfile = None
-logging.logThreads = 0
-logging.logProcesses = 0
+logging.logThreads = False
+logging.logProcesses = False
 
 log_queue = queue.Queue(maxsize=10000)
 

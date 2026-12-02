@@ -194,6 +194,7 @@ def test_install_requirements_falls_back_from_pip_to_uv(tmp_path, monkeypatch):
 def _sandbox_skip(module_name="update_helpers"):
     path = REPO / "tests" / f"{module_name}.py"
     spec = importlib.util.spec_from_file_location(f"_sandbox_skip_{module_name}", path)
+    assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module.SKIP
@@ -529,6 +530,7 @@ async def test_shell_command_large_output_attaches_document_without_keyerror(mon
     assert sent[0][2] == ParseMode.HTML
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="SIGTERM semantics are POSIX-specific")
 def test_sigterm_handler_and_heroku_drain_cap(tmp_path):
     code = r'''
 import asyncio, signal

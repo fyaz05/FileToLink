@@ -11,13 +11,13 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent.parent
 
 # Fixed metadata gives fixtures a shared base commit.
-GIT_ENV = {
-    **os.environ,
+GIT_ENV = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+GIT_ENV.update({
     "GIT_AUTHOR_DATE": "2020-01-01T00:00:00Z",
     "GIT_COMMITTER_DATE": "2020-01-01T00:00:00Z",
     "GIT_CONFIG_GLOBAL": os.devnull,
     "GIT_CONFIG_NOSYSTEM": "1",
-}
+})
 
 PLATFORM_VARIABLES = {
     "KOYEB_PUBLIC_DOMAIN", "RENDER_EXTERNAL_URL", "RAILWAY_PUBLIC_DOMAIN",
@@ -58,6 +58,7 @@ SKIP = shutil.ignore_patterns("__pycache__", "logs", "*.session*", "*.env", "*.t
 def load_update():
     """Import update.py so its helpers can be called directly."""
     spec = importlib.util.spec_from_file_location("_update_under_test", REPO / "update.py")
+    assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -175,8 +176,9 @@ def _git_in(target):
 
 def make_sandbox():
     """A copy of the project with a real git repository and a config.env to protect."""
-    target = Path(tempfile.mkdtemp(prefix="thunder_upd_"))
-    shutil.copytree(REPO, target, dirs_exist_ok=True, ignore=SKIP)
+    root = Path(tempfile.mkdtemp(prefix="thunder_upd_"))
+    target = root / "app"
+    shutil.copytree(REPO, target, ignore=SKIP)
     force_rmtree(target / ".git")
     (target / "config.env").write_text("KEEP_ME=1\n", encoding="utf-8")
 
@@ -188,7 +190,7 @@ def make_sandbox():
     git("commit", "-qm", "deployment state")
     git("branch", "-M", "main")
     (target / ".git" / "CANARY").write_text("history that must survive\n", encoding="utf-8")
-    return target
+    return root, target
 
 
 def make_source_deployment():

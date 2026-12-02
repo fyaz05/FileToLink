@@ -1,6 +1,11 @@
 import errno
 import importlib.util
 import os
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 from fnmatch import fnmatch
 from os import chdir, chmod, environ, listdir, path, remove, replace, rmdir, stat
 from pathlib import Path, PurePath
@@ -24,6 +29,7 @@ _LOCK = path.join("..", ".thunder-update.lock")
 _CONFIG_BACKUP = path.join("..", ".config.env.thunder.tmp")
 _GIT_NETWORK_TIMEOUT = 30
 _INSTALL_TIMEOUT = 300
+_VALIDATE_TIMEOUT = 120
 
 
 class DependencyUpdateError(RuntimeError):
@@ -174,24 +180,22 @@ def _preflight(repo: str, branch: str) -> bool | str | None:
             pass
         return _BOOTSTRAP
 
+    if path.exists(_BOOTSTRAP_MARKER):
+        logger.warning("Rebuilding the checkout left by an interrupted bootstrap.")
+        _drop_checkout()
+        if path.lexists(".git"):
+            logger.error("Could not remove the interrupted checkout; retry on the next start.")
+            return False
+        return _BOOTSTRAP
+
     try:
         head = _git("rev-parse", "--verify", "--quiet", "HEAD")
     except OSError as e:
         logger.error(f"Could not inspect the checkout: {e}.")
         return False
     if head.returncode != 0:
-        # Only an interrupted bootstrap may be replaced; user checkouts stay untouched.
-        if not path.exists(_BOOTSTRAP_MARKER):
-            logger.error(
-                "The checkout has no commits and no bootstrap was in progress; "
-                "refusing to replace it.")
-            return False
-        logger.warning("Rebuilding the empty checkout left by an interrupted bootstrap.")
-        _drop_checkout()
-        if path.lexists(".git"):
-            logger.error("Could not remove the empty checkout; retry on the next start.")
-            return False
-        return _BOOTSTRAP
+        logger.error("The checkout has no commits and no bootstrap was in progress; refusing to replace it.")
+        return False
 
     try:
         status = _git("status", "--porcelain")
@@ -295,7 +299,8 @@ def _rollback(head: str = "") -> None:
 
 def _local_state_collision() -> str | None:
     try:
-        tracked = _git("ls-tree", "-r", "--name-only", "FETCH_HEAD", timeout=_GIT_NETWORK_TIMEOUT)
+        tracked = _git("ls-tree", "-r", "-z", "--name-only", "FETCH_HEAD",
+                       timeout=_GIT_NETWORK_TIMEOUT)
     except TimeoutExpired:
         logger.error(f"Could not inspect the upstream tree (timed out after {_GIT_NETWORK_TIMEOUT}s).")
         return None
@@ -305,9 +310,21 @@ def _local_state_collision() -> str | None:
     if tracked.returncode != 0:
         logger.error("Could not inspect the upstream tree.")
         return None
-    for relative in (tracked.stdout or b"").decode("utf-8", "replace").splitlines():
-        if relative != "config_sample.env" and _generated_relative(relative) and path.lexists(relative):
+    for raw in (tracked.stdout or b"").split(b"\0"):
+        if not raw:
+            continue
+        relative = os.fsdecode(raw)
+        if relative == "config_sample.env" or not path.lexists(relative):
+            continue
+        if _generated_relative(relative):
             return relative
+        # An upstream file can replace a local directory holding generated state.
+        if path.isdir(relative) and not path.islink(relative):
+            for root, _dirs, files in os.walk(relative):
+                for name in files + _dirs:
+                    candidate = path.join(root, name)
+                    if _generated_relative(path.relpath(candidate)):
+                        return candidate
     return ""
 
 
@@ -410,15 +427,14 @@ def _bootstrap_checkout(repo: str, branch: str) -> bool:
             logger.error("Could not apply upstream files during bootstrap.")
             return False
         ok = True
-        try:
-            remove(_BOOTSTRAP_MARKER)
-        except OSError:
-            pass
         logger.warning(
             "Initialised a git checkout from upstream; local code edits were replaced, "
             "generated files were kept.")
         return True
-    except (OSError, TimeoutExpired) as e:
+    except TimeoutExpired:
+        logger.error(f"Bootstrap timed out after {_GIT_NETWORK_TIMEOUT}s fetching {_redact_url(repo)}.")
+        return False
+    except OSError as e:
         logger.error(f"Could not bootstrap a git checkout: {e}")
         return False
     finally:
@@ -476,15 +492,6 @@ def _install_requirements() -> tuple[bool, bool]:
             last_error = f"{command[0]} timed out after {_INSTALL_TIMEOUT}s"
             continue
         detail = (result.stderr or b"").decode("utf-8", "replace")
-        if "No module named pip" in detail and command[0] != "uv":
-            # find_spec can see pip while the interpreter cannot load it.
-            if not uv_available:
-                logger.error(
-                    "pip is unavailable to the interpreter and uv is not installed; "
-                    "update aborted. Nothing in the environment was changed.")
-                return False, False
-            last_error = "pip module is unavailable to the running interpreter"
-            continue
         command_ran = True
         if result.returncode == 0:
             return True, True
@@ -540,7 +547,11 @@ def _validate() -> bool:
             [executable, "-m", "compileall", "-q", "Thunder", "update.py"],
             capture_output=True,
             stdin=DEVNULL,
+            timeout=_VALIDATE_TIMEOUT,
         )
+    except TimeoutExpired:
+        logger.error(f"Bytecode compilation timed out after {_VALIDATE_TIMEOUT}s.")
+        return False
     except OSError as e:
         logger.error(f"Could not run compileall: {e}")
         return False
@@ -559,7 +570,11 @@ def _validate() -> bool:
             capture_output=True,
             stdin=DEVNULL,
             env=_probe_env(),
+            timeout=_VALIDATE_TIMEOUT,
         )
+    except TimeoutExpired:
+        logger.error(f"The application import probe timed out after {_VALIDATE_TIMEOUT}s.")
+        return False
     except OSError as e:
         logger.error(f"Could not import the application: {e}")
         return False
@@ -632,7 +647,8 @@ def _stale_sessions() -> list[str]:
                 return True
             finally:
                 try:
-                    await storage.conn.close()
+                    if storage.conn is not None:
+                        await storage.conn.close()
                 except Exception:
                     pass
 
@@ -652,46 +668,44 @@ def _stale_sessions() -> list[str]:
 
 
 def _acquire_lock() -> int | None:
-    """Serialize updaters: every state file lives at a fixed path beside the tree."""
-    for _attempt in range(2):
-        try:
-            fd = os.open(_LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError:
-            try:
-                with open(_LOCK, encoding="utf-8") as handle:
-                    owner = int(handle.read().strip())
-                os.kill(owner, 0)
-            except (OSError, ValueError):
-                try:
-                    remove(_LOCK)
-                except OSError:
-                    return None
-                continue
-            logger.error("Another update is already running; skipping this one.")
-            return None
-        except OSError as e:
-            logger.error(f"Could not create the update lock: {e}")
-            return None
-        try:
-            os.write(fd, str(os.getpid()).encode("ascii"))
-        except OSError:
+    """Hold an OS-backed lock for the whole update; never unlink a held lock."""
+    fd = None
+    try:
+        fd = os.open(_LOCK, os.O_CREAT | os.O_RDWR, 0o600)
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        else:
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            if not os.fstat(fd).st_size:
+                os.write(fd, b"0")
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    except OSError:
+        if fd is not None:
             os.close(fd)
-            return None
-        return fd
-    return None
+        logger.error("Another update is already running; skipping this one.")
+        return None
+    return fd
 
 
 def _release_lock(fd: int) -> None:
     try:
-        os.close(fd)
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        else:
+            import msvcrt
+
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    except OSError as e:
+        logger.error(f"Could not release the update lock: {e}")
     finally:
-        try:
-            remove(_LOCK)
-        except OSError:
-            pass
+        os.close(fd)
 
 
-def _run_update(repo: str, branch: str) -> bool | None:
+def _run_update(repo: str, branch: str) -> bool | str | None:
     preflight = _preflight(repo, branch)
     bootstrapped = False
     if preflight == _BOOTSTRAP:
@@ -731,6 +745,12 @@ def _run_update(repo: str, branch: str) -> bool | None:
     # leftover from a killed run can be recovered later.
     if path.exists(_CONFIG_BACKUP) and not path.islink(_CONFIG_BACKUP):
         remove(_CONFIG_BACKUP)
+    if path.islink("config.env"):
+        logger.error("config.env is a symlink; refusing to replace it with a backup.")
+        if bootstrapped:
+            _rollback("")
+            _drop_checkout()
+        return False
     if path.exists("config.env"):
         try:
             _move_file("config.env", _CONFIG_BACKUP)
@@ -762,6 +782,11 @@ def _run_update(repo: str, branch: str) -> bool | None:
             restore()
             return False
 
+        if bootstrapped:
+            try:
+                remove(_BOOTSTRAP_MARKER)
+            except OSError:
+                pass
         logger.info("Successfully updated with Latest Updates!")
 
         # Advisory: never turns a good update into a failed one.
@@ -776,34 +801,41 @@ def _run_update(repo: str, branch: str) -> bool | None:
 
         return True
     except DependencyUpdateError:
-        restore()
+        try:
+            restore()
+        except OSError as e:
+            logger.error(f"Rollback failed after an unsafe update: {e}")
         raise
     finally:
         if path.exists(_CONFIG_BACKUP) and not path.islink(_CONFIG_BACKUP):
-            _move_file(_CONFIG_BACKUP, "config.env")
+            try:
+                _move_file(_CONFIG_BACKUP, "config.env")
+            except OSError as e:
+                logger.error(f"Could not restore config.env; backup kept at {_CONFIG_BACKUP}: {e}")
 
 
 def main() -> int:
     app_dir = Path(__file__).resolve().parent
     if Path.cwd().resolve() != app_dir:
         chdir(app_dir)
-    _recover_config_env()
-    load_config_env()
-    repo, _ = clean_env_str(environ.get("UPSTREAM_REPO"), UPSTREAM_REPO)
-    branch, _ = clean_env_str(environ.get("UPSTREAM_BRANCH"), UPSTREAM_BRANCH or "main")
-    if not repo:
-        logger.info("No UPSTREAM_REPO set, skipping update")
-        return 0
     lock = _acquire_lock()
     if lock is None:
-        return 1
+        return 3
     try:
-        result = _run_update(repo, branch)
-    except DependencyUpdateError:
-        return 2
+        _recover_config_env()
+        load_config_env()
+        repo, _ = clean_env_str(environ.get("UPSTREAM_REPO"), UPSTREAM_REPO)
+        branch, _ = clean_env_str(environ.get("UPSTREAM_BRANCH"), UPSTREAM_BRANCH or "main")
+        if not repo:
+            logger.info("No UPSTREAM_REPO set, skipping update")
+            return 0
+        try:
+            result = _run_update(repo, branch)
+        except DependencyUpdateError:
+            return 2
+        return 0 if result in (True, None) else 1
     finally:
         _release_lock(lock)
-    return 0 if result in (True, None) else 1
 
 
 if __name__ == "__main__":

@@ -13,7 +13,7 @@ python3 update.py
 
 Add `--verbose` to either Python command for full check output.
 
-`update.py` exit codes: `0` updated/skipped; `1` safe abort (no installer included); `2` install/validation failed after an installer ran — `thunder.sh` refuses to start.
+`update.py` exit codes: `0` updated/skipped; `1` safe abort (no installer included); `2` install/validation failed after an installer ran; `3` another updater holds the lock. `thunder.sh` refuses to start on `2`/`3`.
 
 ## Structure
 
