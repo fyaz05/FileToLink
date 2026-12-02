@@ -5,6 +5,7 @@ import html
 import importlib.util
 import os
 import pathlib
+import stat
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -324,8 +325,9 @@ def test_logger_and_session_dir_fall_back_when_unwritable(tmp_path):
             TMPDIR=str(temp_root), TEMP=str(temp_root), TMP=str(temp_root),
         )
         code = (
-            "from Thunder.utils.logger import LOG_DIR; "
+            "from Thunder.utils.logger import LOG_DIR, listener; "
             "from Thunder.bot import SESSION_DIR; "
+            "listener.stop(); "
             "print(f'LOG={LOG_DIR}'); print(f'SES={SESSION_DIR}')"
         )
         result = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=env,
@@ -336,6 +338,58 @@ def test_logger_and_session_dir_fall_back_when_unwritable(tmp_path):
         assert f"SES={temp_root / 'thunder' / 'sessions'}" in lines
     finally:
         locked.chmod(0o700)
+
+
+def test_private_fallback_dir_creates_target_and_rejects_file_parent(tmp_path, monkeypatch):
+    import Thunder.bot as bot
+
+    monkeypatch.setattr(bot.tempfile, "gettempdir", lambda: str(tmp_path))
+    target = tmp_path / "thunder" / "sessions"
+    bot._private_fallback_dir(target)
+    assert target.is_dir()
+
+    not_a_dir = tmp_path / "file_parent"
+    not_a_dir.write_text("x", encoding="utf-8")
+    with pytest.raises(OSError):
+        bot._private_fallback_dir(not_a_dir / "sessions")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX directory modes")
+def test_session_fallback_validates_parent_and_target_modes(tmp_path, monkeypatch):
+    import Thunder.bot as bot
+
+    base = tmp_path / "tmp"
+    base.mkdir()
+    monkeypatch.setattr(bot.tempfile, "gettempdir", lambda: str(base))
+
+    writable_parent = base / "thunder"
+    writable_parent.mkdir()
+    os.chmod(writable_parent, 0o777)
+    with pytest.raises(OSError, match="not private"):
+        bot._private_fallback_dir(writable_parent / "sessions")
+    assert not (writable_parent / "sessions").exists()
+
+    real_dir = tmp_path / "real"
+    real_dir.mkdir(mode=0o700)
+    os.chmod(real_dir, 0o700)
+    writable_parent.rmdir()
+    writable_parent.symlink_to(real_dir)
+    with pytest.raises(OSError, match="not a directory"):
+        bot._private_fallback_dir(writable_parent / "sessions")
+    writable_parent.unlink()
+
+    # logger.py can create the parent with 0o755 under default umask; sessions still requires 0o700.
+    writable_parent.mkdir()
+    os.chmod(writable_parent, 0o755)
+    sessions = writable_parent / "sessions"
+    sessions.mkdir()
+    os.chmod(sessions, 0o755)
+    with pytest.raises(OSError, match="not private"):
+        bot._private_fallback_dir(sessions)
+
+    sessions.rmdir()
+    bot._private_fallback_dir(sessions)
+    assert stat.S_IMODE(sessions.lstat().st_mode) == 0o700
 
 
 def test_bot_honors_runtime_session_dir(tmp_path):
@@ -624,11 +678,14 @@ entry.drain_background_touch_tasks = lambda: asyncio.sleep(0)
 async def run():
     started = time.monotonic()
     await entry._cleanup_services({"app_runner": None, "background_tasks": []})
-    print(f"ELAPSED={time.monotonic() - started:.3f}")
-    print(f"CLOSED={','.join(closed)}")
+    return time.monotonic() - started
 
-entry.LOOP.run_until_complete(run())
+elapsed = entry.LOOP.run_until_complete(run())
+from Thunder.utils.logger import listener
+listener.stop()
 entry.LOOP.close()
+print(f"ELAPSED={elapsed:.3f}")
+print(f"CLOSED={','.join(closed)}")
 '''
     result = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=runtime_env(),
                             capture_output=True, text=True, timeout=30)

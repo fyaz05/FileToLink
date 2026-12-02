@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from update_helpers import (BASE_ENV, REPO, bash_executable, force_rmtree, load_update,
+from update_helpers import (BASE_ENV, GIT_ENV, REPO, bash_executable, force_rmtree, load_update,
                             make_sandbox, make_upstream, run_update, stub_installers)
 
 
@@ -243,6 +243,68 @@ def test_bootstrap_timeout_does_not_log_upstream_credentials(tmp_path, monkeypat
 
     assert module._bootstrap_checkout("https://user:secret-token@example.invalid/repo.git", "main") is False
     assert "secret-token" not in " ".join(messages)
+
+
+def test_git_env_strips_repository_selectors(monkeypatch):
+    module = load_update()
+    for key in module._GIT_LOCATION_VARS:
+        monkeypatch.setenv(key, "/other/repository")
+    env = module._git_env()
+    assert not any(key in env for key in module._GIT_LOCATION_VARS)
+    assert env["GIT_TERMINAL_PROMPT"] == "0"
+
+
+def test_lock_creation_failure_is_a_safe_abort(tmp_path, monkeypatch):
+    root = tmp_path / "app"
+    root.mkdir()
+    monkeypatch.chdir(root)
+    module = load_update()
+    monkeypatch.setattr(module, "__file__", str(root / "update.py"))
+    monkeypatch.setenv("UPSTREAM_REPO", "https://example.invalid/repo.git")
+
+    def fail_open(*args, **kwargs):
+        raise OSError("read-only parent")
+
+    monkeypatch.setattr(module.os, "open", fail_open)
+    assert module._acquire_lock() is None
+    assert module.main() == 1
+
+
+def test_lock_contention_is_busy(tmp_path, monkeypatch):
+    root = tmp_path / "app"
+    root.mkdir()
+    monkeypatch.chdir(root)
+    module = load_update()
+    if module.fcntl is None:
+        pytest.skip("POSIX flock required")
+
+    def fail_flock(*args):
+        raise OSError("locked")
+
+    monkeypatch.setattr(module.fcntl, "flock", fail_flock)
+    with pytest.raises(module.UpdateBusyError):
+        module._acquire_lock()
+
+
+def test_bootstrap_marker_cleared_when_checkout_is_absent(tmp_path, monkeypatch):
+    root = tmp_path / "app"
+    root.mkdir()
+    monkeypatch.chdir(root)
+    module = load_update()
+    monkeypatch.delenv("SELF_UPDATE_ENABLED", raising=False)
+    monkeypatch.delenv("DYNO", raising=False)
+    marker = tmp_path / ".thunder-bootstrap"
+    marker.write_text("stale\n", encoding="utf-8")
+
+    module._drop_checkout()
+    assert not marker.exists()
+
+    marker.write_text("stale\n", encoding="utf-8")
+    rebootstrap = tmp_path / ".thunder-rebootstrap"
+    rebootstrap.write_text("stale\n", encoding="utf-8")
+    assert module._preflight("https://example.invalid/repo.git", "main") == module._BOOTSTRAP
+    assert not marker.exists()
+    assert not rebootstrap.exists()
 
 
 def test_remote_probe_timeout_is_reported(tmp_path, monkeypatch):
@@ -632,6 +694,7 @@ def test_bootstrap_without_git_fails_safely():
                                 timeout=180)
         assert result.returncode == 1, result.stderr[-500:]
         assert not (sandbox / ".git").exists(), "a failed bootstrap must not leave a repo"
+        assert not (root / ".thunder-bootstrap").exists(), "a failed bootstrap must clear its marker"
         assert (sandbox / "config.env").exists(), "nothing may be touched"
         assert (sandbox / "update.py").exists(), "code must be left intact"
     finally:
@@ -650,7 +713,7 @@ def test_refuses_unreachable_remote(tmp_path):
 
 
 def test_refuses_missing_branch():
-    root, bare = make_upstream()
+    upstream_root, bare = make_upstream()
     root, sandbox = make_sandbox()
     try:
         result = run_update(sandbox, upstream=str(bare), branch="does-not-exist")
@@ -658,11 +721,11 @@ def test_refuses_missing_branch():
         assert (sandbox / ".git" / "CANARY").exists()
     finally:
         force_rmtree(root)
-        force_rmtree(root)
+        force_rmtree(upstream_root)
 
 
 def test_successful_update_applies_upstream_and_keeps_config_and_history():
-    root, bare = make_upstream()
+    upstream_root, bare = make_upstream()
     root, sandbox = make_sandbox()
     try:
         result = run_update(sandbox, upstream=str(bare))
@@ -672,16 +735,16 @@ def test_successful_update_applies_upstream_and_keeps_config_and_history():
 
         assert (sandbox / ".git" / "CANARY").exists(), \
             "a successful update must not replace the user's repository"
-        remotes = subprocess.run(["git", "remote", "-v"], cwd=sandbox,
+        remotes = subprocess.run(["git", "remote", "-v"], cwd=sandbox, env=GIT_ENV,
                                  capture_output=True, text=True, timeout=120)
         assert not remotes.stdout.strip(), "the updater must not add or change remotes"
     finally:
         force_rmtree(root)
-        force_rmtree(root)
+        force_rmtree(upstream_root)
 
 
 def test_update_is_idempotent():
-    root, bare = make_upstream()
+    upstream_root, bare = make_upstream()
     root, sandbox = make_sandbox()
     try:
         assert run_update(sandbox, upstream=str(bare)).returncode == 0
@@ -689,12 +752,12 @@ def test_update_is_idempotent():
         assert (sandbox / "config.env").exists()
     finally:
         force_rmtree(root)
-        force_rmtree(root)
+        force_rmtree(upstream_root)
 
 
 def test_broken_upstream_rolls_back():
     """A broken upstream that fails bytecode compilation is rolled back."""
-    root, bare = make_upstream(broken=True)
+    upstream_root, bare = make_upstream(broken=True)
     root, sandbox = make_sandbox()
     try:
         result = run_update(sandbox, upstream=str(bare))
@@ -706,4 +769,4 @@ def test_broken_upstream_rolls_back():
         assert (sandbox / "update.py").exists(), "original code restored"
     finally:
         force_rmtree(root)
-        force_rmtree(root)
+        force_rmtree(upstream_root)

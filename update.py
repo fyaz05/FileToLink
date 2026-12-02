@@ -36,6 +36,16 @@ class DependencyUpdateError(RuntimeError):
     pass
 
 
+class UpdateBusyError(RuntimeError):
+    pass
+
+
+_GIT_LOCATION_VARS = (
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX",
+)
+
+
 # Regenerated or machine-specific, so never part of the code the update replaces.
 # Matched against every path component, so a bare "logs" also covers the nested
 # Thunder/logs, whose log file is open while this runs.
@@ -64,7 +74,7 @@ def _redact_url(target: str) -> str:
 
 
 def _git_env() -> dict[str, str]:
-    env = dict(environ)
+    env = {key: value for key, value in environ.items() if key not in _GIT_LOCATION_VARS}
     env.setdefault("GIT_TERMINAL_PROMPT", "0")
     env.setdefault("GCM_INTERACTIVE", "never")
     env.setdefault("GIT_SSH_COMMAND", "ssh -o BatchMode=yes")
@@ -153,6 +163,11 @@ def _preflight(repo: str, branch: str) -> bool | str | None:
         return None
 
     if not path.lexists(".git"):
+        _clear_bootstrap_marker()
+        try:
+            remove(_REBOOTSTRAP)
+        except OSError:
+            pass
         # A source-only deployment gets a checkout created in _run_update.
         return _BOOTSTRAP
 
@@ -376,8 +391,18 @@ def _apply_upstream(repo: str, branch: str) -> bool:
     return True
 
 
+def _clear_bootstrap_marker() -> None:
+    try:
+        remove(_BOOTSTRAP_MARKER)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        logger.error(f"Could not clear the bootstrap marker: {e}")
+
+
 def _drop_checkout() -> None:
     if not path.lexists(".git"):
+        _clear_bootstrap_marker()
         return
     try:
         if path.isdir(".git") and not path.islink(".git"):
@@ -392,11 +417,13 @@ def _drop_checkout() -> None:
                 pass
         except OSError:
             pass
+        return
+    _clear_bootstrap_marker()
 
 
 def _bootstrap_checkout(repo: str, branch: str) -> bool:
     """Give a source-only deployment a git checkout at the upstream commit."""
-    created = False
+    marked = False
     ok = False
     try:
         if path.lexists(".git"):
@@ -408,10 +435,10 @@ def _bootstrap_checkout(repo: str, branch: str) -> bool:
         except OSError as e:
             logger.error(f"Could not record the bootstrap state: {e}")
             return False
+        marked = True
         if _git("init", "--quiet").returncode != 0:
             logger.error("Could not initialise a git checkout for self-update.")
             return False
-        created = True
         if _git("fetch", "--quiet", "--", repo, branch,
                 timeout=_GIT_NETWORK_TIMEOUT).returncode != 0:
             logger.error(f"Could not fetch {_redact_url(repo)} during bootstrap.")
@@ -438,7 +465,7 @@ def _bootstrap_checkout(repo: str, branch: str) -> bool:
         logger.error(f"Could not bootstrap a git checkout: {e}")
         return False
     finally:
-        if created and not ok:
+        if marked and not ok:
             _drop_checkout()
 
 
@@ -669,9 +696,12 @@ def _stale_sessions() -> list[str]:
 
 def _acquire_lock() -> int | None:
     """Hold an OS-backed lock for the whole update; never unlink a held lock."""
-    fd = None
     try:
         fd = os.open(_LOCK, os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError as e:
+        logger.error(f"Could not create the update lock: {e}")
+        return None
+    try:
         if fcntl is not None:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         else:
@@ -683,10 +713,9 @@ def _acquire_lock() -> int | None:
             os.lseek(fd, 0, os.SEEK_SET)
             msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
     except OSError:
-        if fd is not None:
-            os.close(fd)
+        os.close(fd)
         logger.error("Another update is already running; skipping this one.")
-        return None
+        raise UpdateBusyError from None
     return fd
 
 
@@ -783,10 +812,7 @@ def _run_update(repo: str, branch: str) -> bool | str | None:
             return False
 
         if bootstrapped:
-            try:
-                remove(_BOOTSTRAP_MARKER)
-            except OSError:
-                pass
+            _clear_bootstrap_marker()
         logger.info("Successfully updated with Latest Updates!")
 
         # Advisory: never turns a good update into a failed one.
@@ -818,9 +844,12 @@ def main() -> int:
     app_dir = Path(__file__).resolve().parent
     if Path.cwd().resolve() != app_dir:
         chdir(app_dir)
-    lock = _acquire_lock()
-    if lock is None:
+    try:
+        lock = _acquire_lock()
+    except UpdateBusyError:
         return 3
+    if lock is None:
+        return 1
     try:
         _recover_config_env()
         load_config_env()

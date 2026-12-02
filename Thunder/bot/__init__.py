@@ -17,13 +17,35 @@ def _probe_writable_dir(target: Path) -> None:
         pass
 
 
+def _assert_dir_mode(directory: Path, forbidden_mode: int) -> None:
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode):
+        raise OSError(f"fallback session path is not a directory: {directory}")
+    if os.name != "nt" and (info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & forbidden_mode):
+        raise OSError(f"fallback session directory is not private: {directory}")
+
+
+def _ensure_private_dir(directory: Path, forbidden_mode: int) -> None:
+    try:
+        directory.mkdir(mode=0o700)
+    except FileExistsError:
+        pass
+    else:
+        if os.name != "nt":
+            os.chmod(directory, 0o700)
+    _assert_dir_mode(directory, forbidden_mode)
+
+
 def _private_fallback_dir(target: Path) -> None:
-    target.mkdir(parents=True, exist_ok=True)
-    if os.name != "nt":
-        os.chmod(target, 0o700)
-        info = target.stat()
-        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & 0o077:
-            raise OSError(f"fallback session directory is not private: {target}")
+    base = Path(tempfile.gettempdir())
+    if target.is_relative_to(base) and target != base:
+        current = base
+        for part in target.relative_to(base).parts:
+            current = current / part
+            _ensure_private_dir(current, 0o077 if current == target else 0o022)
+    else:
+        _assert_dir_mode(target.parent, 0o022)
+        _ensure_private_dir(target, 0o077)
     with tempfile.NamedTemporaryFile(dir=target):
         pass
 
