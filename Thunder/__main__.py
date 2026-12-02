@@ -269,7 +269,9 @@ async def _cleanup_services(resources: dict) -> None:
                     except FloodWait as e:
                         await asyncio.sleep(e.value)
                         await StreamBot.stop()
-                except (asyncio.CancelledError, KeyboardInterrupt, Exception) as exc:
+                except asyncio.CancelledError:
+                    raise
+                except (KeyboardInterrupt, Exception) as exc:
                     last_error = exc
                 else:
                     last_error = None

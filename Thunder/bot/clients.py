@@ -46,7 +46,13 @@ async def cleanup_clients():
                 except FloodWait as e:
                     await asyncio.sleep(e.value)
                     await client.stop()
-            except (asyncio.CancelledError, KeyboardInterrupt):
+            except asyncio.CancelledError:
+                task = asyncio.current_task()
+                if task is not None and task.cancelling():
+                    raise
+                logger.warning("Client cleanup was interrupted; continuing")
+                break
+            except KeyboardInterrupt:
                 logger.warning("Client cleanup was interrupted; retrying if still connected")
             except Exception as e:
                 logger.error(f"Error stopping client {client_id}: {e}", exc_info=True)

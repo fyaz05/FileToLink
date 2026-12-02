@@ -478,6 +478,21 @@ async def unban_command(client: Client, message: Message):
         await reply(message, text=MSG_ERROR_GENERIC)
 
 
+def _shell_caption(command: str, limit: int = 1024) -> str:
+    """Keep document captions within Telegram's limit without splitting HTML entities."""
+    caption = MSG_SHELL_OUTPUT.format(command=html.escape(command))
+    if len(caption) <= limit:
+        return caption
+    budget = max(0, limit - len(MSG_SHELL_OUTPUT.format(command="...")))
+    snippet = command[:budget]
+    while snippet:
+        candidate = MSG_SHELL_OUTPUT.format(command=html.escape(f"{snippet}..."))
+        if len(candidate) <= limit:
+            return candidate
+        snippet = snippet[: len(snippet) - max(1, (len(candidate) - limit + 3) // 4)]
+    return MSG_SHELL_OUTPUT.format(command="...")[:limit]
+
+
 @StreamBot.on_message(filters.command("shell") & owner_filter)
 async def run_shell_command(client: Client, message: Message):
     if len(message.command) < 2:
@@ -518,7 +533,7 @@ async def run_shell_command(client: Client, message: Message):
             await _send_with_flood_retry(
                 lambda: message.reply_document(
                     file,
-                    caption=MSG_SHELL_OUTPUT.format(command=html.escape(command)),
+                    caption=_shell_caption(command),
                     parse_mode=ParseMode.HTML,
                 )
             )

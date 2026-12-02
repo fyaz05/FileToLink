@@ -91,6 +91,19 @@ def test_stale_sessions_honors_session_dir(tmp_path, monkeypatch):
     assert any("old.session" in entry for entry in found)
 
 
+def test_stale_sessions_handles_uri_special_characters(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    session_dir = tmp_path / "sessions#1"
+    session_dir.mkdir()
+    monkeypatch.setenv("SESSION_DIR", str(session_dir))
+    module = load_update()
+
+    _write_session(session_dir / "old#v4.session", 4)
+    found = module._stale_sessions()
+
+    assert any("old#v4.session" in entry for entry in found)
+
+
 def test_an_uncheckpointed_session_is_not_reported_as_unreadable(tmp_path, monkeypatch):
     """A session whose pages are still in the -wal sidecar must survive the check."""
     monkeypatch.chdir(tmp_path)
@@ -562,12 +575,19 @@ def test_no_installer_exits_one_and_thunder_starts_the_bot(tmp_path):
             encoding="utf-8")
         git_bin = shutil.which("git")
         assert git_bin, "git is required to reach the upstream"
+        if os.name == "nt":
+            isolated_path = os.pathsep.join([str(Path(git_bin).parent), os.defpath])
+        else:
+            git_only = tmp_path / "git_bin"
+            git_only.mkdir()
+            (git_only / "git").symlink_to(git_bin)
+            isolated_path = str(git_only)
         env = dict(BASE_ENV)
         env.update({
             "UPSTREAM_REPO": str(bare),
             "UPSTREAM_BRANCH": "main",
             "PYTHONPATH": str(stub),
-            "PATH": os.pathsep.join([str(Path(git_bin).parent), os.defpath]),
+            "PATH": isolated_path,
         })
         assert shutil.which("uv", path=env["PATH"]) is None
 
@@ -598,7 +618,7 @@ def test_no_installer_exits_one_and_thunder_starts_the_bot(tmp_path):
         "exit 0\n",
         encoding="utf-8")
     fake_python.chmod(0o755)
-    launch_env = dict(env)
+    launch_env = dict(BASE_ENV)
     launch_env["FAKE_UPDATE_RC"] = "1"
 
     launched = subprocess.run([bash, "thunder.sh", "--verbose"], cwd=launch, env=launch_env,
@@ -736,7 +756,7 @@ def test_successful_update_applies_upstream_and_keeps_config_and_history():
         assert (sandbox / ".git" / "CANARY").exists(), \
             "a successful update must not replace the user's repository"
         remotes = subprocess.run(["git", "remote", "-v"], cwd=sandbox, env=GIT_ENV,
-                                 capture_output=True, text=True, timeout=120)
+                                 capture_output=True, text=True, check=True, timeout=120)
         assert not remotes.stdout.strip(), "the updater must not add or change remotes"
     finally:
         force_rmtree(root)

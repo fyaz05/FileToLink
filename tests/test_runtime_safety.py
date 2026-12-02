@@ -547,7 +547,14 @@ async def test_restart_bot_execs_resolved_script_and_preserves_flags(monkeypatch
     )
 
 
-async def test_shell_command_large_output_attaches_document_without_keyerror(monkeypatch):
+@pytest.mark.parametrize(
+    "args,is_long",
+    [
+        (["echo", "<hi>"], False),
+        (["<" * 600, "echo"], True),
+    ],
+)
+async def test_shell_command_large_output_attaches_document_without_keyerror(monkeypatch, args, is_long):
     from pyrogram.enums import ParseMode
     from Thunder.bot.plugins import admin
 
@@ -568,7 +575,7 @@ async def test_shell_command_large_output_attaches_document_without_keyerror(mon
         return FakeProc()
 
     class FakeMessage:
-        command = ["shell", "echo", "<hi>"]
+        command = ["shell", *args]
 
         async def reply_document(self, doc, caption=None, parse_mode=None):
             sent.append((doc.name, caption, parse_mode))
@@ -580,7 +587,11 @@ async def test_shell_command_large_output_attaches_document_without_keyerror(mon
 
     assert len(sent) == 1
     assert sent[0][0] == "shell_output.txt"
-    assert html.escape("echo <hi>") in sent[0][1]
+    assert len(sent[0][1]) <= 1024
+    if is_long:
+        assert sent[0][1].endswith("...</pre>")
+    else:
+        assert html.escape("echo <hi>") in sent[0][1]
     assert sent[0][2] == ParseMode.HTML
 
 

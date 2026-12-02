@@ -70,9 +70,11 @@ def test_empty_checkout_without_a_bootstrap_marker_is_left_alone():
 def test_bootstrap_failure_removes_the_partial_checkout(tmp_path, monkeypatch):
     """A failed fetch must not leave a half-initialised repository behind."""
     module = load_update()
-    monkeypatch.chdir(tmp_path)
-    (tmp_path / "config.env").write_text("KEEP_ME=1\n", encoding="utf-8")
-    (tmp_path / "app.py").write_text("old code\n", encoding="utf-8")
+    app = tmp_path / "app"
+    app.mkdir()
+    monkeypatch.chdir(app)
+    (app / "config.env").write_text("KEEP_ME=1\n", encoding="utf-8")
+    (app / "app.py").write_text("old code\n", encoding="utf-8")
 
     class Result:
         def __init__(self, returncode=0):
@@ -82,15 +84,16 @@ def test_bootstrap_failure_removes_the_partial_checkout(tmp_path, monkeypatch):
 
     def fake_git(*args, **kwargs):
         if "init" in args:
-            (tmp_path / ".git").mkdir(exist_ok=True)
+            (app / ".git").mkdir(exist_ok=True)
             return Result()
         return Result(1)
 
     monkeypatch.setattr(module, "_git", fake_git)
 
     assert module._bootstrap_checkout("https://example.invalid/repo.git", "main") is False
-    assert not (tmp_path / ".git").exists()
-    assert (tmp_path / "app.py").read_text(encoding="utf-8") == "old code\n"
+    assert not (app / ".git").exists()
+    assert not (tmp_path / ".thunder-bootstrap").exists()
+    assert (app / "app.py").read_text(encoding="utf-8") == "old code\n"
 
 
 def test_bootstrap_validation_failure_restores_source_only_tree():
@@ -424,13 +427,17 @@ def test_an_unusable_rollback_location_is_reported_not_crashed():
     try:
         assert (app / ".git").exists(), "this case is about a real checkout"
         before = sorted(p.name for p in app.iterdir())
-        os.chmod(deploy_root, 0o500)
+        rollback = deploy_root / "thunder_rollback"
+        rollback.mkdir()
+        (rollback / "locked").write_text("keep\n", encoding="utf-8")
+        os.chmod(rollback, 0o500)
         try:
             result = run_update(app, bare)
         finally:
-            os.chmod(deploy_root, 0o700)
+            os.chmod(rollback, 0o700)
 
         assert result.returncode == 1, "an unsafe update must be refused"
+        assert "Could not create a rollback copy" in (result.stdout + result.stderr)
         assert "Traceback" not in (result.stderr or ""), \
             "an unusable rollback location must be reported, not crash"
         assert sorted(p.name for p in app.iterdir()) == before, \

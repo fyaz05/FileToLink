@@ -646,7 +646,7 @@ def _stale_sessions() -> list[str]:
         which an unclean stop leaves behind: the copy then looks corrupt when it is
         only uncheckpointed. The backup API reads through the WAL.
         """
-        origin = sqlite_connect(f"file:{source}?mode=ro", uri=True)
+        origin = sqlite_connect(f"{Path(source).resolve().as_uri()}?mode=ro", uri=True)
         try:
             target = sqlite_connect(destination)
             try:
@@ -729,7 +729,7 @@ def _release_lock(fd: int) -> None:
             os.lseek(fd, 0, os.SEEK_SET)
             msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
     except OSError as e:
-        logger.error(f"Could not release the update lock: {e}")
+        logger.error(f"Could not release the update lock: {e}", exc_info=True)
     finally:
         os.close(fd)
 
@@ -830,14 +830,17 @@ def _run_update(repo: str, branch: str) -> bool | str | None:
         try:
             restore()
         except OSError as e:
-            logger.error(f"Rollback failed after an unsafe update: {e}")
+            logger.error(f"Rollback failed after an unsafe update: {e}", exc_info=True)
         raise
     finally:
         if path.exists(_CONFIG_BACKUP) and not path.islink(_CONFIG_BACKUP):
             try:
                 _move_file(_CONFIG_BACKUP, "config.env")
             except OSError as e:
-                logger.error(f"Could not restore config.env; backup kept at {_CONFIG_BACKUP}: {e}")
+                logger.error(
+                    f"Could not restore config.env; backup kept at {_CONFIG_BACKUP}: {e}",
+                    exc_info=True,
+                )
 
 
 def main() -> int:

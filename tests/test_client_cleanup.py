@@ -134,3 +134,18 @@ async def test_a_client_that_stays_active_is_reported(monkeypatch):
 
     assert client.stop_calls == 2
     assert any("Client 4" in message and "remained active" in message for message in errors)
+
+
+async def test_cleanup_clients_propagates_timeout_cancellation():
+    calls = 0
+
+    class Hanging(FakeClient):
+        async def stop(self, block=True):
+            nonlocal calls
+            calls += 1
+            await asyncio.sleep(10)
+
+    multi_clients[0] = Hanging(initialized=True)
+    with pytest.raises(asyncio.TimeoutError):
+        await asyncio.wait_for(cleanup_clients(), timeout=0.05)
+    assert calls == 1
