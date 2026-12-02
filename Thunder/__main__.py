@@ -3,10 +3,11 @@
 import asyncio
 import glob
 import importlib.util
+import os
+import signal
 import sys
 from datetime import datetime
 from functools import partial
-
 from pathlib import Path
 
 # Parse --check before the Thunder imports, which validate config and may raise.
@@ -16,12 +17,10 @@ VERBOSE = "--verbose" in sys.argv[1:] or CHECK_ONLY
 # wzgram binds a client to the loop at creation, and Thunder.bot creates one on
 # import, so the loop must exist first.
 try:
-    from uvloop import install
-    install()
-except ImportError:
-    pass
-
-LOOP = asyncio.new_event_loop()
+    import uvloop
+    LOOP = uvloop.new_event_loop()
+except (ImportError, OSError, RuntimeError):
+    LOOP = asyncio.new_event_loop()
 asyncio.set_event_loop(LOOP)
 
 from aiohttp import web
@@ -31,7 +30,7 @@ from pyrogram.errors import FloodWait, MessageNotModified, Unauthorized
 from Thunder import __version__
 
 # Import ConfigError before the package can raise it.
-from Thunder.utils.config_values import CONFIG_FILE, ConfigError, render_config_error
+from Thunder.utils.config_values import ConfigError, render_config_error, resolve_config_file
 
 try:
     from Thunder.bot import StreamBot
@@ -53,14 +52,22 @@ try:
     )
     from Thunder.vars import CORRECTIONS, Var
 except ConfigError as config_error:
-    print(render_config_error(config_error, Path(CONFIG_FILE).is_file()), flush=True)
+    _config_path = resolve_config_file()
+    print(render_config_error(config_error, Path(_config_path).is_file(), _config_path), flush=True)
     raise SystemExit(1) from None
 
 
-PLUGIN_PATH = "Thunder/bot/plugins/*.py"
+PLUGIN_PATH = str(Path(__file__).resolve().parent / "bot" / "plugins" / "*.py")
 VERSION = __version__
-REQUEST_DRAIN_SECONDS = 25
+_ON_HEROKU = bool(os.getenv("DYNO"))
+# Fit cleanup inside Heroku's 30s SIGTERM-to-SIGKILL window.
+REQUEST_DRAIN_SECONDS = 12 if _ON_HEROKU else 25
+WEB_SHUTDOWN_TIMEOUT = 12 if _ON_HEROKU else 25
 REQUEST_CANCEL_SECONDS = 5
+CLEANUP_BUDGET_SECONDS = 25 if _ON_HEROKU else 120
+# In-flight requests still need the DB while earlier steps drain.
+DB_CLOSE_RESERVE_SECONDS = 2
+_SIGTERM_RECEIVED = False
 
 
 def print_banner():
@@ -162,27 +169,38 @@ async def notify_owner(message: str) -> None:
 async def _cleanup_services(resources: dict) -> None:
     """Release every resource created during startup, on every exit path."""
     interrupted = False
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + CLEANUP_BUDGET_SECONDS
+
+    def remaining() -> float:
+        return max(0.0, deadline - loop.time())
+
+    def remaining_for_work() -> float:
+        return max(0.0, remaining() - DB_CLOSE_RESERVE_SECONDS)
 
     async def wait_for_task(task, seconds: float) -> bool:
         nonlocal interrupted
         loop = asyncio.get_running_loop()
         deadline = loop.time() + seconds
         while True:
-            remaining = deadline - loop.time()
-            if remaining <= 0:
+            wait_left = deadline - loop.time()
+            if wait_left <= 0:
                 return False
             try:
-                done, _pending = await asyncio.wait({task}, timeout=remaining)
+                done, _pending = await asyncio.wait({task}, timeout=wait_left)
                 return task in done
             except KeyboardInterrupt:
                 interrupted = True
                 task.cancel()
 
-    async def step(name: str, operation):
+    async def step(name: str, operation, *, reserve_db: bool = False):
         # One failed or cancelled cleanup step must not skip the remaining ones.
         nonlocal interrupted
+        timeout = max(remaining(), 1.0) if reserve_db else remaining_for_work()
         try:
-            await operation()
+            await asyncio.wait_for(operation(), timeout=timeout)
+        except TimeoutError:
+            logger.warning(f"{name} timed out during cleanup; continuing")
         except asyncio.CancelledError:
             logger.warning(f"{name} was cancelled during cleanup; continuing")
         except KeyboardInterrupt as e:
@@ -190,6 +208,10 @@ async def _cleanup_services(resources: dict) -> None:
             logger.error(f"Error during {name}: {e}", exc_info=True)
         except Exception as e:
             logger.error(f"Error during {name}: {e}", exc_info=True)
+
+    async def close_database():
+        await db.close()
+        print("   ✓ Database connection closed")
 
     app_runner = resources.get("app_runner")
     if app_runner is not None:
@@ -200,10 +222,10 @@ async def _cleanup_services(resources: dict) -> None:
     for task in background_tasks:
         if task.get_name() != "request_executor_task" or task.done():
             continue
-        if not await wait_for_task(task, REQUEST_DRAIN_SECONDS):
+        if not await wait_for_task(task, min(REQUEST_DRAIN_SECONDS, remaining_for_work())):
             logger.warning("Request executor did not drain within %s seconds", REQUEST_DRAIN_SECONDS)
             task.cancel()
-            if not await wait_for_task(task, REQUEST_CANCEL_SECONDS):
+            if not await wait_for_task(task, min(REQUEST_CANCEL_SECONDS, remaining_for_work())):
                 logger.error("Request executor did not stop after cancellation; continuing cleanup")
                 continue
         try:
@@ -220,7 +242,7 @@ async def _cleanup_services(resources: dict) -> None:
         if task.done() or task.get_name() == "request_executor_task":
             continue
         task.cancel()
-        if not await wait_for_task(task, REQUEST_CANCEL_SECONDS):
+        if not await wait_for_task(task, min(REQUEST_CANCEL_SECONDS, remaining_for_work())):
             logger.error(f"Background task {task.get_name()} did not stop after cancellation")
             continue
         try:
@@ -247,7 +269,9 @@ async def _cleanup_services(resources: dict) -> None:
                     except FloodWait as e:
                         await asyncio.sleep(e.value)
                         await StreamBot.stop()
-                except (asyncio.CancelledError, KeyboardInterrupt, Exception) as exc:
+                except asyncio.CancelledError:
+                    raise
+                except (KeyboardInterrupt, Exception) as exc:
                     last_error = exc
                 else:
                     last_error = None
@@ -261,12 +285,7 @@ async def _cleanup_services(resources: dict) -> None:
         await step("primary client cleanup", stop_primary)
 
     await step("canonical touch task cleanup", drain_background_touch_tasks)
-
-    async def close_database():
-        await db.close()
-        print("   ✓ Database connection closed")
-
-    await step("database cleanup", close_database)
+    await step("database cleanup", close_database, reserve_db=True)
 
     if interrupted:
         raise KeyboardInterrupt
@@ -468,7 +487,7 @@ async def _start_services(resources: dict):
         app_runner = web.AppRunner(
             app,
             handler_cancellation=True,
-            shutdown_timeout=25,
+            shutdown_timeout=WEB_SHUTDOWN_TIMEOUT,
         )
         resources["app_runner"] = app_runner
         await app_runner.setup()
@@ -540,6 +559,7 @@ async def schedule_token_cleanup():
         except Exception as e:
             logger.error(f"Token cleanup error: {e}", exc_info=True)
 
+
 def _cancel_and_drain(task) -> None:
     """Cancel the main task and let its cleanup finish before loop shutdown."""
     if task is None or task.done():
@@ -558,11 +578,35 @@ def _cancel_and_drain(task) -> None:
             break
 
 
-if __name__ == '__main__':
+def _install_sigterm_handler(loop: asyncio.AbstractEventLoop, task: asyncio.Task):
+    """Cancel the main task once on SIGTERM so cleanup runs within container grace time."""
+    if not hasattr(signal, "SIGTERM") or task is None:
+        return None
+    previous = signal.getsignal(signal.SIGTERM)
+    triggered = False
+
+    def _handle_sigterm(_signum, _frame):
+        nonlocal triggered
+        global _SIGTERM_RECEIVED
+        if not triggered and not task.done():
+            triggered = True
+            _SIGTERM_RECEIVED = True
+            loop.call_soon_threadsafe(task.cancel)
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+    return previous
+
+
+if __name__ == "__main__":
     main_task = None
+    previous_sigterm = None
     try:
         main_task = LOOP.create_task(start_services())
+        previous_sigterm = _install_sigterm_handler(LOOP, main_task)
         LOOP.run_until_complete(main_task)
+    except asyncio.CancelledError:
+        if _SIGTERM_RECEIVED:
+            print("   ▶ Bot stopped on SIGTERM.")
     except KeyboardInterrupt:
         _cancel_and_drain(main_task)
         print("╔═══════════════════════════════════════════════════════════╗")
@@ -574,6 +618,8 @@ if __name__ == '__main__':
         logger.error(f"An unexpected error occurred: {e}", exc_info=True)
         raise SystemExit(1)
     finally:
+        if previous_sigterm is not None:
+            signal.signal(signal.SIGTERM, previous_sigterm)
         _cancel_and_drain(main_task)
         try:
             LOOP.run_until_complete(LOOP.shutdown_asyncgens())

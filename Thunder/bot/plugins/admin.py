@@ -7,6 +7,7 @@ import shutil
 import sys
 import time
 from io import BytesIO
+from pathlib import Path
 
 import psutil
 from pyrogram import filters
@@ -21,7 +22,7 @@ from Thunder.utils.bot_utils import get_user, reply
 from Thunder.utils.broadcast import broadcast_message
 from Thunder.utils.database import db
 from Thunder.utils.human_readable import humanbytes
-from Thunder.utils.logger import LOG_FILE, logger
+from Thunder.utils.logger import LOG_FILE, listener, logger
 from Thunder.utils.messages import (
     MSG_ADMIN_AUTH_LIST_HEADER, MSG_ADMIN_NO_BAN_REASON,
     MSG_ADMIN_USER_BANNED, MSG_ADMIN_USER_UNBANNED, MSG_AUTHORIZE_FAILED,
@@ -120,12 +121,14 @@ async def _run_secondary_client_checks(report) -> None:
 
 
 async def _send_with_flood_retry(operation) -> None:
-    while True:
+    for attempt in range(3):
         try:
             await operation()
             return
         except FloodWait as e:
-            logger.debug(f"FloodWait in doctor result delivery: sleep {e.value}s")
+            if attempt == 2:
+                raise
+            logger.debug(f"FloodWait during Telegram delivery: sleep {e.value}s")
             await asyncio.sleep(e.value)
 
 
@@ -236,8 +239,7 @@ async def show_stats(client: Client, message: Message):
         ram_used = humanbytes(ram_info.used)
         ram_free = humanbytes(ram_info.free)
 
-        total_disk, used_disk, free_disk = await asyncio.to_thread(
-            shutil.disk_usage, '.')
+        disk = await asyncio.to_thread(psutil.disk_usage, ".")
 
         stats_text_val = MSG_SYSTEM_STATS.format(
             sys_uptime=sys_uptime_str,
@@ -248,10 +250,10 @@ async def show_stats(client: Client, message: Message):
             ram_total=ram_total,
             ram_used=ram_used,
             ram_free=ram_free,
-            disk_percent=psutil.disk_usage('.').percent,
-            total=humanbytes(total_disk),
-            used=humanbytes(used_disk),
-            free=humanbytes(free_disk),
+            disk_percent=disk.percent,
+            total=humanbytes(disk.total),
+            used=humanbytes(disk.used),
+            free=humanbytes(disk.free),
             upload=humanbytes(net_io_counters.bytes_sent),
             download=humanbytes(net_io_counters.bytes_recv)
         )
@@ -266,34 +268,58 @@ async def show_stats(client: Client, message: Message):
         await reply(message, text=MSG_STATUS_ERROR)
 
 
+def _flush_for_exec() -> None:
+    """Drain queued logs and stdio buffers before os.execv replaces this process."""
+    try:
+        if getattr(listener, "_thread", None) is not None:
+            listener.stop()
+    except Exception:
+        pass
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None:
+            try:
+                stream.flush()
+            except Exception:
+                pass
+
+
 @StreamBot.on_message(filters.command("restart") & owner_filter)
 async def restart_bot(client: Client, message: Message):
     msg = await reply(message, text=MSG_RESTARTING)
     await db.add_restart_message(msg.id, message.chat.id)
 
     # Prefer thunder.sh for updates; otherwise restart Python directly.
+    repo_dir = Path(__file__).resolve().parents[3]
+    script = repo_dir / "thunder.sh"
     bash = shutil.which("bash")
-    if os.name != "nt" and bash:
-        os.execv(bash, ["bash", "thunder.sh"])
-    os.execv(sys.executable, [sys.executable, "-m", "Thunder"])
+    extra_args = sys.argv[1:]
+    os.chdir(repo_dir)
+    try:
+        # Flush only once exec is imminent: a failed exec must leave logging on.
+        if os.name != "nt" and bash and script.is_file():
+            _flush_for_exec()
+            os.execv(bash, ["bash", str(script), *extra_args])
+        _flush_for_exec()
+        os.execv(sys.executable, [sys.executable, "-m", "Thunder", *extra_args])
+    except OSError as e:
+        listener.start()
+        logger.error(f"Could not restart the bot: {e}", exc_info=True)
+        await reply(message, text=MSG_ERROR_GENERIC)
 
 
 @StreamBot.on_message(filters.command("log") & owner_filter)
 async def send_logs(client: Client, message: Message):
-    if not os.path.exists(LOG_FILE) or os.path.getsize(LOG_FILE) == 0:
-        await reply(
-            message,
-            text=(MSG_LOG_FILE_MISSING if not os.path.exists(LOG_FILE) else MSG_LOG_FILE_EMPTY)
-        )
+    if not os.path.exists(LOG_FILE):
+        await reply(message, text=MSG_LOG_FILE_MISSING)
         return
-    
+    if os.path.getsize(LOG_FILE) == 0:
+        await reply(message, text=MSG_LOG_FILE_EMPTY)
+        return
+
     try:
-        try:
-            await message.reply_document(LOG_FILE, caption=MSG_LOG_FILE_CAPTION)
-        except FloodWait as e:
-            logger.debug(f"FloodWait in log file sending: sleep {e.value}s")
-            await asyncio.sleep(e.value)
-            await message.reply_document(LOG_FILE, caption=MSG_LOG_FILE_CAPTION)
+        await _send_with_flood_retry(
+            lambda: message.reply_document(LOG_FILE, caption=MSG_LOG_FILE_CAPTION)
+        )
     except Exception as e:
         logger.error(f"Error sending log file: {e}", exc_info=True)
         await reply(message, text=MSG_ERROR_GENERIC)
@@ -304,12 +330,13 @@ async def authorize_command(client: Client, message: Message):
     if len(message.command) != 2:
         return await reply(
             message, text=MSG_AUTHORIZE_USAGE, parse_mode=ParseMode.MARKDOWN)
-    
+
     try:
         user_id = int(message.command[1])
         success = await authorize(user_id, message.from_user.id)
         await reply(message,
-                    text=((MSG_AUTHORIZE_SUCCESS.format(user_id=user_id) if success else MSG_AUTHORIZE_FAILED.format(user_id=user_id))))
+                    text=(MSG_AUTHORIZE_SUCCESS.format(user_id=user_id)
+                          if success else MSG_AUTHORIZE_FAILED.format(user_id=user_id)))
     except ValueError:
         await reply(message, text=MSG_INVALID_USER_ID)
     except Exception as e:
@@ -322,12 +349,13 @@ async def deauthorize_command(client: Client, message: Message):
     if len(message.command) != 2:
         return await reply(
             message, text=MSG_DEAUTHORIZE_USAGE, parse_mode=ParseMode.MARKDOWN)
-    
+
     try:
         user_id = int(message.command[1])
         success = await deauthorize(user_id)
         await reply(message,
-                    text=((MSG_DEAUTHORIZE_SUCCESS.format(user_id=user_id) if success else MSG_DEAUTHORIZE_FAILED.format(user_id=user_id))))
+                    text=(MSG_DEAUTHORIZE_SUCCESS.format(user_id=user_id)
+                          if success else MSG_DEAUTHORIZE_FAILED.format(user_id=user_id)))
     except ValueError:
         await reply(message, text=MSG_INVALID_USER_ID)
     except Exception as e:
@@ -341,26 +369,26 @@ async def list_authorized_command(client: Client, message: Message):
     if not users:
         return await reply(
             message, text=MSG_NO_AUTH_USERS)
-    
+
     text = MSG_ADMIN_AUTH_LIST_HEADER
     for i, user in enumerate(users, 1):
         display_name = "Unknown"
         try:
-            tg_user = await get_user(client, user['user_id'])
+            tg_user = await get_user(client, user["user_id"])
             if tg_user is not None:
                 raw_display_name = f"@{tg_user.username}" if tg_user.username else tg_user.first_name or "Unknown"
                 display_name = _escape_markdown(raw_display_name)
         except Exception:
-            logger.error("Failed to fetch tg_user for user_id=%s", user['user_id'], exc_info=True)
+            logger.error("Failed to fetch tg_user for user_id=%s", user["user_id"], exc_info=True)
 
         text += MSG_AUTH_USER_INFO.format(
             i=i,
             display_name=display_name,
-            user_id=user['user_id'],
-            authorized_by=user['authorized_by'],
-            auth_time=user['authorized_at']
+            user_id=user["user_id"],
+            authorized_by=user["authorized_by"],
+            auth_time=user["authorized_at"]
         )
-    
+
     await reply(message,
                 text=text,
                 parse_mode=ParseMode.MARKDOWN,
@@ -392,12 +420,7 @@ async def ban_command(client: Client, message: Message):
                 text += MSG_CHANNEL_BANNED_REASON_SUFFIX.format(reason=reason)
             await reply(message, text=text)
             try:
-                try:
-                    await client.leave_chat(target_id)
-                except FloodWait as e:
-                    logger.debug(f"FloodWait in leave_chat: sleep {e.value}s")
-                    await asyncio.sleep(e.value)
-                    await client.leave_chat(target_id)
+                await _send_with_flood_retry(lambda: client.leave_chat(target_id))
             except Exception as e:
                 logger.warning(f"Could not leave banned channel {target_id}: {e}", exc_info=True)
         else:
@@ -411,12 +434,9 @@ async def ban_command(client: Client, message: Message):
                 text += MSG_BAN_REASON_SUFFIX.format(reason=reason)
             await reply(message, text=text)
             try:
-                try:
-                    await client.send_message(target_id, MSG_USER_BANNED_NOTIFICATION)
-                except FloodWait as e:
-                    logger.debug(f"FloodWait in ban notification: sleep {e.value}s")
-                    await asyncio.sleep(e.value)
-                    await client.send_message(target_id, MSG_USER_BANNED_NOTIFICATION)
+                await _send_with_flood_retry(
+                    lambda: client.send_message(target_id, MSG_USER_BANNED_NOTIFICATION)
+                )
             except Exception as e:
                 logger.warning(f"Could not notify banned user {target_id}: {e}", exc_info=True)
 
@@ -444,12 +464,9 @@ async def unban_command(client: Client, message: Message):
             if await db.remove_banned_user(user_id=target_id):
                 await reply(message, text=MSG_ADMIN_USER_UNBANNED.format(user_id=target_id))
                 try:
-                    try:
-                        await client.send_message(target_id, MSG_USER_UNBANNED_NOTIFICATION)
-                    except FloodWait as e:
-                        logger.debug(f"FloodWait in unban notification: sleep {e.value}s")
-                        await asyncio.sleep(e.value)
-                        await client.send_message(target_id, MSG_USER_UNBANNED_NOTIFICATION)
+                    await _send_with_flood_retry(
+                        lambda: client.send_message(target_id, MSG_USER_UNBANNED_NOTIFICATION)
+                    )
                 except Exception as e:
                     logger.warning(f"Could not notify unbanned user {target_id}: {e}", exc_info=True)
             else:
@@ -461,81 +478,79 @@ async def unban_command(client: Client, message: Message):
         await reply(message, text=MSG_ERROR_GENERIC)
 
 
+def _shell_caption(command: str, limit: int = 1024) -> str:
+    """Keep document captions within Telegram's limit without splitting HTML entities."""
+    caption = MSG_SHELL_OUTPUT.format(command=html.escape(command))
+    if len(caption) <= limit:
+        return caption
+    budget = max(0, limit - len(MSG_SHELL_OUTPUT.format(command="...")))
+    snippet = command[:budget]
+    while snippet:
+        candidate = MSG_SHELL_OUTPUT.format(command=html.escape(f"{snippet}..."))
+        if len(candidate) <= limit:
+            return candidate
+        snippet = snippet[: len(snippet) - max(1, (len(candidate) - limit + 3) // 4)]
+    return MSG_SHELL_OUTPUT.format(command="...")[:limit]
+
+
 @StreamBot.on_message(filters.command("shell") & owner_filter)
 async def run_shell_command(client: Client, message: Message):
     if len(message.command) < 2:
         return await reply(
             message, text=MSG_SHELL_USAGE, parse_mode=ParseMode.HTML)
-    
+
     command = " ".join(message.command[1:])
-    status_msg = await reply(message,
-                text=MSG_SHELL_EXECUTING.format(
-                    command=html.escape(command)),
-                parse_mode=ParseMode.HTML)
-    
+    status_msg = await reply(
+        message,
+        text=MSG_SHELL_EXECUTING.format(command=html.escape(command)),
+        parse_mode=ParseMode.HTML,
+    )
+
     try:
         process = await asyncio.create_subprocess_shell(
             command,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE
         )
-        
+
         stdout, stderr = await process.communicate()
-        
+
         output = ""
         if stdout:
             output += MSG_SHELL_OUTPUT_STDOUT.format(
-                output=html.escape(stdout.decode(errors='ignore')))
+                output=html.escape(stdout.decode(errors="ignore")))
         if stderr:
             output += MSG_SHELL_OUTPUT_STDERR.format(
-                error=html.escape(stderr.decode(errors='ignore')))
-        
+                error=html.escape(stderr.decode(errors="ignore")))
+
         output = output.strip() or MSG_SHELL_NO_OUTPUT
-        
-        try:
-            await status_msg.delete()
-        except FloodWait as e:
-            logger.debug(f"FloodWait in shell status message delete: sleep {e.value}s")
-            await asyncio.sleep(e.value)
-            await status_msg.delete()
-        
+
+        await _send_with_flood_retry(status_msg.delete)
+
         if len(output) > 4096:
             file = BytesIO(output.encode())
             file.name = "shell_output.txt"
-            try:
-                await message.reply_document(
+            await _send_with_flood_retry(
+                lambda: message.reply_document(
                     file,
-                    caption=MSG_SHELL_OUTPUT.format(
-                        command=html.escape(command)))
-            except FloodWait as e:
-                logger.debug(f"FloodWait in shell output document: sleep {e.value}s")
-                await asyncio.sleep(e.value)
-                await message.reply_document(
-                    file,
-                    caption=MSG_SHELL_OUTPUT.format(
-                        command=html.escape(command)))
+                    caption=_shell_caption(command),
+                    parse_mode=ParseMode.HTML,
+                )
+            )
         else:
             await reply(message, text=output, parse_mode=ParseMode.HTML)
-            
+
     except Exception as e:
+        error_text = MSG_SHELL_ERROR.format(error=html.escape(str(e)))
         try:
             try:
-                await status_msg.edit_text(
-                    MSG_SHELL_ERROR.format(error=html.escape(str(e))),
-                    parse_mode=ParseMode.HTML)
-            except FloodWait as e:
-                logger.debug(f"FloodWait in shell error message edit: sleep {e.value}s")
-                await asyncio.sleep(e.value)
-                await status_msg.edit_text(
-                    MSG_SHELL_ERROR.format(error=html.escape(str(e))),
-                    parse_mode=ParseMode.HTML)
+                await _send_with_flood_retry(
+                    lambda: status_msg.edit_text(error_text, parse_mode=ParseMode.HTML)
+                )
             except MessageNotModified:
                 pass
         except Exception:
-            await reply(
-                message,
-                text=MSG_SHELL_ERROR.format(error=html.escape(str(e))),
-                parse_mode=ParseMode.HTML)
+            await reply(message, text=error_text, parse_mode=ParseMode.HTML)
 
 
 @StreamBot.on_message(filters.command("doctor") & owner_filter)
@@ -595,26 +610,18 @@ async def speedtest_command(client: Client, message: Message):
         result_dict, image_url = await run_speedtest()
         if result_dict is None:
             try:
-                await status_msg.edit_text(MSG_SPEEDTEST_ERROR)
-            except FloodWait as e:
-                logger.debug(f"FloodWait in speedtest error edit: sleep {e.value}s")
-                await asyncio.sleep(e.value)
-                await status_msg.edit_text(MSG_SPEEDTEST_ERROR)
+                await _send_with_flood_retry(lambda: status_msg.edit_text(MSG_SPEEDTEST_ERROR))
             except MessageNotModified:
                 pass
             return
-        
+
         result_text = _format_speedtest_result(result_dict)
         await _send_result(message, status_msg, result_text, image_url)
     except Exception as e:
         logger.error(f"Error in speedtest_command: {e}", exc_info=True)
         try:
             try:
-                await status_msg.edit_text(MSG_SPEEDTEST_ERROR)
-            except FloodWait as e:
-                logger.debug(f"FloodWait in speedtest exception error edit: sleep {e.value}s")
-                await asyncio.sleep(e.value)
-                await status_msg.edit_text(MSG_SPEEDTEST_ERROR)
+                await _send_with_flood_retry(lambda: status_msg.edit_text(MSG_SPEEDTEST_ERROR))
             except MessageNotModified:
                 pass
         except Exception:
@@ -622,52 +629,42 @@ async def speedtest_command(client: Client, message: Message):
 
 
 def _format_speedtest_result(result_dict: dict) -> str:
-    s, c = result_dict['server'], result_dict['client']
+    s, c = result_dict["server"], result_dict["client"]
     return MSG_SPEEDTEST_RESULT.format(
-        download_mbps=_fmt(result_dict['download_mbps']),
-        upload_mbps=_fmt(result_dict['upload_mbps']),
-        download_bps=humanbytes(result_dict['download_bps']),
-        upload_bps=humanbytes(result_dict['upload_bps']),
-        ping=_fmt(result_dict['ping']),
-        timestamp=result_dict['timestamp'],
-        bytes_sent=humanbytes(result_dict['bytes_sent']),
-        bytes_received=humanbytes(result_dict['bytes_received']),
-        server_name=s['name'],
+        download_mbps=_fmt(result_dict["download_mbps"]),
+        upload_mbps=_fmt(result_dict["upload_mbps"]),
+        download_bps=humanbytes(result_dict["download_bps"]),
+        upload_bps=humanbytes(result_dict["upload_bps"]),
+        ping=_fmt(result_dict["ping"]),
+        timestamp=result_dict["timestamp"],
+        bytes_sent=humanbytes(result_dict["bytes_sent"]),
+        bytes_received=humanbytes(result_dict["bytes_received"]),
+        server_name=s["name"],
         server_country=f"{s['country']} ({s['cc']})",
-        server_sponsor=s['sponsor'],
-        server_latency=_fmt(s['latency']),
-        server_lat=_fmt(s['lat'], 4),
-        server_lon=_fmt(s['lon'], 4),
-        client_ip=c['ip'],
-        client_lat=_fmt(c['lat'], 4),
-        client_lon=_fmt(c['lon'], 4),
-        client_isp=c['isp'],
-        client_isprating=c['isprating'],
-        client_country=c['country']
+        server_sponsor=s["sponsor"],
+        server_latency=_fmt(s["latency"]),
+        server_lat=_fmt(s["lat"], 4),
+        server_lon=_fmt(s["lon"], 4),
+        client_ip=c["ip"],
+        client_lat=_fmt(c["lat"], 4),
+        client_lon=_fmt(c["lon"], 4),
+        client_isp=c["isp"],
+        client_isprating=c["isprating"],
+        client_country=c["country"]
     )
 
 
 async def _send_result(message: Message, status_msg: Message, result_text: str, image_url: str):
     if image_url:
-        try:
-            await message.reply_photo(image_url, caption=result_text, parse_mode=ParseMode.MARKDOWN)
-        except FloodWait as e:
-            logger.debug(f"FloodWait in speedtest photo reply: sleep {e.value}s")
-            await asyncio.sleep(e.value)
-            await message.reply_photo(image_url, caption=result_text, parse_mode=ParseMode.MARKDOWN)
-        try:
-            await status_msg.delete()
-        except FloodWait as e:
-            logger.debug(f"FloodWait in speedtest status delete: sleep {e.value}s")
-            await asyncio.sleep(e.value)
-            await status_msg.delete()
+        await _send_with_flood_retry(
+            lambda: message.reply_photo(image_url, caption=result_text, parse_mode=ParseMode.MARKDOWN)
+        )
+        await _send_with_flood_retry(status_msg.delete)
     else:
         try:
-            await status_msg.edit_text(result_text, parse_mode=ParseMode.MARKDOWN)
-        except FloodWait as e:
-            logger.debug(f"FloodWait in speedtest result edit: sleep {e.value}s")
-            await asyncio.sleep(e.value)
-            await status_msg.edit_text(result_text, parse_mode=ParseMode.MARKDOWN)
+            await _send_with_flood_retry(
+                lambda: status_msg.edit_text(result_text, parse_mode=ParseMode.MARKDOWN)
+            )
         except MessageNotModified:
             pass
 

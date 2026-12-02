@@ -1,11 +1,116 @@
 """Regression tests for the update.py defects found in review."""
 import os
+import shutil
 import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
-from update_helpers import (force_rmtree, make_deployment, make_upstream,
-                            run_update)
+from update_helpers import (BASE_ENV, GIT_ENV, force_rmtree, load_update, make_deployment,
+                            make_source_deployment, make_upstream, run_update)
+
+
+def test_source_only_deployment_bootstraps_and_keeps_generated_state():
+    """No .git checkout: the updater creates one and still applies upstream."""
+    upstream_root, bare = make_upstream()
+    deploy_root, app = make_source_deployment()
+    try:
+        result = run_update(app, bare)
+
+        assert result.returncode == 0, (result.stdout + result.stderr)[-800:]
+        assert (app / ".git").is_dir(), "a checkout should now exist for future updates"
+        assert (app / "UPSTREAM_MARKER.txt").is_file(), "upstream code was not applied"
+        assert (app / "config.env").read_text(encoding="utf-8") == "KEEP_ME=1\n"
+        assert (app / "Thunder" / "logs" / "bot.txt").read_text(encoding="utf-8").startswith("live log\n")
+    finally:
+        shutil.rmtree(deploy_root, ignore_errors=True)
+        shutil.rmtree(upstream_root, ignore_errors=True)
+
+
+def test_empty_checkout_left_by_a_killed_bootstrap_is_repaired():
+    """An empty .git must not permanently block updates."""
+    upstream_root, bare = make_upstream()
+    deploy_root, app = make_source_deployment()
+    try:
+        subprocess.run(["git", "init", "-q"], cwd=app, env=GIT_ENV, check=True,
+                       capture_output=True, timeout=60)
+        (deploy_root / ".thunder-bootstrap").write_text("interrupted\n", encoding="utf-8")
+        assert (app / ".git").is_dir()
+
+        result = run_update(app, bare)
+
+        assert result.returncode == 0, (result.stdout + result.stderr)[-800:]
+        assert (app / "UPSTREAM_MARKER.txt").is_file()
+        assert (app / "config.env").read_text(encoding="utf-8") == "KEEP_ME=1\n"
+    finally:
+        shutil.rmtree(deploy_root, ignore_errors=True)
+        shutil.rmtree(upstream_root, ignore_errors=True)
+
+
+def test_empty_checkout_without_a_bootstrap_marker_is_left_alone():
+    """An orphan/unknown repo must never be silently destroyed."""
+    upstream_root, bare = make_upstream()
+    deploy_root, app = make_source_deployment()
+    try:
+        subprocess.run(["git", "init", "-q"], cwd=app, env=GIT_ENV, check=True,
+                       capture_output=True, timeout=60)
+        before = (app / "update.py").read_bytes()
+
+        result = run_update(app, bare)
+
+        assert result.returncode == 1
+        assert (app / ".git").is_dir(), "an unmarked checkout belongs to the user"
+        assert (app / "update.py").read_bytes() == before
+    finally:
+        shutil.rmtree(deploy_root, ignore_errors=True)
+        shutil.rmtree(upstream_root, ignore_errors=True)
+
+
+def test_bootstrap_failure_removes_the_partial_checkout(tmp_path, monkeypatch):
+    """A failed fetch must not leave a half-initialised repository behind."""
+    module = load_update()
+    app = tmp_path / "app"
+    app.mkdir()
+    monkeypatch.chdir(app)
+    (app / "config.env").write_text("KEEP_ME=1\n", encoding="utf-8")
+    (app / "app.py").write_text("old code\n", encoding="utf-8")
+
+    class Result:
+        def __init__(self, returncode=0):
+            self.returncode = returncode
+            self.stdout = b""
+            self.stderr = b""
+
+    def fake_git(*args, **kwargs):
+        if "init" in args:
+            (app / ".git").mkdir(exist_ok=True)
+            return Result()
+        return Result(1)
+
+    monkeypatch.setattr(module, "_git", fake_git)
+
+    assert module._bootstrap_checkout("https://example.invalid/repo.git", "main") is False
+    assert not (app / ".git").exists()
+    assert not (tmp_path / ".thunder-bootstrap").exists()
+    assert (app / "app.py").read_text(encoding="utf-8") == "old code\n"
+
+
+def test_bootstrap_validation_failure_restores_source_only_tree():
+    """A bad upstream after bootstrap must roll back to the original source tree."""
+    upstream_root, bare = make_upstream(broken=True)
+    deploy_root, app = make_source_deployment()
+    try:
+        result = run_update(app, bare)
+
+        assert result.returncode == 2, (result.stdout + result.stderr)[-800:]
+        assert not (app / ".git").exists(), "the failed bootstrap must be removed"
+        assert not (app / "Thunder" / "broken_syntax.py").exists()
+        assert (app / "config.env").read_text(encoding="utf-8") == "KEEP_ME=1\n"
+        assert (app / "Thunder" / "logs" / "bot.txt").read_text(encoding="utf-8").startswith("live log\n")
+    finally:
+        shutil.rmtree(deploy_root, ignore_errors=True)
+        shutil.rmtree(upstream_root, ignore_errors=True)
 
 
 def test_a_failed_update_restores_the_original_git_history():
@@ -13,8 +118,12 @@ def test_a_failed_update_restores_the_original_git_history():
     upstream_root, bare = make_upstream(broken=True)
     deploy_root, app = make_deployment()
     try:
+        before = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=app).strip()
         result = run_update(app, bare)
-        assert result.returncode == 1, "a broken upstream must fail"
+        # Installer ran: exit 2.
+        assert result.returncode == 2, "a broken upstream must fail"
+        after = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=app).strip()
+        assert after == before, "rollback must move the branch tip back to its original commit"
         assert (app / ".git" / "CANARY").exists(), \
             "the original .git must be intact after a rollback"
         assert (app / ".git" / "refs" / "heads" / "main").exists(), \
@@ -24,6 +133,158 @@ def test_a_failed_update_restores_the_original_git_history():
             "the user's own remote must be untouched"
         assert "thunder@update.local" not in config, \
             "no throwaway repository may be created"
+    finally:
+        force_rmtree(deploy_root)
+        force_rmtree(upstream_root)
+
+
+def test_update_refuses_uncommitted_changes_without_touching_them():
+    upstream_root, bare = make_upstream()
+    deploy_root, app = make_deployment()
+    try:
+        target = app / "README.md"
+        target.write_text("local work in progress\n", encoding="utf-8")
+        result = run_update(app, bare)
+
+        assert result.returncode == 1
+        assert target.read_text(encoding="utf-8") == "local work in progress\n"
+        assert not (app / "UPSTREAM_MARKER.txt").exists()
+    finally:
+        force_rmtree(deploy_root)
+        force_rmtree(upstream_root)
+
+
+def test_update_refuses_to_discard_local_commits():
+    upstream_root, bare = make_upstream()
+    deploy_root, app = make_deployment()
+    try:
+        (app / "LOCAL_COMMIT.txt").write_text("keep this commit\n", encoding="utf-8")
+        for command in (
+            ["git", "add", "LOCAL_COMMIT.txt"],
+            ["git", "commit", "-qm", "local work"],
+        ):
+            subprocess.run(command, cwd=app, check=True, capture_output=True, timeout=120)
+        before = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=app).strip()
+
+        result = run_update(app, bare)
+
+        assert result.returncode == 1
+        after = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=app).strip()
+        assert after == before, "a non-fast-forward update must not move HEAD"
+        assert (app / "LOCAL_COMMIT.txt").is_file()
+        assert not (app / "UPSTREAM_MARKER.txt").exists()
+    finally:
+        force_rmtree(deploy_root)
+        force_rmtree(upstream_root)
+
+
+def test_update_refuses_tracked_local_secret_collisions():
+    upstream_root, bare = make_upstream()
+    deploy_root, app = make_deployment()
+    try:
+        src = upstream_root / "src"
+        (src / ".env").write_text("upstream must not track this\n", encoding="utf-8")
+        for command in (
+            ["git", "add", "-f", ".env"],
+            ["git", "commit", "-qm", "bad tracked secret"],
+            ["git", "push", "-q", str(bare), "HEAD:main"],
+        ):
+            subprocess.run(command, cwd=src, check=True, capture_output=True, timeout=120)
+        secret = app / ".env"
+        secret.write_text("local secret\n", encoding="utf-8")
+        before = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=app).strip()
+
+        result = run_update(app, bare)
+
+        assert result.returncode == 1
+        assert secret.read_text(encoding="utf-8") == "local secret\n"
+        after = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=app).strip()
+        assert after == before
+        assert not (app / "UPSTREAM_MARKER.txt").exists()
+    finally:
+        force_rmtree(deploy_root)
+        force_rmtree(upstream_root)
+
+
+def test_dependency_failure_rolls_back_and_blocks_startup(tmp_path):
+    upstream_root, bare = make_upstream()
+    deploy_root, app = make_deployment()
+    try:
+        fakebin = tmp_path / "bin"
+        fakebin.mkdir()
+        uv = fakebin / "uv"
+        uv.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+        uv.chmod(0o755)
+        (fakebin / "uv.cmd").write_text("@exit /b 1\n", encoding="utf-8")
+        fakepip = tmp_path / "fakepip"
+        fakepip.mkdir()
+        (fakepip / "pip.py").write_text("raise SystemExit(1)\n", encoding="utf-8")
+
+        git_bin = shutil.which("git")
+        path_parts = [str(fakebin)]
+        if git_bin:
+            path_parts.append(str(Path(git_bin).parent))
+        path_parts.append(os.defpath)
+
+        env = {
+            **BASE_ENV,
+            "PATH": os.pathsep.join(path_parts),
+            "PYTHONPATH": str(fakepip),
+            "UPSTREAM_REPO": str(bare),
+            "UPSTREAM_BRANCH": "main",
+        }
+        before = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=app).strip()
+        config = (app / "config.env").read_bytes()
+
+        result = subprocess.run([sys.executable, "update.py"], cwd=app, env=env,
+                                capture_output=True, text=True, timeout=180)
+
+        assert result.returncode == 2, result.stderr[-800:]
+        after = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=app).strip()
+        assert after == before
+        assert (app / "config.env").read_bytes() == config
+        assert not (app / "UPSTREAM_MARKER.txt").exists()
+    finally:
+        force_rmtree(deploy_root)
+        force_rmtree(upstream_root)
+
+
+def test_validation_failure_after_installer_ran_rolls_back_once(monkeypatch):
+    """A failed validation after an installer ran is unsafe: exit 2, one rollback."""
+    upstream_root, bare = make_upstream()
+    deploy_root, app = make_deployment()
+    try:
+        src = upstream_root / "src"
+        (src / "requirements.txt").write_text("bumped-dependency\n", encoding="utf-8")
+        for command in (
+            ["git", "add", "requirements.txt"],
+            ["git", "commit", "-qm", "requirements bump"],
+            ["git", "push", "-q", str(bare), "HEAD:main"],
+        ):
+            subprocess.run(command, cwd=src, check=True, capture_output=True, timeout=120)
+
+        before = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=app).strip()
+        config = (app / "config.env").read_bytes()
+        module = load_update()
+        messages = []
+        monkeypatch.setattr(module.logger, "error", messages.append)
+        monkeypatch.setattr(module, "_install_requirements", lambda: (True, True))
+        monkeypatch.setattr(module, "_validate", lambda: False)
+        monkeypatch.chdir(app)
+        monkeypatch.setenv("SELF_UPDATE_ENABLED", "1")
+        monkeypatch.setenv("UPSTREAM_REPO", str(bare))
+        monkeypatch.setenv("UPSTREAM_BRANCH", "main")
+
+        with pytest.raises(module.DependencyUpdateError):
+            module._run_update(str(bare), "main")
+
+        rolled_back = [message for message in messages if "rolled back" in message]
+        assert len(rolled_back) == 1, rolled_back
+        after = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=app).strip()
+        assert after == before
+        assert (app / "config.env").read_bytes() == config
+        assert not (app / "UPSTREAM_MARKER.txt").exists()
+        assert (app / "update.py").exists(), "original code restored"
     finally:
         force_rmtree(deploy_root)
         force_rmtree(upstream_root)
@@ -62,12 +323,7 @@ def test_a_successful_update_preserves_branches_stash_and_remotes():
 
 
 def test_a_successful_update_leaves_a_workable_checkout():
-    """After a successful update the deployment must be a usable git checkout.
-
-    The update applies upstream code and resets the working tree onto it, so the
-    repository has to survive that intact: still valid, still resolving to a
-    commit, still the user's own repository rather than a replacement.
-    """
+    """After a successful update the deployment must be a usable git checkout."""
     upstream_root, bare = make_upstream()
     deploy_root, app = make_deployment()
     try:
@@ -84,7 +340,6 @@ def test_a_successful_update_leaves_a_workable_checkout():
         assert head.returncode == 0 and len(head.stdout.strip()) == 40, \
             "the checkout must resolve to a commit"
 
-        # CANARY is a stand-in for private history the original .git holds.
         assert (app / ".git" / "CANARY").exists(), \
             "the update replaced the user's repository"
         remotes = subprocess.run(["git", "remote", "-v"], cwd=app, capture_output=True,
@@ -97,11 +352,7 @@ def test_a_successful_update_leaves_a_workable_checkout():
 
 
 def test_config_recovered_when_a_previous_update_was_killed():
-    """config.env must not be left stranded by a run that died mid-update.
-
-    The backup name is fixed rather than per-process for this reason: a later run
-    has to be able to find the file the dead run left behind.
-    """
+    """config.env must not be left stranded by a run that died mid-update."""
     upstream_root, bare = make_upstream()
     deploy_root, app = make_deployment()
     try:
@@ -119,21 +370,22 @@ def test_config_recovered_when_a_previous_update_was_killed():
         force_rmtree(upstream_root)
 
 
-def test_no_git_checkout_is_not_updated_even_when_git_is_installed():
-    """A tarball deployment on a host that has git must be left alone.
-
-    The check is on the checkout, not on git: without a .git directory there is
-    nothing to update in place, and creating one would replace the deployment.
-    """
+def test_disabled_self_update_leaves_source_only_deployment_alone():
+    """With self-update disabled, even a source-only tree must not be touched."""
     upstream_root, bare = make_upstream()
     deploy_root, app = make_deployment()
     try:
         force_rmtree(app / ".git")
-        assert not (app / ".git").exists()
+        env = dict(BASE_ENV)
+        env.update({
+            "UPSTREAM_REPO": str(bare),
+            "UPSTREAM_BRANCH": "main",
+            "SELF_UPDATE_ENABLED": "0",
+        })
+        result = subprocess.run([sys.executable, "update.py"], cwd=app, env=env,
+                                capture_output=True, text=True, timeout=180)
 
-        result = run_update(app, bare)
-
-        assert result.returncode == 0, "not applicable is not an error"
+        assert result.returncode == 0, result.stderr[-400:]
         assert not (app / ".git").exists(), "no repository may be created here"
         assert (app / "config.env").read_text().startswith("KEEP_ME")
         assert not (app / "UPSTREAM_MARKER.txt").exists(), "nothing may be applied"
@@ -143,28 +395,20 @@ def test_no_git_checkout_is_not_updated_even_when_git_is_installed():
 
 
 def test_rollback_keeps_the_open_log_file():
-    """Thunder/logs is written to while the update runs.
-
-    The assertion has to be that the rollback never *attempts* to remove it, not
-    merely that the file survives: on Windows a delete of the open file fails
-    silently, so a check on existence alone would pass even while the rollback
-    was trying to delete the whole directory.
-    """
+    """Thunder/logs is written to while the update runs."""
     upstream_root, bare = make_upstream(broken=True)
     deploy_root, app = make_deployment()
     try:
         result = run_update(app, bare)
-        assert result.returncode == 1
+        assert result.returncode == 2, "the stub installer ran before validation failed"
 
         assert (app / "Thunder" / "logs" / "bot.txt").exists(), \
             "the live log directory must survive a rollback"
-        # The running process appends to it, so the original line is still there.
         assert "live log" in (app / "Thunder" / "logs" / "bot.txt").read_text(
             encoding="utf-8", errors="replace")
         combined = (result.stderr or "") + (result.stdout or "")
         assert "Could not clear" not in combined and "Could not remove" not in combined, \
             f"the rollback must skip the live log, not fail on it:\n{combined[-600:]}"
-        # ...while the code it does not own is still replaced.
         assert (app / "Thunder" / "utils" / "logger.py").exists()
     finally:
         force_rmtree(deploy_root)
@@ -172,28 +416,28 @@ def test_rollback_keeps_the_open_log_file():
 
 
 def test_an_unusable_rollback_location_is_reported_not_crashed():
-    """If the snapshot cannot be written, nothing must be changed.
-
-    An existing checkout whose parent directory cannot hold the rollback copy:
-    the update has to be refused up front rather than half-applied, and it must
-    not crash with a traceback while the tree is mid-replacement.
-    """
+    """If the snapshot cannot be written, nothing must be changed."""
     if os.name == "nt":
         pytest.skip("making a directory unwritable is not reliable on Windows")
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        pytest.skip("root bypasses directory permission checks")
 
     upstream_root, bare = make_upstream()
     deploy_root, app = make_deployment()
     try:
         assert (app / ".git").exists(), "this case is about a real checkout"
         before = sorted(p.name for p in app.iterdir())
-        # The parent directory must accept ../thunder_rollback; deny it that.
-        os.chmod(deploy_root, 0o500)
+        rollback = deploy_root / "thunder_rollback"
+        rollback.mkdir()
+        (rollback / "locked").write_text("keep\n", encoding="utf-8")
+        os.chmod(rollback, 0o500)
         try:
             result = run_update(app, bare)
         finally:
-            os.chmod(deploy_root, 0o700)
+            os.chmod(rollback, 0o700)
 
         assert result.returncode == 1, "an unsafe update must be refused"
+        assert "Could not create a rollback copy" in (result.stdout + result.stderr)
         assert "Traceback" not in (result.stderr or ""), \
             "an unusable rollback location must be reported, not crash"
         assert sorted(p.name for p in app.iterdir()) == before, \
@@ -206,11 +450,7 @@ def test_an_unusable_rollback_location_is_reported_not_crashed():
 
 
 def test_a_stale_file_where_the_rollback_copy_goes_does_not_stop_the_update():
-    """A stray file left by an earlier run must not be treated as a hard failure.
-
-    _snapshot replaces whatever occupies the rollback path; only a genuinely
-    unwritable location is an error.
-    """
+    """A stray file left by an earlier run must not be treated as a hard failure."""
     upstream_root, bare = make_upstream()
     deploy_root, app = make_deployment()
     try:

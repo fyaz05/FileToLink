@@ -16,11 +16,14 @@ venv
 __pycache__
 **/__pycache__
 **/*.pyc
+**/*.pyo
+**/*.pyd
 .pytest_cache
 .ruff_cache
 .coverage
 .coverage.*
 .coverage.json
+.vscode
 tests
 requirements-dev.txt
 pyproject.toml
@@ -29,8 +32,11 @@ pyproject.toml
 .python-version
 Dockerfile
 .dockerignore
+heroku.yml
+Procfile
 README.md
 AGENTS.md
 VPS.md
 PLAN.md
-
+log.text
+**/source.tar.gz

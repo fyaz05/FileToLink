@@ -6,6 +6,7 @@ from Thunder.bot import StreamBot
 from Thunder.utils.logger import logger
 from Thunder.vars import Var
 
+
 def get_commands():
     command_descriptions = {
         "start": "Start the bot and get a welcome message",
@@ -20,7 +21,7 @@ def get_commands():
         "ban": "(Admin) Ban a user",
         "unban": "(Admin) Unban a user",
         "log": "(Admin) Send bot logs",
-        "restart": "(Admin) Update and restart the bot",
+        "restart": "(Admin) Restart the bot",
         "shell": "(Admin) Execute a shell command",
         "speedtest": "(Admin) Run network speed test",
         "doctor": "(Admin) Re-check the configuration without restarting",
@@ -30,6 +31,7 @@ def get_commands():
         "listauth": "(Admin) List all authorized users"
     }
     return [BotCommand(name, desc) for name, desc in command_descriptions.items()]
+
 
 async def set_commands():
     if Var.SET_COMMANDS:

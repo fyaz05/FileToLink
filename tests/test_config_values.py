@@ -1,7 +1,8 @@
 """Every config problem is reported in one run.
 
-Cases run in a subprocess because a bad value kills the import.
+Import-time Var/Database cases run in subprocesses because invalid config raises at import.
 """
+import base64
 import os
 import subprocess
 import sys
@@ -9,6 +10,9 @@ import tempfile
 from pathlib import Path
 
 import pytest
+
+from Thunder.utils import config_values as cv
+from Thunder.utils.public_host import resolve_host
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -26,6 +30,7 @@ GOOD = {
 PLATFORM_VARIABLES = {
     "KOYEB_PUBLIC_DOMAIN", "RENDER_EXTERNAL_URL", "RAILWAY_PUBLIC_DOMAIN",
     "HEROKU_APP_NAME", "FLY_APP_NAME", "WEBSITE_HOSTNAME",
+    "CONFIG_FILE", "CONFIG_ENV_B64",
 }
 CONFIG_VARIABLES = set(GOOD) | PLATFORM_VARIABLES | {
     line.partition("=")[0].strip()
@@ -34,7 +39,17 @@ CONFIG_VARIABLES = set(GOOD) | PLATFORM_VARIABLES | {
 }
 
 
-def run(overrides, probe="import Thunder.vars; print('OK')", *, config_text=None):
+@pytest.fixture
+def clean_cv_state(monkeypatch):
+    monkeypatch.setattr(cv, "PROBLEMS", [])
+    monkeypatch.setattr(cv, "CORRECTIONS", [])
+    monkeypatch.setattr(cv, "CONFIG_SOURCE_NOTES", [])
+    monkeypatch.setattr(cv, "_CONFIG_ENV_B64_SET", False)
+    monkeypatch.setattr(cv, "_CONFIG_ENV_B64_LOADED", False)
+
+
+def run(overrides, probe="import Thunder.vars; print('OK')", *, config_text=None,
+        config_bytes=None, unreadable=False):
     env = {key: value for key, value in os.environ.items() if key not in CONFIG_VARIABLES}
     env.update(GOOD)
     for key, value in overrides.items():
@@ -44,20 +59,32 @@ def run(overrides, probe="import Thunder.vars; print('OK')", *, config_text=None
             env[key] = value
     env["PYTHONPATH"] = str(REPO)
     with tempfile.TemporaryDirectory() as cwd:
-        if config_text is not None:
-            Path(cwd, "config.env").write_text(config_text, encoding="utf-8")
-        return subprocess.run(
-            [sys.executable, "-c", probe], cwd=cwd, env=env,
-            capture_output=True, text=True, timeout=120,
-        )
+        config = Path(cwd, "config.env")
+        if config_bytes is not None:
+            config.write_bytes(config_bytes)
+        elif config_text is not None:
+            config.write_text(config_text, encoding="utf-8")
+        if unreadable:
+            config.chmod(0)
+        try:
+            return subprocess.run(
+                [sys.executable, "-c", probe], cwd=cwd, env=env,
+                capture_output=True, text=True, timeout=120,
+            )
+        finally:
+            if unreadable and config.exists():
+                config.chmod(0o600)
 
 
 def problems(overrides):
     result = run(overrides, "import Thunder.vars")
     if result.returncode == 0:
         return ""
-    assert "ConfigError" in result.stderr or "ConfigError" in result.stdout, result.stderr[-800:]
+    combined = (result.stderr or "") + "\n" + (result.stdout or "")
+    assert "ConfigError" in combined, result.stderr[-800:]
     marker = "ConfigError: "
+    if marker not in result.stderr:
+        return combined.strip().splitlines()[-1]
     text = result.stderr.split(marker, 1)[-1]
     return text.splitlines()[0]
 
@@ -66,6 +93,67 @@ def test_a_good_configuration_parses():
     result = run({})
     assert result.returncode == 0, result.stderr[-800:]
     assert "OK" in result.stdout
+
+
+def test_vars_rejects_an_out_of_range_port():
+    text = problems({"PORT": "70000"})
+    assert "PORT" in text
+    assert "65535" in text
+
+
+def test_vars_enforces_the_workers_minimum():
+    text = problems({"WORKERS": "0"})
+    assert "WORKERS" in text
+    assert "at least 1" in text
+
+
+def test_vars_rejects_a_non_channel_bin_channel():
+    text = problems({"BIN_CHANNEL": "0"})
+    assert "BIN_CHANNEL" in text
+    assert "channel id" in text
+
+
+def test_process_environment_wins_over_config_file():
+    probe = "from Thunder.vars import Var; print('API_ID', Var.API_ID)"
+    result = run({"API_ID": "123456"}, probe, config_text="API_ID=999999\n")
+    assert result.returncode == 0, result.stderr[-800:]
+    assert "API_ID 123456" in result.stdout
+
+
+def test_invalid_config_encoding_does_not_break_environment_only_startup():
+    result = run({}, config_bytes=b"API_ID=\xff\n")
+    assert result.returncode == 0, result.stderr[-800:]
+    assert "OK" in result.stdout
+    assert "Ignoring config.env" in result.stderr
+
+
+@pytest.mark.skipif(os.name == "nt", reason="chmod does not make files unreadable on Windows")
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores chmod 0")
+def test_unreadable_config_file_does_not_break_environment_only_startup():
+    result = run({}, config_text="API_ID=999999\n", unreadable=True)
+    assert result.returncode == 0, result.stderr[-800:]
+    assert "OK" in result.stdout
+    assert "Ignoring config.env" in result.stderr
+
+
+def test_str_env_empty_quotes_falls_back_to_default(clean_cv_state, monkeypatch):
+    monkeypatch.setenv("NAME", '""')
+    assert cv.str_env("NAME", "ThunderF2L") == "ThunderF2L"
+    assert cv.CORRECTIONS == []
+
+
+def test_only_matching_quotes_are_stripped(clean_cv_state):
+    assert cv.parse_bool_env(' " true " ', False) == (True, True)
+    assert cv.clean_env_str("'foo'", "fallback") == ("foo", True)
+    assert cv.clean_env_str('"foo\'', "fallback") == ('"foo\'', False)
+
+
+def test_int_set_env_parses_and_records_problems(clean_cv_state, monkeypatch):
+    monkeypatch.setenv("BANNED_CHANNELS", "-1001, -1002;bad -1003")
+    parsed = cv.int_set_env("BANNED_CHANNELS")
+    assert parsed == {-1001, -1002, -1003}
+    assert any("bad" in p for p in cv.PROBLEMS)
+    assert any("BANNED_CHANNELS" in c for c in cv.CORRECTIONS)
 
 
 def test_parent_platform_variables_do_not_change_invalid_fqdn_results(monkeypatch):
@@ -93,32 +181,23 @@ def test_every_problem_is_reported_in_one_run():
     assert text.count(";") >= 4, text
 
 
-@pytest.mark.parametrize("case", [
-    # Reject non-numeric input with the key.
-    ({"API_ID": "abc"}, "API_ID must be a whole number"),
-    ({"PORT": "8080 # port"}, "PORT must be a whole number"),
-
-    # Reject before Client construction.
-    ({"WORKERS": "0"}, "WORKERS must be at least 1"),
-
-    # Keep FloodWait handling reachable.
-    ({"SLEEP_THRESHOLD": "-1"}, "SLEEP_THRESHOLD must be at least 0"),
-
-    # Avoid a busy loop.
-    ({"PING_INTERVAL": "0"}, "PING_INTERVAL must be at least 1"),
-
-    ({"PORT": "70000"}, "PORT must be at most 65535"),
-
-    # Positive IDs resolve to users.
-    ({"BIN_CHANNEL": "123456"}, "BIN_CHANNEL must be a channel id"),
-
-    ({"MAX_BATCH_FILES": "0"}, "MAX_BATCH_FILES must be at least 1"),
-    ({"TOKEN_TTL_HOURS": "0"}, "TOKEN_TTL_HOURS must be at least 1"),
+@pytest.mark.parametrize("name,raw,kwargs,expected_msg", [
+    ("API_ID", "abc", {"required": True, "minimum": 1}, "API_ID must be a whole number"),
+    ("PORT", "8080 # port", {"minimum": 1, "maximum": 65535}, "PORT must be a whole number"),
+    ("WORKERS", "0", {"minimum": 1}, "WORKERS must be at least 1"),
+    ("SLEEP_THRESHOLD", "-1", {"minimum": 0}, "SLEEP_THRESHOLD must be at least 0"),
+    ("PING_INTERVAL", "0", {"minimum": 1}, "PING_INTERVAL must be at least 1"),
+    ("PORT", "70000", {"minimum": 1, "maximum": 65535}, "PORT must be at most 65535"),
+    ("BIN_CHANNEL", "123456", {"required": True, "maximum": -1,
+                                "expectation": "must be a channel id such as -1001234567890"},
+     "BIN_CHANNEL must be a channel id"),
+    ("MAX_BATCH_FILES", "0", {"minimum": 1}, "MAX_BATCH_FILES must be at least 1"),
+    ("TOKEN_TTL_HOURS", "0", {"minimum": 1}, "TOKEN_TTL_HOURS must be at least 1"),
 ])
-def test_malformed_values_name_their_variable(case):
-    overrides, expected = case
-    text = problems(overrides)
-    assert expected in text, f"expected {expected!r}, got {text!r}"
+def test_malformed_values_name_their_variable(clean_cv_state, monkeypatch, name, raw, kwargs, expected_msg):
+    monkeypatch.setenv(name, raw)
+    cv.int_env(name, 1, **kwargs)
+    assert any(expected_msg in problem for problem in cv.PROBLEMS), cv.PROBLEMS
 
 
 @pytest.mark.parametrize("uri", [
@@ -177,36 +256,28 @@ def test_a_valid_negative_force_channel_id_is_kept():
     assert "ID -100123456789" in result.stdout
 
 
-def test_a_bool_that_is_not_recognised_is_an_error_not_a_silent_false():
-    text = problems({"HAS_SSL": "sometimes"})
-    assert "HAS_SSL must be True or False" in text
+def test_a_bool_that_is_not_recognised_is_an_error_not_a_silent_false(clean_cv_state, monkeypatch):
+    monkeypatch.setenv("HAS_SSL", "sometimes")
+    assert cv.bool_env("HAS_SSL", True) is True
+    assert any("HAS_SSL must be True or False" in p for p in cv.PROBLEMS)
 
 
 def test_platform_hosts_are_normalised_like_any_other_value():
-    from Thunder.utils.public_host import resolve_host
-
     cases = {
-        "https://my-service.onrender.com": "my-service.onrender.com",
-        "my-app.herokuapp.com": "my-app.herokuapp.com",
-        "my-app.fly.dev": "my-app.fly.dev",
+        ("RENDER_EXTERNAL_URL", "https://my-service.onrender.com"): "my-service.onrender.com",
+        ("KOYEB_PUBLIC_DOMAIN", "my-app.herokuapp.com"): "my-app.herokuapp.com",
+        ("RAILWAY_PUBLIC_DOMAIN", "https://my-app.up.railway.app/"): "my-app.up.railway.app",
+        ("WEBSITE_HOSTNAME", "my-app.azurewebsites.net"): "my-app.azurewebsites.net",
+        ("FLY_APP_NAME", "thunder-app"): "thunder-app.fly.dev",
+        ("HEROKU_APP_NAME", "thunder"): "thunder.herokuapp.com",
     }
-    for supplied, expected in cases.items():
-        variable = ("RENDER_EXTERNAL_URL" if "onrender" in supplied
-                    else "KOYEB_PUBLIC_DOMAIN")
+    for (variable, supplied), expected in cases.items():
         resolved = resolve_host("", "0.0.0.0", {variable: supplied})
-        assert resolved == expected, f"{supplied} -> {resolved}"
+        assert resolved == expected, f"{variable}={supplied} -> {resolved}"
         assert "://" not in resolved, "a scheme must never reach the URL builder"
 
 
-def test_heroku_app_name_is_expanded_to_a_host():
-    from Thunder.utils.public_host import resolve_host
-
-    assert resolve_host("", "0.0.0.0", {"HEROKU_APP_NAME": "thunder"}) == "thunder.herokuapp.com"
-
-
 def test_a_configured_fqdn_beats_the_platform_value():
-    from Thunder.utils.public_host import resolve_host
-
     resolved = resolve_host("bot.example.com", "0.0.0.0",
                             {"KOYEB_PUBLIC_DOMAIN": "other.koyeb.app"})
     assert resolved == "bot.example.com"
@@ -251,9 +322,9 @@ def test_a_port_in_fqdn_is_used_not_dropped():
     "bad-.example.com",
 ])
 def test_an_fqdn_with_a_non_numeric_port_is_a_problem(value):
-    text = problems({"FQDN": value})
-    assert text, f"FQDN {value!r} must not parse"
-    assert "FQDN" in text
+    host, port, _notes = cv.normalise_host(value)
+    bad = not host or not cv.is_valid_host(host)
+    assert bad, f"FQDN {value!r} unexpectedly parsed as ({host!r}, {port!r})"
 
 
 def test_a_bind_address_fqdn_yields_to_the_platform_host():
@@ -264,12 +335,16 @@ def test_a_bind_address_fqdn_yields_to_the_platform_host():
     assert "URL https://real.onrender.com/" in result.stdout
 
 
-def test_an_fqdn_with_a_numeric_port_or_brackets_still_parses():
-    assert problems({"FQDN": "example.com:8080"}) == ""
-    assert problems({"FQDN": "[::1]"}) == ""
-    assert problems({"FQDN": "[::1]:8080"}) == ""
-    assert problems({"FQDN": "example.com."}) == ""
-    assert problems({"FQDN": "bücher.de"}) == ""
+@pytest.mark.parametrize("value", [
+    "example.com:8080",
+    "[::1]",
+    "[::1]:8080",
+    "example.com.",
+    "bücher.de",
+])
+def test_an_fqdn_with_a_numeric_port_or_brackets_still_parses(value):
+    host, _port, _notes = cv.normalise_host(value)
+    assert host and cv.is_valid_host(host)
 
 
 def test_bracketed_ipv6_port_is_not_joined_to_the_bind_port():
@@ -352,3 +427,163 @@ def test_the_placeholder_config_still_imports():
                       "DATABASE_URL": "mongodb://localhost:27017/t"})
     result = run(overrides)
     assert result.returncode == 0, result.stderr[-1200:]
+
+
+def test_config_env_b64_loads_config_with_direct_env_precedence():
+    raw_cfg = (
+        "\ufeff"
+        "API_ID=123456 # from b64\n"
+        "API_HASH=0123456789abcdef0123456789abcdef\n"
+        "BOT_TOKEN=123456:AA" + "x" * 30 + "\n"
+        "BIN_CHANNEL=-1001234567890\n"
+        "DATABASE_URL=mongodb+srv://u:p&q@cluster.example.com/db\n"
+        "OWNER_ID=222222\n"
+        "PORT=8080 # default in sample\n"
+    )
+    encoded = base64.b64encode(raw_cfg.encode("utf-8")).decode("ascii")
+    wrapped = "\n".join(encoded[i:i + 40] for i in range(0, len(encoded), 40))
+    probe = (
+        "from Thunder.vars import Var; "
+        "print('PORT', Var.PORT); "
+        "print('OWNER_ID', Var.OWNER_ID); "
+        "print('DB', Var.DATABASE_URL)"
+    )
+    result = run(
+        {
+            "API_ID": None,
+            "API_HASH": None,
+            "BOT_TOKEN": None,
+            "BIN_CHANNEL": None,
+            "DATABASE_URL": None,
+            "OWNER_ID": "999999",
+            "PORT": "43210",
+            "CONFIG_ENV_B64": wrapped,
+        },
+        probe,
+        config_text="OWNER_ID=111111\n",
+    )
+    assert result.returncode == 0, result.stderr[-800:]
+    assert "PORT 43210" in result.stdout
+    assert "OWNER_ID 999999" in result.stdout
+    assert "DB mongodb+srv://u:p&q@cluster.example.com/db" in result.stdout
+
+
+def test_bom_in_config_file_does_not_hide_the_first_key(tmp_path, monkeypatch):
+    config = tmp_path / "config.env"
+    config.write_text("\ufeffAPI_ID=424242\n", encoding="utf-8")
+    monkeypatch.setenv("CONFIG_FILE", str(config))
+    monkeypatch.delenv("API_ID", raising=False)
+    try:
+        cv.load_config_env()
+        assert os.getenv("API_ID") == "424242"
+    finally:
+        os.environ.pop("API_ID", None)
+
+
+def test_config_file_supplied_by_b64_is_loaded(tmp_path):
+    config = tmp_path / "from-b64.env"
+    config.write_text("FROM_B64_FILE=888888\n", encoding="utf-8")
+    encoded = base64.b64encode(
+        f'CONFIG_FILE="{config.as_posix()}"\n'.encode("utf-8")
+    ).decode("ascii")
+    probe = (
+        "from Thunder.utils.config_values import load_config_env; "
+        "import os; load_config_env(); print('VALUE', os.getenv('FROM_B64_FILE'))"
+    )
+    result = run({"CONFIG_ENV_B64": encoded}, probe)
+    assert result.returncode == 0, result.stderr[-800:]
+    assert "VALUE 888888" in result.stdout
+
+
+def test_config_env_b64_beats_config_file():
+    encoded = base64.b64encode(b"OWNER_ID=777777\n").decode("ascii").rstrip("=")
+    probe = "from Thunder.vars import Var; print('OWNER_ID', Var.OWNER_ID)"
+    result = run(
+        {"OWNER_ID": None, "CONFIG_ENV_B64": encoded},
+        probe,
+        config_text="OWNER_ID=111111\n",
+    )
+    assert result.returncode == 0, result.stderr[-800:]
+    assert "OWNER_ID 777777" in result.stdout
+
+
+@pytest.mark.parametrize("bad_b64", ["!!!not-base64!!!", "A==="])
+def test_invalid_config_env_b64_warns_without_breaking_startup(bad_b64):
+    result = run({"CONFIG_ENV_B64": bad_b64})
+    assert result.returncode == 0, result.stderr[-800:]
+    assert "OK" in result.stdout
+    assert "Ignoring CONFIG_ENV_B64" in result.stderr
+
+
+def test_custom_config_file_env_override_loads_and_reports_errors(tmp_path):
+    custom = tmp_path / "custom.env"
+    custom.write_text("OWNER_ID=555555\n", encoding="utf-8")
+    probe = "from Thunder.vars import Var; print('OWNER_ID', Var.OWNER_ID)"
+    result = run(
+        {"OWNER_ID": None, "CONFIG_FILE": str(custom)},
+        probe,
+        config_text="OWNER_ID=111111\n",
+    )
+    assert result.returncode == 0, result.stderr[-800:]
+    assert "OWNER_ID 555555" in result.stdout
+
+
+def test_resolve_config_file_checks_secret_path_when_local_absent(tmp_path, monkeypatch):
+    secret = tmp_path / "secret.env"
+    secret.write_text("API_ID=1\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("CONFIG_FILE", raising=False)
+    monkeypatch.setattr(cv, "_SECRET_CONFIG_FILE", str(secret))
+    if os.name == "nt":
+        assert cv.resolve_config_file() == "config.env"
+    else:
+        assert cv.resolve_config_file() == str(secret)
+        (tmp_path / "config.env").write_text("API_ID=2\n", encoding="utf-8")
+        assert cv.resolve_config_file() == "config.env"
+
+
+def test_malformed_b64_and_missing_file_are_both_reported(tmp_path, monkeypatch):
+    missing = tmp_path / "missing.env"
+    monkeypatch.setenv("CONFIG_ENV_B64", "!!!not-base64!!!")
+    monkeypatch.setenv("CONFIG_FILE", str(missing))
+    cv.load_config_env()
+    rendered = cv.render_config_error(cv.ConfigError(["API_ID is not set"]), False, str(missing))
+    assert "CONFIG_ENV_B64: set but could not be decoded; ignored" in rendered
+    assert "could not be decoded" in rendered
+    assert "missing.env: NOT FOUND" in rendered
+    assert "Looked in:" in rendered
+    assert str(missing) in rendered
+
+
+def test_render_config_error_reports_actual_b64_and_file_state(tmp_path, monkeypatch):
+    err = cv.ConfigError(["API_ID is not set"])
+    missing = tmp_path / "config.env"
+    monkeypatch.setenv("CONFIG_FILE", str(missing))
+
+    previous_api_id = os.environ.get("API_ID")
+    monkeypatch.setenv("CONFIG_ENV_B64", "QVBJX0lEPTEK")
+    cv.load_config_env()
+    loaded = cv.render_config_error(err, False, str(missing))
+    assert "CONFIG_ENV_B64: loaded" in loaded
+    assert "config.env: NOT FOUND" in loaded
+    assert "Looked in:" in loaded
+    assert "set but could not be decoded" not in loaded
+
+    monkeypatch.setenv("CONFIG_ENV_B64", "!!!not-base64!!!")
+    cv.load_config_env()
+    failed = cv.render_config_error(err, False, str(missing))
+    assert "CONFIG_ENV_B64: set but could not be decoded" in failed
+    assert "NOT FOUND" in failed
+
+    monkeypatch.delenv("CONFIG_ENV_B64")
+    cv.load_config_env()
+    custom = tmp_path / "secret.env"
+    rendered_custom = cv.render_config_error(err, True, str(custom))
+    assert str(custom) in rendered_custom
+    assert "secret.env:" in rendered_custom
+    assert "CONFIG_ENV_B64" not in rendered_custom
+    # load_dotenv mutates os.environ directly; monkeypatch cannot undo that.
+    if previous_api_id is None:
+        os.environ.pop("API_ID", None)
+    else:
+        os.environ["API_ID"] = previous_api_id

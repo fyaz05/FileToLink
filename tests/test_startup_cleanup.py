@@ -732,3 +732,40 @@ from Thunder.utils.logger import listener
 listener.stop()
 entry.LOOP.close()
 ''')
+
+
+def test_primary_stop_does_not_retry_after_timeout_cancellation():
+    run_probe(r'''
+import asyncio
+import Thunder.__main__ as entry
+
+calls = []
+
+class Client:
+    is_initialized = True
+
+    async def stop(self):
+        calls.append("stop")
+        await asyncio.sleep(30)
+
+async def noop():
+    return None
+
+async def close():
+    calls.append("database")
+
+entry.CLEANUP_BUDGET_SECONDS = 2.1
+entry.DB_CLOSE_RESERVE_SECONDS = 2.0
+entry.StreamBot = Client()
+entry.rate_limiter.shutdown = noop
+entry.cleanup_clients = noop
+entry.drain_background_touch_tasks = noop
+entry.db.close = close
+
+entry.LOOP.run_until_complete(entry.cleanup_services({"app_runner": None, "background_tasks": []}))
+assert calls == ["stop", "database"], calls
+from Thunder.utils.logger import listener
+listener.stop()
+entry.LOOP.close()
+print("CLEANUP_OK")
+''')

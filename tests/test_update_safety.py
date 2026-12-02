@@ -1,23 +1,16 @@
 """Verify update.py preconditions and rollback in isolated project copies."""
-import importlib.util
+import errno
+import os
+import shutil
 import sqlite3
 import subprocess
 import sys
+from pathlib import Path
 
-from update_helpers import (BASE_ENV, force_rmtree, make_sandbox, make_upstream,
-                            run_update)
+import pytest
 
-
-def _load_update():
-    """Import update.py so its helpers can be called directly."""
-    from pathlib import Path
-
-    repo = Path(__file__).resolve().parent.parent
-    spec = importlib.util.spec_from_file_location("_update_under_test", repo / "update.py")
-    module = importlib.util.module_from_spec(spec)
-    sys.path.insert(0, str(repo))
-    spec.loader.exec_module(module)
-    return module
+from update_helpers import (BASE_ENV, GIT_ENV, REPO, bash_executable, force_rmtree, load_update,
+                            make_sandbox, make_upstream, run_update, stub_installers)
 
 
 SESSIONS_COLS = ("dc_id INTEGER PRIMARY KEY, api_id INTEGER, test_mode INTEGER, "
@@ -25,10 +18,19 @@ SESSIONS_COLS = ("dc_id INTEGER PRIMARY KEY, api_id INTEGER, test_mode INTEGER, 
 SESSIONS_COLS_V7 = SESSIONS_COLS + ", server_address TEXT, port INTEGER"
 
 
+@pytest.fixture(autouse=True)
+def clean_shared_markers(tmp_path):
+    markers = [tmp_path.parent / name for name in (".thunder-bootstrap", ".thunder-rebootstrap")]
+    for marker in markers:
+        marker.unlink(missing_ok=True)
+    yield
+    for marker in markers:
+        marker.unlink(missing_ok=True)
+
+
 def _write_session(path, version, columns=SESSIONS_COLS, update_state=True,
                    username_peer_id=False, extra_columns=0):
-    """Write a session. `columns` shapes it, since the stored version does not
-    identify the layout: a fixture has to match the format it claims."""
+    """Write a session shaped like the claimed version."""
     connection = sqlite3.connect(str(path))
     connection.execute(f"CREATE TABLE sessions ({columns})")
     connection.execute(
@@ -50,19 +52,12 @@ def _write_session(path, version, columns=SESSIONS_COLS, update_state=True,
 
 
 def test_only_sessions_the_library_cannot_open_are_reported(tmp_path, monkeypatch):
-    """Report the files the library refuses, not every schema difference.
-
-    A stored version does not identify a session's format: wzgram migrates v6 and
-    v7, while pyrofork's v4 layout fails to migrate. The library is the only
-    authority, so update.py tries it on a snapshot.
-    """
-    module = _load_update()
+    """Report the files the library refuses, not every schema difference."""
     monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("SESSION_DIR", raising=False)
+    module = load_update()
 
-    # pyrofork's shape: its step 4 already created update_state, which wzgram's
-    # step 4 re-creates without IF NOT EXISTS, so open() raises.
     _write_session(tmp_path / "pyrofork.session", 4)
-    # Migratable: one step behind, shaped as that version leaves it.
     _write_session(tmp_path / "migratable.session", 7, SESSIONS_COLS_V7,
                    username_peer_id=True, extra_columns=2)
     _write_session(tmp_path / "current.session", 8, SESSIONS_COLS_V7,
@@ -83,15 +78,37 @@ def test_only_sessions_the_library_cannot_open_are_reported(tmp_path, monkeypatc
     assert not any("notes" in entry for entry in found), "only *.session files are sessions"
 
 
-def test_an_uncheckpointed_session_is_not_reported_as_unreadable(tmp_path, monkeypatch):
-    """A session whose pages are still in the -wal sidecar must survive the check.
-
-    An unclean stop leaves committed schema there and the main file looks empty.
-    Copying only that file gives the probe no `version` table, so a good session is
-    reported as incompatible and the operator is told to delete their authorisation.
-    """
-    module = _load_update()
+def test_stale_sessions_honors_session_dir(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
+    session_dir = tmp_path / "sessions"
+    session_dir.mkdir()
+    monkeypatch.setenv("SESSION_DIR", str(session_dir))
+    module = load_update()
+
+    _write_session(session_dir / "old.session", 4)
+    found = module._stale_sessions()
+
+    assert any("old.session" in entry for entry in found)
+
+
+def test_stale_sessions_handles_uri_special_characters(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    session_dir = tmp_path / "sessions#1"
+    session_dir.mkdir()
+    monkeypatch.setenv("SESSION_DIR", str(session_dir))
+    module = load_update()
+
+    _write_session(session_dir / "old#v4.session", 4)
+    found = module._stale_sessions()
+
+    assert any("old#v4.session" in entry for entry in found)
+
+
+def test_an_uncheckpointed_session_is_not_reported_as_unreadable(tmp_path, monkeypatch):
+    """A session whose pages are still in the -wal sidecar must survive the check."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("SESSION_DIR", raising=False)
+    module = load_update()
 
     connection = sqlite3.connect(str(tmp_path / "unclean.session"))
     connection.execute("PRAGMA journal_mode=WAL")
@@ -109,8 +126,6 @@ def test_an_uncheckpointed_session_is_not_reported_as_unreadable(tmp_path, monke
         "INSERT INTO sessions VALUES (2, 123456, 0, ?, 0, 1, 1, NULL, NULL)",
         (b"x" * 256,))
     connection.commit()
-    # Left open and uncheckpointed: the committed pages live in the -wal sidecar,
-    # which is what an unclean stop leaves behind.
     try:
         assert (tmp_path / "unclean.session-wal").exists(), \
             "the fixture needs a WAL sidecar to be meaningful"
@@ -125,18 +140,531 @@ def test_an_uncheckpointed_session_is_not_reported_as_unreadable(tmp_path, monke
         connection.close()
 
 
+def test_process_environment_wins_over_updater_config(tmp_path, monkeypatch):
+    (tmp_path / "config.env").write_text(
+        "UPSTREAM_REPO=https://file.invalid/repo.git\nUPSTREAM_BRANCH=file-branch\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("UPSTREAM_REPO", "https://process.invalid/repo.git")
+    monkeypatch.setenv("UPSTREAM_BRANCH", "process-branch")
+
+    module = load_update()
+
+    assert module.UPSTREAM_REPO == "https://process.invalid/repo.git"
+    assert module.UPSTREAM_BRANCH == "process-branch"
+
+
+def test_importing_update_has_no_recovery_side_effects(tmp_path, monkeypatch):
+    app = tmp_path / "app"
+    app.mkdir()
+    backup = tmp_path / ".config.env.thunder.tmp"
+    backup.write_text("KEEP=1\n", encoding="utf-8")
+    monkeypatch.chdir(app)
+
+    module = load_update()
+
+    assert backup.exists()
+    assert not (app / "config.env").exists()
+
+    module._recover_config_env()
+    assert not backup.exists()
+    assert (app / "config.env").read_text(encoding="utf-8") == "KEEP=1\n"
+
+
+def test_no_checkout_requests_bootstrap_without_probing_git(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    module = load_update()
+    monkeypatch.delenv("SELF_UPDATE_ENABLED", raising=False)
+    monkeypatch.delenv("DYNO", raising=False)
+
+    def unexpected_git(*args, **kwargs):
+        pytest.fail("preflight must not invoke git when there is no checkout")
+
+    monkeypatch.setattr(module, "srun", unexpected_git)
+
+    assert module._preflight("https://example.invalid/repo.git", "main") == module._BOOTSTRAP
+
+
+def test_rebootstrap_marker_recovers_a_stale_checkout(tmp_path, monkeypatch):
+    app = tmp_path / "app"
+    app.mkdir()
+    monkeypatch.chdir(app)
+    module = load_update()
+    monkeypatch.delenv("SELF_UPDATE_ENABLED", raising=False)
+    monkeypatch.delenv("DYNO", raising=False)
+    (app / ".git").mkdir()
+    (tmp_path / ".thunder-rebootstrap").write_text("stale\n", encoding="utf-8")
+
+    class Completed:
+        returncode = 0
+        stdout = b""
+        stderr = b""
+
+    def fake_run(command, **kwargs):
+        if "--version" in command:
+            return Completed()
+        pytest.fail("after stale-checkout recovery no git command may run")
+
+    monkeypatch.setattr(module, "srun", fake_run)
+
+    assert module._preflight("https://example.invalid/repo.git", "main") == module._BOOTSTRAP
+    assert not (app / ".git").exists()
+    assert not (tmp_path / ".thunder-rebootstrap").exists()
+
+
+def test_local_state_collision_detects_generated_descendants(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    module = load_update()
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "local.env").write_text("secret\n", encoding="utf-8")
+
+    class Tracked:
+        returncode = 0
+        stdout = b"data\0"
+        stderr = b""
+
+    monkeypatch.setattr(module, "_git", lambda *args, **kwargs: Tracked())
+
+    assert module._local_state_collision() == str(Path("data") / "local.env")
+
+
+def test_validation_timeout_is_a_failed_validation(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    module = load_update()
+
+    def timeout(command, **kwargs):
+        raise subprocess.TimeoutExpired(command, kwargs.get("timeout", 1))
+
+    monkeypatch.setattr(module, "srun", timeout)
+
+    assert module._validate() is False
+
+
+def test_bootstrap_timeout_does_not_log_upstream_credentials(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    module = load_update()
+    messages = []
+    monkeypatch.setattr(module.logger, "error", messages.append)
+
+    def timeout(*command, **kwargs):
+        if "init" in command:
+            return type("Done", (), {"returncode": 0})()
+        raise subprocess.TimeoutExpired(command, kwargs.get("timeout", 1))
+
+    monkeypatch.setattr(module, "_git", timeout)
+
+    assert module._bootstrap_checkout("https://user:secret-token@example.invalid/repo.git", "main") is False
+    assert "secret-token" not in " ".join(messages)
+
+
+def test_git_env_strips_repository_selectors(monkeypatch):
+    module = load_update()
+    for key in module._GIT_LOCATION_VARS:
+        monkeypatch.setenv(key, "/other/repository")
+    env = module._git_env()
+    assert not any(key in env for key in module._GIT_LOCATION_VARS)
+    assert env["GIT_TERMINAL_PROMPT"] == "0"
+
+
+def test_lock_creation_failure_is_a_safe_abort(tmp_path, monkeypatch):
+    root = tmp_path / "app"
+    root.mkdir()
+    monkeypatch.chdir(root)
+    module = load_update()
+    monkeypatch.setattr(module, "__file__", str(root / "update.py"))
+    monkeypatch.setenv("UPSTREAM_REPO", "https://example.invalid/repo.git")
+
+    def fail_open(*args, **kwargs):
+        raise OSError("read-only parent")
+
+    monkeypatch.setattr(module.os, "open", fail_open)
+    assert module._acquire_lock() is None
+    assert module.main() == 1
+
+
+def test_lock_contention_is_busy(tmp_path, monkeypatch):
+    root = tmp_path / "app"
+    root.mkdir()
+    monkeypatch.chdir(root)
+    module = load_update()
+    if module.fcntl is None:
+        pytest.skip("POSIX flock required")
+
+    def fail_flock(*args):
+        raise OSError("locked")
+
+    monkeypatch.setattr(module.fcntl, "flock", fail_flock)
+    with pytest.raises(module.UpdateBusyError):
+        module._acquire_lock()
+
+
+def test_bootstrap_marker_cleared_when_checkout_is_absent(tmp_path, monkeypatch):
+    root = tmp_path / "app"
+    root.mkdir()
+    monkeypatch.chdir(root)
+    module = load_update()
+    monkeypatch.delenv("SELF_UPDATE_ENABLED", raising=False)
+    monkeypatch.delenv("DYNO", raising=False)
+    marker = tmp_path / ".thunder-bootstrap"
+    marker.write_text("stale\n", encoding="utf-8")
+
+    module._drop_checkout()
+    assert not marker.exists()
+
+    marker.write_text("stale\n", encoding="utf-8")
+    rebootstrap = tmp_path / ".thunder-rebootstrap"
+    rebootstrap.write_text("stale\n", encoding="utf-8")
+    assert module._preflight("https://example.invalid/repo.git", "main") == module._BOOTSTRAP
+    assert not marker.exists()
+    assert not rebootstrap.exists()
+
+
+def test_remote_probe_timeout_is_reported(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    module = load_update()
+    (tmp_path / ".git").mkdir()
+    monkeypatch.delenv("SELF_UPDATE_ENABLED", raising=False)
+    monkeypatch.delenv("DYNO", raising=False)
+    messages = []
+    monkeypatch.setattr(module.logger, "error", messages.append)
+
+    class Completed:
+        returncode = 0
+        stdout = b""
+        stderr = b""
+
+    def fake_run(command, **kwargs):
+        if command[:2] == ["git", "ls-remote"]:
+            raise subprocess.TimeoutExpired(command, 30)
+        return Completed()
+
+    monkeypatch.setattr(module, "srun", fake_run)
+
+    assert module._preflight("https://user:secret-token@example.invalid/repo.git", "main") is False
+    assert any("Could not reach" in message for message in messages)
+    assert all("secret-token" not in message for message in messages)
+
+
+@pytest.mark.parametrize("name,value", [
+    ("SELF_UPDATE_ENABLED", "0"),
+    ("SELF_UPDATE_ENABLED", "false"),
+    ("SELF_UPDATE_ENABLED", "garbage"),
+    ("DYNO", "web.1"),
+])
+def test_container_update_explains_redeploy(tmp_path, monkeypatch, name, value):
+    monkeypatch.chdir(tmp_path)
+    module = load_update()
+    monkeypatch.delenv("SELF_UPDATE_ENABLED", raising=False)
+    monkeypatch.delenv("DYNO", raising=False)
+    monkeypatch.setenv(name, value)
+    messages = []
+    monkeypatch.setattr(module.logger, "info", messages.append)
+
+    assert module._preflight("https://example.invalid/repo.git", "main") is None
+    assert any("rebuild and redeploy" in message.lower() for message in messages)
+
+
+def test_self_update_enabled_strips_outer_whitespace_and_quotes(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    module = load_update()
+    monkeypatch.delenv("DYNO", raising=False)
+    # A checkout must not override a quoted "false": no git or installer call is safe here.
+    (tmp_path / ".git").mkdir()
+    monkeypatch.setenv("SELF_UPDATE_ENABLED", ' "false" ')
+
+    def reject_command(*args, **kwargs):
+        pytest.fail("a disabled self-update must not invoke git or an installer")
+
+    monkeypatch.setattr(module, "srun", reject_command)
+
+    assert module._preflight("https://example.invalid/repo.git", "main") is None
+
+
+def test_self_update_enabled_accepts_a_quoted_true(tmp_path, monkeypatch):
+    """The same quote normalization must still enable updates when asked to."""
+    monkeypatch.chdir(tmp_path)
+    module = load_update()
+    monkeypatch.delenv("DYNO", raising=False)
+    (tmp_path / ".git").mkdir()
+    monkeypatch.setenv("SELF_UPDATE_ENABLED", ' "true" ')
+
+    class OK:
+        returncode = 0
+        stdout = b""
+        stderr = b""
+
+    monkeypatch.setattr(module, "srun", lambda *args, **kwargs: OK())
+
+    assert module._preflight("https://example.invalid/repo.git", "main") is True
+
+
+def test_snapshot_excludes_env_files_archives_and_virtualenvs(tmp_path, monkeypatch):
+    app = tmp_path / "app"
+    app.mkdir()
+    monkeypatch.chdir(app)
+    module = load_update()
+    secrets = [".env", "config.env", "docker.env", "deploy/prod.env", "source.tar.gz",
+               ".venv/pyvenv.cfg", "venv/bin/python"]
+    for relative in secrets:
+        target = app / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("secret\n", encoding="utf-8")
+
+    module._snapshot()
+
+    backup = tmp_path / "thunder_rollback"
+    for relative in secrets:
+        assert not (backup / relative).exists(), f"{relative} must not enter the rollback copy"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlinks may require elevated privileges on Windows")
+def test_prune_removes_symlinks_without_following_targets(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    module = load_update()
+    external = tmp_path / "external"
+    external.mkdir()
+    keep = external / "important.txt"
+    keep.write_text("untouched\n", encoding="utf-8")
+
+    link = tmp_path / "app_link"
+    link.symlink_to(external, target_is_directory=True)
+
+    module._prune(str(link))
+
+    assert not link.is_symlink()
+    assert keep.is_file()
+
+
+def test_move_file_handles_cross_device_exdev(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    module = load_update()
+    src = tmp_path / "config.env"
+    dst = tmp_path / "backup.env"
+    src.write_text("TOKEN=1\n", encoding="utf-8")
+
+    def raise_exdev(_src, _dst):
+        raise OSError(errno.EXDEV, "Invalid cross-device link")
+
+    monkeypatch.setattr(module, "replace", raise_exdev)
+    module._move_file(str(src), str(dst))
+
+    assert not src.exists()
+    assert dst.read_text(encoding="utf-8") == "TOKEN=1\n"
+
+
+def test_dependency_install_failure_aborts_the_update(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    module = load_update()
+    stub_installers(monkeypatch, module)
+    (tmp_path / "requirements.txt").write_text("example-package\n", encoding="utf-8")
+    messages = []
+    monkeypatch.setattr(module.logger, "error", messages.append)
+
+    class Failed:
+        returncode = 1
+        stderr = b"install failed"
+        stdout = b""
+
+    monkeypatch.setattr(module, "srun", lambda *args, **kwargs: Failed())
+
+    with pytest.raises(module.DependencyUpdateError):
+        module._install_requirements()
+    assert any("update aborted" in message for message in messages)
+
+
+def test_missing_installers_do_not_raise_dependency_update_error(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    module = load_update()
+    stub_installers(monkeypatch, module, pip=False, uv=False)
+    (tmp_path / "requirements.txt").write_text("example-package\n", encoding="utf-8")
+
+    def reject_command(*args, **kwargs):
+        pytest.fail("no installer was reported as available")
+
+    monkeypatch.setattr(module, "srun", reject_command)
+
+    assert module._install_requirements() == (False, False)
+
+
+def test_failed_pip_without_uv_is_treated_as_unsafe(tmp_path, monkeypatch):
+    """A failed pip invocation is assumed to have touched packages."""
+    monkeypatch.chdir(tmp_path)
+    module = load_update()
+    stub_installers(monkeypatch, module, pip=True, uv=False)
+    (tmp_path / "requirements.txt").write_text("example-package\n", encoding="utf-8")
+
+    class MissingPip:
+        returncode = 1
+        stdout = b""
+        stderr = b"/usr/bin/python: No module named pip\n"
+
+    monkeypatch.setattr(module, "srun", lambda *args, **kwargs: MissingPip())
+
+    with pytest.raises(module.DependencyUpdateError):
+        module._install_requirements()
+
+
+def test_failed_pip_and_uv_that_cannot_launch_is_treated_as_unsafe(tmp_path, monkeypatch):
+    """Only the availability probes can prove nothing was installed."""
+    monkeypatch.chdir(tmp_path)
+    module = load_update()
+    stub_installers(monkeypatch, module)
+    (tmp_path / "requirements.txt").write_text("example-package\n", encoding="utf-8")
+
+    class MissingPip:
+        returncode = 1
+        stdout = b""
+        stderr = b"/usr/bin/python: No module named pip\n"
+
+    def fake_run(command, **kwargs):
+        if "-m" in command and "pip" in command:
+            return MissingPip()
+        raise OSError("uv vanished")
+
+    monkeypatch.setattr(module, "srun", fake_run)
+
+    with pytest.raises(module.DependencyUpdateError):
+        module._install_requirements()
+
+
+def test_no_module_named_pip_falls_back_to_uv(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    module = load_update()
+    stub_installers(monkeypatch, module)
+    (tmp_path / "requirements.txt").write_text("example-package\n", encoding="utf-8")
+    commands = []
+
+    class OK:
+        returncode = 0
+        stdout = b""
+        stderr = b""
+
+    class MissingPip:
+        returncode = 1
+        stdout = b""
+        stderr = b"No module named pip"
+
+    def fake_run(command, **kwargs):
+        commands.append(command)
+        return MissingPip() if "-m" in command and "pip" in command else OK()
+
+    monkeypatch.setattr(module, "srun", fake_run)
+
+    assert module._install_requirements() == (True, True)
+    assert len(commands) == 2 and commands[1][0] == "uv"
+
+
+def test_no_installer_exits_one_and_thunder_starts_the_bot(tmp_path):
+    """An unavailable installer aborts safely; thunder.sh then starts the bot on rc 1."""
+    upstream_root, bare = make_upstream()
+    root, sandbox = make_sandbox()
+    try:
+        # Hide pip from find_spec and make -m pip fail; uv stays off PATH.
+        stub = tmp_path / "pythonpath"
+        stub.mkdir()
+        (stub / "pip.py").write_text(
+            "import sys\nsys.stderr.write('No module named pip\\n')\nraise SystemExit(1)\n",
+            encoding="utf-8")
+        (stub / "sitecustomize.py").write_text(
+            "import importlib.util\n"
+            "_find_spec = importlib.util.find_spec\n"
+            "def _no_pip(name, package=None):\n"
+            "    return None if name == 'pip' else _find_spec(name, package)\n"
+            "importlib.util.find_spec = _no_pip\n",
+            encoding="utf-8")
+        git_bin = shutil.which("git")
+        assert git_bin, "git is required to reach the upstream"
+        if os.name == "nt":
+            isolated_path = os.pathsep.join([str(Path(git_bin).parent), os.defpath])
+        else:
+            git_only = tmp_path / "git_bin"
+            git_only.mkdir()
+            (git_only / "git").symlink_to(git_bin)
+            isolated_path = str(git_only)
+        env = dict(BASE_ENV)
+        env.update({
+            "UPSTREAM_REPO": str(bare),
+            "UPSTREAM_BRANCH": "main",
+            "PYTHONPATH": str(stub),
+            "PATH": isolated_path,
+        })
+        assert shutil.which("uv", path=env["PATH"]) is None
+
+        result = subprocess.run([sys.executable, "update.py"], cwd=sandbox, env=env,
+                                capture_output=True, text=True, timeout=300)
+
+        assert result.returncode == 1, (result.stdout + result.stderr)[-800:]
+        assert not (sandbox / "UPSTREAM_MARKER.txt").exists(), "nothing may be applied"
+        assert (sandbox / "config.env").read_text(encoding="utf-8").startswith("KEEP_ME")
+        assert "Nothing in the environment was changed" in result.stdout + result.stderr
+    finally:
+        force_rmtree(root)
+        force_rmtree(upstream_root)
+
+    bash = bash_executable()
+    if bash is None:
+        pytest.skip("bash is required to run thunder.sh")
+    launch = tmp_path / "launch"
+    launch.mkdir()
+    shutil.copyfile(REPO / "thunder.sh", launch / "thunder.sh")
+    (launch / ".git").mkdir()
+    fake_python = launch / ".venv" / "bin" / "python"
+    fake_python.parent.mkdir(parents=True)
+    fake_python.write_text(
+        "#!/bin/sh\n"
+        "printf 'FAKE PYTHON: %s\\n' \"$*\"\n"
+        "if [ \"$1\" = update.py ]; then exit \"${FAKE_UPDATE_RC:-1}\"; fi\n"
+        "exit 0\n",
+        encoding="utf-8")
+    fake_python.chmod(0o755)
+    launch_env = dict(BASE_ENV)
+    launch_env["FAKE_UPDATE_RC"] = "1"
+
+    launched = subprocess.run([bash, "thunder.sh", "--verbose"], cwd=launch, env=launch_env,
+                              capture_output=True, text=True, timeout=60)
+
+    assert launched.returncode == 0, launched.stderr[-500:]
+    assert "FAKE PYTHON: update.py" in launched.stdout
+    assert "starting with current code" in launched.stdout
+    assert "FAKE PYTHON: -m Thunder --verbose" in launched.stdout, \
+        "rc 1 must fall through to starting the bot"
+
+    launch_env["FAKE_UPDATE_RC"] = "3"
+    busy = subprocess.run([bash, "thunder.sh", "--verbose"], cwd=launch, env=launch_env,
+                          capture_output=True, text=True, timeout=60)
+    assert busy.returncode == 3, busy.stderr[-500:]
+    assert "another update is running" in busy.stderr
+    assert "FAKE PYTHON: -m Thunder" not in busy.stdout
+
+
+def test_main_returns_unsafe_status_after_dependency_failure(tmp_path, monkeypatch):
+    module = load_update()
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(module, "__file__", str(tmp_path / "update.py"))
+    monkeypatch.delenv("UPSTREAM_REPO", raising=False)
+    monkeypatch.setattr(module, "UPSTREAM_REPO", "https://example.invalid/repo.git")
+
+    def fail(*args, **kwargs):
+        raise module.DependencyUpdateError("dependency installation failed")
+
+    monkeypatch.setattr(module, "_run_update", fail)
+
+    assert module.main() == 2
+
+
 def test_refuses_when_upstream_unset():
-    sandbox = make_sandbox()
+    root, sandbox = make_sandbox()
     try:
         result = run_update(sandbox, upstream="")
         assert result.returncode == 0
         assert (sandbox / ".git" / "CANARY").exists()
     finally:
-        force_rmtree(sandbox)
+        force_rmtree(root)
 
 
 def test_refuses_when_git_is_missing():
-    sandbox = make_sandbox()
+    root, sandbox = make_sandbox()
     try:
         env = dict(BASE_ENV)
         env["UPSTREAM_REPO"] = "https://example.invalid/x.git"
@@ -147,12 +675,33 @@ def test_refuses_when_git_is_missing():
         assert result.returncode == 1
         assert (sandbox / ".git" / "CANARY").exists(), "history must survive"
     finally:
-        force_rmtree(sandbox)
+        force_rmtree(root)
 
 
-def test_no_git_and_no_checkout_is_not_an_error():
-    """In container environments without git, update is skipped without error."""
-    sandbox = make_sandbox()
+def test_concurrent_update_is_skipped_without_touching_the_tree(monkeypatch):
+    root, sandbox = make_sandbox()
+    monkeypatch.chdir(sandbox)
+    module = load_update()
+    lock_fd = module._acquire_lock()
+    assert lock_fd is not None
+    try:
+        env = dict(BASE_ENV)
+        env["UPSTREAM_REPO"] = "https://example.invalid/x.git"
+        result = subprocess.run([sys.executable, "update.py"], cwd=sandbox, env=env,
+                                capture_output=True, text=True, timeout=180)
+
+        assert result.returncode == 3, result.stderr[-500:]
+        assert "already running" in (result.stdout + result.stderr)
+        assert (sandbox / "config.env").read_text(encoding="utf-8") == "KEEP_ME=1\n"
+        assert not (sandbox / "UPSTREAM_MARKER.txt").exists()
+    finally:
+        module._release_lock(lock_fd)
+        force_rmtree(root)
+
+
+def test_bootstrap_without_git_fails_safely():
+    """A bootstrap that cannot run git leaves a source-only deployment untouched."""
+    root, sandbox = make_sandbox()
     try:
         force_rmtree(sandbox / ".git")
         assert not (sandbox / ".git").exists()
@@ -163,79 +712,81 @@ def test_no_git_and_no_checkout_is_not_an_error():
         result = subprocess.run([sys.executable, "update.py"], cwd=sandbox,
                                 env=env, capture_output=True, text=True,
                                 timeout=180)
-        assert result.returncode == 0, result.stderr[-500:]
+        assert result.returncode == 1, result.stderr[-500:]
+        assert not (sandbox / ".git").exists(), "a failed bootstrap must not leave a repo"
+        assert not (root / ".thunder-bootstrap").exists(), "a failed bootstrap must clear its marker"
         assert (sandbox / "config.env").exists(), "nothing may be touched"
         assert (sandbox / "update.py").exists(), "code must be left intact"
     finally:
-        force_rmtree(sandbox)
+        force_rmtree(root)
 
 
-def test_refuses_unreachable_remote():
-    sandbox = make_sandbox()
+def test_refuses_unreachable_remote(tmp_path):
+    root, sandbox = make_sandbox()
     try:
-        result = run_update(sandbox, upstream="https://example.invalid/nope.git")
+        missing = (tmp_path / "missing.git").as_uri()
+        result = run_update(sandbox, upstream=missing)
         assert result.returncode == 1
         assert (sandbox / ".git" / "CANARY").exists(), "history must survive"
     finally:
-        force_rmtree(sandbox)
+        force_rmtree(root)
 
 
 def test_refuses_missing_branch():
-    root, bare = make_upstream()
-    sandbox = make_sandbox()
+    upstream_root, bare = make_upstream()
+    root, sandbox = make_sandbox()
     try:
         result = run_update(sandbox, upstream=str(bare), branch="does-not-exist")
         assert result.returncode == 1
         assert (sandbox / ".git" / "CANARY").exists()
     finally:
-        force_rmtree(sandbox)
         force_rmtree(root)
+        force_rmtree(upstream_root)
 
 
 def test_successful_update_applies_upstream_and_keeps_config_and_history():
-    root, bare = make_upstream()
-    sandbox = make_sandbox()
+    upstream_root, bare = make_upstream()
+    root, sandbox = make_sandbox()
     try:
         result = run_update(sandbox, upstream=str(bare))
         assert result.returncode == 0, result.stderr[-500:]
         assert (sandbox / "UPSTREAM_MARKER.txt").exists()
         assert (sandbox / "config.env").read_text().startswith("KEEP_ME")
 
-        # The update applies new code without replacing the repository, so the
-        # user's own remote and branches are still there afterwards.
         assert (sandbox / ".git" / "CANARY").exists(), \
             "a successful update must not replace the user's repository"
-        remotes = subprocess.run(["git", "remote", "-v"], cwd=sandbox,
-                                 capture_output=True, text=True, timeout=120)
-        assert "example.invalid" in remotes.stdout or "origin" in remotes.stdout
+        remotes = subprocess.run(["git", "remote", "-v"], cwd=sandbox, env=GIT_ENV,
+                                 capture_output=True, text=True, check=True, timeout=120)
+        assert not remotes.stdout.strip(), "the updater must not add or change remotes"
     finally:
-        force_rmtree(sandbox)
         force_rmtree(root)
+        force_rmtree(upstream_root)
 
 
 def test_update_is_idempotent():
-    root, bare = make_upstream()
-    sandbox = make_sandbox()
+    upstream_root, bare = make_upstream()
+    root, sandbox = make_sandbox()
     try:
         assert run_update(sandbox, upstream=str(bare)).returncode == 0
         assert run_update(sandbox, upstream=str(bare)).returncode == 0
         assert (sandbox / "config.env").exists()
     finally:
-        force_rmtree(sandbox)
         force_rmtree(root)
+        force_rmtree(upstream_root)
 
 
 def test_broken_upstream_rolls_back():
     """A broken upstream that fails bytecode compilation is rolled back."""
-    root, bare = make_upstream(broken=True)
-    sandbox = make_sandbox()
+    upstream_root, bare = make_upstream(broken=True)
+    root, sandbox = make_sandbox()
     try:
         result = run_update(sandbox, upstream=str(bare))
-        assert result.returncode == 1
+        # Installer ran: exit 2.
+        assert result.returncode == 2
         assert not (sandbox / "Thunder" / "broken_syntax.py").exists(), \
             "the file the failed update added must be removed"
         assert (sandbox / "config.env").exists()
         assert (sandbox / "update.py").exists(), "original code restored"
     finally:
-        force_rmtree(sandbox)
         force_rmtree(root)
+        force_rmtree(upstream_root)

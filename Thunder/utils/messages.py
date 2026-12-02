@@ -57,14 +57,14 @@ MSG_CRITICAL_ERROR = (
 MSG_DECORATOR_BANNED = "You are currently banned and cannot use this bot.\nReason: {reason}\nBanned on: {ban_time}"
 MSG_BAN_USAGE = "⚠️ **Usage:** /ban [user_id] [reason]"
 MSG_CANNOT_BAN_OWNER = "❌ **Cannot ban an owner.**"
-MSG_ADMIN_USER_BANNED = "✅ **User {user_id} has been banned."
+MSG_ADMIN_USER_BANNED = "✅ **User {user_id} has been banned.**"
 MSG_BAN_REASON_SUFFIX = "\n📝 **Reason:** {reason}"
 MSG_ADMIN_NO_BAN_REASON = "No reason provided"
 MSG_USER_BANNED_NOTIFICATION = "🚫 **You have been banned from using this bot.**"
 MSG_UNBAN_USAGE = "⚠️ **Usage:** /unban <user_id>"
-MSG_ADMIN_USER_UNBANNED = "✅ **User {user_id} has been unbanned."
+MSG_ADMIN_USER_UNBANNED = "✅ **User {user_id} has been unbanned.**"
 MSG_USER_UNBANNED_NOTIFICATION = "🎉 **You have been unbanned from using this bot.**"
-MSG_USER_NOT_IN_BAN_LIST = "ℹ️ **User {user_id} was not found in the ban list."
+MSG_USER_NOT_IN_BAN_LIST = "ℹ️ **User {user_id} was not found in the ban list.**"
 MSG_CHANNEL_BANNED = "✅ **Channel {channel_id} has been banned.**"
 MSG_CHANNEL_BANNED_REASON_SUFFIX = "\n📝 **Reason:** {reason}"
 MSG_CHANNEL_UNBANNED = "✅ **Channel {channel_id} has been unbanned.**"
@@ -100,8 +100,7 @@ MSG_SHELL_USAGE = (
     "/shell ls -l"
 )
 MSG_SHELL_EXECUTING = "Executing Command... ⚙️\n<pre>{command}</pre>"
-MSG_SHELL_OUTPUT = """**Shell Command Output:**
-<pre>{output}</pre>"""
+MSG_SHELL_OUTPUT = "<b>Shell Command Output:</b>\n<pre>{command}</pre>"
 MSG_SHELL_OUTPUT_STDOUT = "<b>[stdout]:</b>\n<pre>{output}</pre>"
 MSG_SHELL_OUTPUT_STDERR = "<b>[stderr]:</b>\n<pre>{error}</pre>"
 MSG_SHELL_NO_OUTPUT = "✅ <b>Command Executed:</b> No output."
@@ -110,7 +109,7 @@ MSG_SHELL_NO_OUTPUT = "✅ <b>Command Executed:</b> No output."
 
 MSG_WORKLOAD_ITEM = "   {bot_name}: {load}\n"
 MSG_ADMIN_RESTART_DONE = "✅ **Restart Successful!**"
-MSG_RESTARTING = "♻️ **Updating and Restarting Bot...**\n\n> ⏳ Please wait a moment."
+MSG_RESTARTING = "Restarting the bot...\n\nPlease wait."
 MSG_LOG_FILE_CAPTION = "📄 **System Logs**"
 
 MSG_LOG_FILE_EMPTY = "ℹ️ **Log File Empty:** No data found in the log file."
@@ -225,7 +224,7 @@ MSG_LINKS = (
     "📂 **File Size:** `{file_size}`\n\n"
     "🚀 **Download Link:**\n`{download_link}`\n\n"
     "🖥️ **Stream Link:**\n`{stream_link}`\n\n"
-    "⌛️ **Note: Links remain active while the bot is running and the file is accessible.**"
+    "⌛ **Note: Links remain active while the bot is running and the file is accessible.**"
 )
 
 # USER NOTIFICATIONS
@@ -258,7 +257,7 @@ MSG_PROCESSING_RESULT = "✅ **Process Complete:** {processed}/{total} files pro
 
 # BROADCAST MESSAGES
 
-MSG_BROADCAST_START = "📣 **Starting Broadcast...**\n\n> ⏳ Please wait for completion."
+MSG_BROADCAST_START = "📢 **Starting Broadcast...**\n\n> ⏳ Please wait for completion."
 MSG_BROADCAST_COMPLETE = (
     "📢 **Broadcast Completed Successfully!** 📢\n\n"
     "⏱️ **Duration:** `{elapsed_time}`\n"
@@ -270,7 +269,7 @@ MSG_BROADCAST_COMPLETE = (
 MSG_BROADCAST_CANCEL = "🛑 **Cancelling Broadcast:** `{broadcast_id}`\n\n> ⏳ Stopping operations..."
 MSG_INVALID_BROADCAST_CMD = "Please reply to the message you want to broadcast."
 MSG_BROADCAST_USAGE = (
-    "📣 **Broadcast Command Usage:**\n\n"
+    "📢 **Broadcast Command Usage:**\n\n"
     "`/broadcast` - Broadcast to all users\n"
     "`/broadcast authorized` - Broadcast to authorized users only\n"
     "`/broadcast regular` - Broadcast to regular (non-authorized) users only\n\n"
@@ -442,26 +441,32 @@ MSG_PREFLIGHT_FORCE_NOT_MEMBER = (
 MSG_PREFLIGHT_CHECK_CRASHED = "⚠ A configuration check failed. See the log."
 
 # Secondary clients
+MSG_SECONDARY_CLIENT_START_FAILED = (
+    "⚠ {key}: could not be started.\n"
+    "  See the log for the reason. Unset {key} in the environment, CONFIG_ENV_B64, config.env, or CONFIG_FILE."
+)
 MSG_PREFLIGHT_SECONDARY_THROTTLED = (
-    "⚠ {key}: {reason}. Wait before restarting; remove {key} from config.env if this repeats."
+    "⚠ {key}: {reason}. Wait before restarting; unset {key} in the environment, "
+    "CONFIG_ENV_B64, config.env, or CONFIG_FILE if this repeats."
 )
 MSG_PREFLIGHT_SECONDARY_START_FAILED = (
-    "⚠ {key}: could not start ({reason}). Remove {key} from config.env."
+    "⚠ {key}: could not start ({reason}). Unset {key} in the environment, CONFIG_ENV_B64, config.env, or CONFIG_FILE."
 )
 MSG_PREFLIGHT_SECONDARY_WRONG_BOT = (
     "✖ {key}: wrong bot. Token ID {expected_bot_id}; Telegram returned {actual_id}. Use the token from @BotFather."
 )
 MSG_PREFLIGHT_SECONDARY_NOT_IN_CHANNEL = (
-    "✖ {key} {name}: not in BIN_CHANNEL {channel_id}. Add it as an administrator or remove {key} from config.env."
+    "✖ {key} {name}: not in BIN_CHANNEL {channel_id}. "
+    "Add it as an administrator or unset {key} in the environment, CONFIG_ENV_B64, config.env, or CONFIG_FILE."
 )
 MSG_PREFLIGHT_SECONDARY_CHANNEL_DENIED = (
-    "✖ {key} {name}: cannot access BIN_CHANNEL {channel_id}. Add it as an administrator or remove {key}."
+    "✖ {key} {name}: cannot access BIN_CHANNEL {channel_id}. Add it as an administrator or unset {key}."
 )
 MSG_PREFLIGHT_SECONDARY_NOT_ADMIN = (
-    "✖ {key} {name}: not an administrator in BIN_CHANNEL. Add it or remove {key} from config.env."
+    "✖ {key} {name}: not an administrator in BIN_CHANNEL. Add it or unset {key}."
 )
 MSG_PREFLIGHT_SECONDARY_POST_DISABLED = (
-    "✖ {key} {name}: \"Post messages\" is off. Enable it or remove {key} from config.env."
+    "✖ {key} {name}: \"Post messages\" is off. Enable it or unset {key}."
 )
 MSG_PREFLIGHT_SECONDARY_UNREADABLE = (
     "✖ {key} {name}: cannot read BIN_CHANNEL; its links would return 404."

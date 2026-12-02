@@ -52,6 +52,12 @@ def test_nothing_publishes_before_the_tests_pass():
     for step in logins:
         assert PUSH_EVENT in step.get("if", ""), "no secret may be requested on a pull request"
 
+    pushes = [step for step in doc["jobs"]["build"]["steps"]
+              if "docker push" in str(step.get("run", ""))]
+    assert pushes, "nothing publishes the tested image"
+    for step in pushes:
+        assert PUSH_EVENT in step.get("if", ""), "no push may happen on a pull request"
+
     builds = uses_of(doc, "build", "docker/build-push-action")
     assert builds, "the build job must build something"
     for step in builds:
@@ -72,13 +78,46 @@ def test_a_publish_is_reached_only_after_the_image_has_been_run():
 
     for i, step in enumerate(steps):
         publishes = (step.get("with") or {}).get("push") in (True, "true") or \
-            str((step.get("with") or {}).get("push", "")).startswith("${{") and \
-            "== 'push'" in str((step.get("with") or {}).get("push"))
+            "docker push" in str(step.get("run", ""))
         if publishes:
             assert i > first_smoke, (
                 f"step {i} ({step.get('name')}) publishes before the smoke test at "
                 f"{first_smoke}, so a broken image can reach latest"
             )
+
+
+def test_the_image_is_built_only_once():
+    builds = uses_of(workflow(), "build", "docker/build-push-action")
+    assert len(builds) == 1, (
+        "publish must push the tested image instead of rebuilding it"
+    )
+
+
+def test_publish_pushes_the_tested_image():
+    steps = workflow()["jobs"]["build"]["steps"]
+    publishes = [step for step in steps if "docker push" in str(step.get("run", ""))]
+    assert len(publishes) == 1, "publish must be a single docker push of the tested image"
+
+    run = str(publishes[0].get("run", ""))
+    assert re.search(r"docker tag\s+fyaz05/thunder:test\s+fyaz05/thunder:latest\b", run), (
+        "publish must tag the smoke-tested image"
+    )
+    assert re.search(r"docker push\s+fyaz05/thunder:latest\b", run), (
+        "publish must push fyaz05/thunder:latest"
+    )
+    assert PUSH_EVENT in publishes[0].get("if", ""), "publish must be gated on a push event"
+
+
+def test_flag_forwarding_is_asserted_with_the_dry_run_sentinel():
+    runs = [str(step.get("run", "")) for step in workflow()["jobs"]["build"]["steps"]
+            if "docker run" in str(step.get("run", ""))]
+    raw = "\n".join(runs)
+    assert "THUNDER_DRY_ARGS=1" in raw, (
+        "the smoke test must set the dry-run sentinel to see forwarded arguments"
+    )
+    assert 'test "$output" = "--check"' in raw, (
+        "an exit code alone cannot prove that --check reached Thunder"
+    )
 
 
 def test_actions_are_pinned_to_commits():
@@ -260,73 +299,73 @@ def test_the_crypto_backend_is_checked_in_the_image():
         "tgcrypto is no longer a dependency; importing it would fail the gate"
 
 
-def test_the_dev_install_is_documented_the_way_ci_does_it():
-    """PyYAML has no cp315 wheel; dev installs need PYYAML_FORCE_LIBYAML=0."""
-    sets_the_var = re.compile(r"PYYAML_FORCE_LIBYAML\s*=\s*[\"']?0")
-
-    for relative in ("requirements-dev.txt", "AGENTS.md", "README.md"):
+def test_dev_install_requires_pyyaml_with_cp315_wheel_without_libyaml_workaround():
+    reqs = (REPO / "requirements-dev.txt").read_text(encoding="utf-8")
+    assert re.search(r"^pyyaml\s*>=\s*6\.0\.4\b", reqs, re.MULTILINE), (
+        "requirements-dev.txt must require pyyaml>=6.0.4 so Python 3.15 uses prebuilt wheels"
+    )
+    for relative in ("requirements-dev.txt", "AGENTS.md", "README.md", ".github/workflows/tests.yml"):
         text = (REPO / relative).read_text(encoding="utf-8")
-        assert sets_the_var.search(text), (
-            f"{relative} no longer documents PYYAML_FORCE_LIBYAML=0, so a 3.15 "
-            "dev install fails where CI succeeds"
+        assert "PYYAML_FORCE_LIBYAML" not in text, (
+            f"{relative} still carries the obsolete PYYAML_FORCE_LIBYAML workaround"
         )
-        commands = [line.strip() for line in text.splitlines()
-                    if "install" in line and "requirements-dev" in line
-                    and not line.lstrip().startswith("#")]
-        for command in commands:
-            assert sets_the_var.search(command), (
-                f"{relative} documents `{command}` without the env var, which "
-                "fails on 3.15; pip and uv forms both need it"
-            )
-
-    install = next(step for step in workflow()["jobs"]["test"]["steps"]
-                   if step.get("name") == "Install")
-    assert (install.get("env") or {}).get("PYYAML_FORCE_LIBYAML") == "0", (
-        "the CI install step dropped the env var, so the job fails on the "
-        "sdist build it avoids"
-    )
 
 
-def test_the_image_can_be_told_to_check_without_starting():
-    """Only ENTRYPOINT lets `docker run image --check` reach thunder.sh."""
+def test_the_image_defaults_self_update_off():
     dockerfile = (REPO / "Dockerfile").read_text(encoding="utf-8")
-    assert re.search(r"^ENTRYPOINT\s+\[\s*\"bash\"\s*,\s*\"thunder\.sh\"\s*\]",
+    active = "\n".join(
+        line for line in dockerfile.splitlines()
+        if not line.lstrip().startswith("#")
+    )
+    assert re.search(r"SELF_UPDATE_ENABLED\s*=\s*0\b", active), (
+        "the image must default to skipping the updater on every start"
+    )
+    assert "LOG_DIR=/tmp/thunder/logs" in active
+    assert "SESSION_DIR=/tmp/thunder/sessions" in active
+
+
+def test_the_image_has_a_default_command_and_forwards_thunder_flags():
+    dockerfile = (REPO / "Dockerfile").read_text(encoding="utf-8")
+    assert re.search(r'^ENTRYPOINT\s+\[\s*"bash"\s*,\s*"/app/docker-entrypoint\.sh"\s*\]',
                      dockerfile, re.MULTILINE), (
-        "no ENTRYPOINT, so `docker run image --check` cannot reach thunder.sh"
+        "the wrapper must forward Thunder flags and replacement commands"
     )
-    assert "CMD [\"bash\", \"thunder.sh\"]" not in dockerfile, (
-        "a CMD-only start discards command-line arguments; use ENTRYPOINT"
+    assert re.search(r'^CMD\s+\[\s*"bash"\s*,\s*"/app/thunder\.sh"\s*\]',
+                     dockerfile, re.MULTILINE), (
+        "Heroku registry deployments need a non-empty default CMD"
     )
 
 
-def test_smoke_step_overrides_the_entrypoint_for_the_import_probe():
-    dockerfile = (REPO / "Dockerfile").read_text(encoding="utf-8")
-    if not re.search(r"^ENTRYPOINT\s+", dockerfile, re.MULTILINE | re.IGNORECASE):
-        return  # no entrypoint: trailing args already reach the probe
-
+def test_smoke_step_runs_through_the_entrypoint_as_an_arbitrary_uid():
     steps = workflow()["jobs"]["build"]["steps"]
     runs = [str(step["run"]) for step in steps if "docker run" in str(step.get("run", ""))]
     assert runs, "the image is never run, so there is no smoke test to check"
-    command = " ".join(" ".join(run.split()) for run in runs)
-
-    assert re.search(r"--entrypoint(?:=|\s+\S)", command), (
-        "the smoke step must override the ENTRYPOINT (e.g. --entrypoint python); "
-        "otherwise the import probe is never executed"
-    )
+    raw = "\n".join(runs)
+    invocations = [
+        " ".join(chunk.split())
+        for chunk in re.split(r"(?=\bdocker run\b)", raw.replace("\\\n", " "))
+        if chunk.lstrip().startswith("docker run")
+    ]
+    assert invocations, "could not locate docker run invocations"
 
     build = [step for step in steps
              if str(step.get("uses", "")).startswith("docker/build-push-action")]
     tags = str(build[0].get("with", {}).get("tags", "")).split()
     assert tags, "the build step declares no tag; cannot locate the trailing args"
-    trailing = re.split(re.escape(tags[0]), command, maxsplit=1)[-1].strip()
-    assert not re.match(r"python[\d.]*\s+-c\b", trailing), (
-        "`python -c ...` after the image is appended to thunder.sh, not run by Python"
+
+    trailings = []
+    for inv in invocations:
+        assert "--user 12345:12345" in inv, (
+            "Heroku ignores Dockerfile USER, so every smoke run must use another non-root UID"
+        )
+        assert not re.search(r"--entrypoint(?:=|\s+\S)", inv), (
+            "the wrapper should execute commands itself"
+        )
+        trailings.append(re.split(re.escape(tags[0]), inv, maxsplit=1)[-1].strip())
+
+    assert any(re.match(r"python[\d.]*\s+-c\b", t) for t in trailings), (
+        "the replacement command must reach Python through docker-entrypoint.sh"
     )
-
-
-def test_thunder_sh_forwards_its_arguments():
-    script = (REPO / "thunder.sh").read_text(encoding="utf-8")
-    assert '-m Thunder "$@"' in script, (
-        "thunder.sh must forward args, or --check is dropped and the bot starts "
-        "instead of validating"
+    assert any(t.startswith("--check") for t in trailings), (
+        "the smoke test should also exercise flag forwarding through docker-entrypoint.sh"
     )
