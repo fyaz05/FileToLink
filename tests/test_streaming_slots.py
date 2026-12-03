@@ -58,7 +58,7 @@ async def server(monkeypatch):
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", 0)
     await site.start()
-    port = runner.addresses[0][1]
+    port = site.port
 
     yield f"http://127.0.0.1:{port}/1234567890abcdef", holder
 

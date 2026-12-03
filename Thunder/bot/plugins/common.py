@@ -4,7 +4,7 @@ import time
 from datetime import datetime, timedelta, timezone
 
 from pyrogram import Client, filters
-from pyrogram.errors import  MessageNotModified
+from pyrogram.errors import MessageNotModified
 from pyrogram.types import (InlineKeyboardButton, InlineKeyboardMarkup,
                             Message, User)
 

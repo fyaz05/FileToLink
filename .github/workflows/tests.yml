@@ -52,8 +52,7 @@ jobs:
   typecheck:
     # Runs on the upstream repository, not in every fork.
     if: github.repository == 'fyaz05/FileToLink'
-    # Linux only: wzgram/warpcrypto may be unavailable on Windows, which would
-    # surface as import-not-found noise rather than real findings.
+    # Linux only: wzgram/warpcrypto may be missing on Windows, which would surface as import-not-found.
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

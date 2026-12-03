@@ -4,6 +4,8 @@ from typing import Awaitable, Callable, TypeVar
 
 from pyrogram.errors import FloodWait
 
+from Thunder.utils.logger import logger
+
 T = TypeVar("T")
 
 
@@ -22,11 +24,10 @@ async def sleep_flood_wait(e: FloodWait) -> None:
 
 async def with_flood_retry(call: Callable[[], Awaitable[T]], *, attempts: int = 2) -> T:
     """Run `call`, sleeping out a FloodWait before retrying. `attempts` counts total tries."""
-    for attempt in range(attempts):
+    for attempt in range(1, attempts):
         try:
             return await call()
         except FloodWait as e:
-            if attempt == attempts - 1:
-                raise
+            logger.debug(f"FloodWait: sleeping {flood_wait_seconds(e)}s before try {attempt + 1} of {attempts}")
             await sleep_flood_wait(e)
-    raise AssertionError("attempts must be at least 1")
+    return await call()

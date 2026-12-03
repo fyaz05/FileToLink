@@ -75,10 +75,10 @@ python -m ruff check .
 python -m ty check
 ```
 
-`ty` resolves imports from the active environment (`VIRTUAL_ENV`, then `.venv`, then `python` on `PATH`), not from the interpreter running it. Activate the venv or pass `--python <path>`; an unactivated `venv/` reports bogus `import-not-found` findings.
+`ty` resolves imports from the active environment (`VIRTUAL_ENV`, then `.venv`, then `python` on `PATH`), not the interpreter running it: activate the venv or pass `--python <path>`; otherwise it reports bogus `import-not-found` findings.
 
 There is intentionally no `uv.lock`; floating requirements let CI catch bad releases. Windows/3.15 without `wzgram`/`warpcrypto` fails environmentally.
 
-All three commands are blocking CI gates: the image is built only after the suite and the type check pass. Suppressions (`# ty: ignore`, `# type: ignore`) and `[tool.ty.rules]` are not used, and a test fails the build if one appears.
+All three commands are blocking CI gates. Suppressions (`# ty: ignore`, `# type: ignore`) and `[tool.ty.rules]` are not used; a test fails the build if one appears.
 
 Regression tests should fail against the old code. Logs: `Thunder/logs/bot.txt`. Health: `/status`.

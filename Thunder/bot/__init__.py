@@ -82,8 +82,7 @@ StreamBot = Client(
 multi_clients = {}
 work_loads = {}
 # The bot's @username, known only once the primary client has connected.
-# Access it through these two functions: importing the variable by name would
-# freeze its import-time value in the caller.
+# Read it through these functions: a by-name import would freeze its value.
 _bot_username: str | None = None
 
 

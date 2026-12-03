@@ -82,10 +82,7 @@ def _git_env() -> dict[str, str]:
 
 
 def _git(*args: str, timeout: int | None = None, capture_output: bool = True):
-    command = ["git", *args]
-    if timeout is None:
-        return srun(command, capture_output=capture_output, stdin=DEVNULL, env=_git_env())
-    return srun(command, capture_output=capture_output, stdin=DEVNULL, env=_git_env(), timeout=timeout)
+    return srun(["git", *args], capture_output=capture_output, stdin=DEVNULL, env=_git_env(), timeout=timeout)
 
 
 def _reject_symlink(target: str) -> None:

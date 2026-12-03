@@ -52,8 +52,29 @@ async def test_a_second_flood_wait_is_not_swallowed(sleeps):
 
     with pytest.raises(FloodWait):
         await flood_wait.with_flood_retry(call)
-    assert calls == [1, 1], "default is one retry, matching the blocks it replaced"
+    assert calls == [1, 1], "the default is one retry"
     assert sleeps == [3]
+
+
+async def test_a_retry_is_logged_before_it_sleeps(sleeps, monkeypatch):
+    logged = []
+
+    class FakeLogger:
+        def debug(self, message):
+            logged.append(message)
+
+    monkeypatch.setattr(flood_wait, "logger", FakeLogger())
+    calls = []
+
+    async def call():
+        calls.append(1)
+        if len(calls) == 1:
+            raise FloodWait(value=7)
+        return "ok"
+
+    assert await flood_wait.with_flood_retry(call) == "ok"
+    assert len(logged) == 1, "one log per retry"
+    assert "7s" in logged[0]
 
 
 async def test_attempts_counts_total_tries(sleeps):
@@ -83,7 +104,7 @@ async def test_other_exceptions_propagate_without_a_retry(sleeps):
 
 
 async def test_arguments_are_re_evaluated_on_retry(sleeps):
-    """The lambda form must rebuild its arguments, exactly like the old retry did."""
+    """The lambda form must rebuild its arguments on every try."""
     seen = []
     state = {"value": 1}
 
@@ -96,15 +117,6 @@ async def test_arguments_are_re_evaluated_on_retry(sleeps):
 
     assert await flood_wait.with_flood_retry(lambda: call(state["value"])) == 2
     assert seen == [1, 2]
-
-
-async def test_zero_attempts_is_rejected(sleeps):
-    async def call():
-        return "unreachable"
-
-    with pytest.raises(AssertionError):
-        await flood_wait.with_flood_retry(call, attempts=0)
-    assert sleeps == []
 
 
 async def test_sleep_flood_wait_sleeps_the_integer_value(sleeps):

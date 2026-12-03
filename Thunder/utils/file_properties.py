@@ -16,17 +16,16 @@ from Thunder.utils.flood_wait import with_flood_retry
 from Thunder.utils.logger import logger
 
 
-def first_message(result: Any) -> Optional[Message]:
-    """get_messages returns a bare Message for one id and a list for several."""
-    if isinstance(result, list):
-        result = result[0] if result else None
-    return result if isinstance(result, Message) else None
-
-
 def as_messages(result: Any) -> list[Message]:
     """get_messages returns a bare Message for one id and a list for several."""
     items = result if isinstance(result, list) else [result]
     return [item for item in items if isinstance(item, Message)]
+
+
+def first_message(result: Any) -> Optional[Message]:
+    """The first message of a get_messages result, or None."""
+    messages = as_messages(result)
+    return messages[0] if messages else None
 
 
 def get_media(message: Message) -> Optional[Any]:

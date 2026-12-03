@@ -6,7 +6,7 @@ returns the original URL rather than breaking the link.
 """
 import pytest
 
-from Thunder.utils import shortener
+from Thunder.utils import bot_utils, shortener
 from Thunder.utils.shortener import (
     BitlyPlugin,
     CuttLyPlugin,
@@ -161,6 +161,39 @@ class TestShortUrl:
             FakeResponse(payload={"url": {"shortLink": "https://cutt.ly/abc"}}))
         system.plugin.domain = "https://cutt.ly/"
         assert await system.short_url(ORIGINAL) == "https://cutt.ly/abc"
+
+
+class TestBuildLinks:
+    """Only a string result may replace a link; anything else is a failure."""
+
+    async def links(self, monkeypatch, result):
+        monkeypatch.setattr(Var, "URL", "https://bot.example.com/", raising=False)
+        monkeypatch.setattr(Var, "SHORTEN_MEDIA_LINKS", True, raising=False)
+
+        async def fake_shorten(url):
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        monkeypatch.setattr(bot_utils, "shorten", fake_shorten)
+        return await bot_utils._build_links(
+            download_path="/dl/1", stream_path="/st/1",
+            media_name="name.bin", media_size="1.00 B")
+
+    async def test_a_non_string_result_keeps_the_original_links(self, monkeypatch):
+        links = await self.links(monkeypatch, None)
+        assert links["stream_link"] == "https://bot.example.com/st/1"
+        assert links["online_link"] == "https://bot.example.com/dl/1"
+
+    async def test_a_raised_error_keeps_the_original_links(self, monkeypatch):
+        links = await self.links(monkeypatch, RuntimeError("shortener down"))
+        assert links["stream_link"] == "https://bot.example.com/st/1"
+        assert links["online_link"] == "https://bot.example.com/dl/1"
+
+    async def test_a_string_result_replaces_both_links(self, monkeypatch):
+        links = await self.links(monkeypatch, "https://s.example/x")
+        assert links["stream_link"] == "https://s.example/x"
+        assert links["online_link"] == "https://s.example/x"
 
 
 class TestPlugins:

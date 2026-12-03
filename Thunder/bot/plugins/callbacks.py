@@ -6,7 +6,7 @@ was sent by the bot.
 
 
 from pyrogram import Client, filters
-from pyrogram.errors import  MessageNotModified, MessageDeleteForbidden
+from pyrogram.errors import MessageNotModified, MessageDeleteForbidden
 from pyrogram.types import (CallbackQuery, Chat, InlineKeyboardButton,
                             InlineKeyboardMarkup, Message)
 
@@ -24,7 +24,7 @@ from Thunder.utils.messages import (
 from Thunder.vars import Var
 
 def _message(callback_query: CallbackQuery) -> Message:
-    """Only inline results arrive without a message, and no handler here is registered for them."""
+    """An inline-mode callback carries no message to edit or delete."""
     message = callback_query.message
     if message is None:
         raise ValueError("Callback query has no message")

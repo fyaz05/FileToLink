@@ -389,10 +389,9 @@ async def process_single(
 ):
     try:
         chat = msg.chat
-        if chat is None or chat.id is None:
-            logger.error(f"Message {msg.id} has no chat ID. Skipping.")
+        if chat is None:
+            logger.error(f"Message {msg.id} has no chat. Skipping.")
             return None
-        chat_id = chat.id
         canonical_record, stored_msg, reused_existing = await get_or_create_canonical_file(file_msg, fwd_media)
         if reused_existing and stored_msg:
             await safe_delete_message(stored_msg)
@@ -433,6 +432,7 @@ async def process_single(
         if chat.type != enums.ChatType.PRIVATE and msg.from_user and not original_request_msg:
             await send_dm_links(bot, msg.from_user.id, links, chat.title or "the chat")
         source_msg = original_request_msg if original_request_msg else msg
+        source_chat = source_msg.chat
         source_info = ""
         source_id = 0
         if source_msg.from_user:
@@ -440,9 +440,9 @@ async def process_single(
             if not source_info:
                 source_info = f"@{source_msg.from_user.username}" if source_msg.from_user.username else "Unknown User"
             source_id = source_msg.from_user.id
-        elif chat.type == enums.ChatType.CHANNEL:
-            source_info = chat.title or "Unknown Channel"
-            source_id = chat_id
+        elif source_chat is not None and source_chat.type == enums.ChatType.CHANNEL and source_chat.id is not None:
+            source_info = source_chat.title or "Unknown Channel"
+            source_id = source_chat.id
         if source_info and source_id:
             await with_flood_retry(lambda: send_channel_links(
                 links,
@@ -502,7 +502,7 @@ async def process_batch(
             logger.error(f"Error getting messages in batch: {e}", exc_info=True)
             messages = []
         for m in messages:
-            if m and m.media:
+            if m.media:
                 links = await process_single(bot, msg, m, None, shortener_val, original_request_msg=msg)
                 if links:
                     links_list.append(links['online_link'])
