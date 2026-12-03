@@ -61,7 +61,7 @@ Local runs use uid `10001` without a toolchain. `.dockerignore` excludes env fil
 
 - PEP 8, 4 spaces, 120 columns; stdlib → third-party → local imports.
 - Async I/O only; use `asyncio.sleep()`.
-- Handle `FloodWait` with `await asyncio.sleep(e.value)`.
+- Wrap Telegram calls in `with_flood_retry(lambda: ...)` (`Thunder/utils/flood_wait.py`); it sleeps out one `FloodWait` and retries. Use `sleep_flood_wait(e)` only where a retry does not apply.
 - Log exceptions with `logger.error(..., exc_info=True)`.
 - Keep comments, docstrings, logs, errors, and docs lean: explain only non-obvious constraints and actionable fixes; omit narration, history, and restatements of code.
 - Owners bypass rate limits; authorized users use `priority_queue`, others `request_queue`.

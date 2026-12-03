@@ -709,6 +709,7 @@ print(f"CLOSED={','.join(closed)}")
 
 async def test_send_with_flood_retry_stops_after_three_attempts(monkeypatch):
     admin = pytest.importorskip("Thunder.bot.plugins.admin")
+    flood_wait = pytest.importorskip("Thunder.utils.flood_wait")
 
     class FakeFloodWait(Exception):
         def __init__(self, value):
@@ -720,7 +721,8 @@ async def test_send_with_flood_retry_stops_after_three_attempts(monkeypatch):
         attempts.append(1)
         raise FakeFloodWait(0)
 
-    monkeypatch.setattr(admin, "FloodWait", FakeFloodWait)
+    # The retry policy lives in Thunder.utils.flood_wait; admin only wraps it.
+    monkeypatch.setattr(flood_wait, "FloodWait", FakeFloodWait)
     with pytest.raises(FakeFloodWait):
         await asyncio.wait_for(admin._send_with_flood_retry(operation), timeout=2)
     assert len(attempts) == 3

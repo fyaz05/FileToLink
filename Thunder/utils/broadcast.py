@@ -16,6 +16,7 @@ from pyrogram.types import (InlineKeyboardButton, InlineKeyboardMarkup,
                             Message)
 
 from Thunder.utils.database import db
+from Thunder.utils.flood_wait import sleep_flood_wait
 from Thunder.utils.logger import logger
 from Thunder.utils.messages import (
     MSG_INVALID_BROADCAST_CMD,
@@ -33,7 +34,7 @@ async def broadcast_message(client: Client, message: Message, mode: str = "all")
         try:
             await message.reply_text(MSG_INVALID_BROADCAST_CMD)
         except FloodWait as e:
-            await asyncio.sleep(e.value)
+            await sleep_flood_wait(e)
             await message.reply_text(MSG_INVALID_BROADCAST_CMD)
         except Exception as e:
             logger.error(f"Error sending invalid broadcast message: {e}", exc_info=True)
@@ -51,7 +52,7 @@ async def broadcast_message(client: Client, message: Message, mode: str = "all")
             ]])
         )
     except FloodWait as e:
-        await asyncio.sleep(e.value)
+        await sleep_flood_wait(e)
         status_msg = await message.reply_text(
             MSG_BROADCAST_START,
             reply_markup=InlineKeyboardMarkup([[
@@ -110,7 +111,7 @@ async def broadcast_message(client: Client, message: Message, mode: str = "all")
                         break
                     except FloodWait as e:
                         if attempt < 2:
-                            await asyncio.sleep(e.value)
+                            await sleep_flood_wait(e)
                         else:
                             logger.warning(f"FloodWait persisted for user {user_id} after 3 attempts, last wait: {e.value}s")
                             stats["failed"] += 1
@@ -155,7 +156,7 @@ async def broadcast_message(client: Client, message: Message, mode: str = "all")
         try:
             await status_msg.delete()
         except FloodWait as e:
-            await asyncio.sleep(e.value)
+            await sleep_flood_wait(e)
             try:
                 await status_msg.delete()
             except Exception:
@@ -177,7 +178,7 @@ async def broadcast_message(client: Client, message: Message, mode: str = "all")
         try:
             await message.reply_text(completion_msg, parse_mode=ParseMode.MARKDOWN)
         except FloodWait as e:
-            await asyncio.sleep(e.value)
+            await sleep_flood_wait(e)
             try:
                 await message.reply_text(completion_msg, parse_mode=ParseMode.MARKDOWN)
             except Exception as e:

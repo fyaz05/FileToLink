@@ -3,12 +3,13 @@
 import asyncio
 
 from pyrogram import Client
-from pyrogram.errors import FloodWait, Unauthorized
+from pyrogram.errors import  Unauthorized
 
 from Thunder.bot import (
     StreamBot, cleanup_registry, client_bot_ids, client_keys, multi_clients, work_loads,
 )
 from Thunder.utils.config_parser import TokenParser
+from Thunder.utils.flood_wait import with_flood_retry
 from Thunder.utils.logger import logger
 from Thunder.utils.messages import MSG_SECONDARY_CLIENT_START_FAILED
 from Thunder.utils.preflight import (
@@ -41,11 +42,7 @@ async def cleanup_clients():
             continue
         for _attempt in range(2):
             try:
-                try:
-                    await client.stop()
-                except FloodWait as e:
-                    await asyncio.sleep(e.value)
-                    await client.stop()
+                await with_flood_retry(lambda: client.stop())
             except asyncio.CancelledError:
                 task = asyncio.current_task()
                 if task is not None and task.cancelling():
@@ -107,11 +104,7 @@ async def initialize_clients(report=None):
             # Register before start() so cancellation cannot hide the client.
             multi_clients[client_id] = client
             work_loads[client_id] = 0
-            try:
-                await client.start()
-            except FloodWait as e:
-                await asyncio.sleep(e.value)
-                await client.start()
+            await with_flood_retry(lambda: client.start())
             print(f"   ◎ Client ID {client_id} started")
             return client_id, client, None
         except (asyncio.CancelledError, KeyboardInterrupt):

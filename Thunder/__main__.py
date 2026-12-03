@@ -40,6 +40,7 @@ try:
     from Thunder.utils.commands import set_commands
     from Thunder.utils.database import db
     from Thunder.utils.channel_watch import watch_channel
+    from Thunder.utils.flood_wait import sleep_flood_wait, with_flood_retry
     from Thunder.utils.keepalive import ping_server
     from Thunder.utils.canonical_files import drain_background_touch_tasks
     from Thunder.utils.logger import logger
@@ -163,7 +164,7 @@ async def notify_owner(message: str) -> None:
             return
         except FloodWait as e:
             logger.debug(f"FloodWait in owner alert, sleeping for {e.value}s")
-            await asyncio.sleep(e.value)
+            await sleep_flood_wait(e)
 
 
 async def _cleanup_services(resources: dict) -> None:
@@ -264,11 +265,7 @@ async def _cleanup_services(resources: dict) -> None:
             last_error = None
             for _attempt in range(2):
                 try:
-                    try:
-                        await StreamBot.stop()
-                    except FloodWait as e:
-                        await asyncio.sleep(e.value)
-                        await StreamBot.stop()
+                    await with_flood_retry(lambda: StreamBot.stop())
                 except asyncio.CancelledError:
                     raise
                 except (KeyboardInterrupt, Exception) as exc:
@@ -317,19 +314,9 @@ async def cleanup_services(resources: dict) -> None:
 
 async def _connect_primary():
     """Connect the primary client, retrying one Telegram rate limit per call."""
-    try:
-        await StreamBot.start()
-    except FloodWait as e:
-        logger.debug(f"FloodWait in bot start, sleeping for {e.value}s")
-        await asyncio.sleep(e.value)
-        await StreamBot.start()
+    await with_flood_retry(lambda: StreamBot.start())
 
-    try:
-        bot_info = await StreamBot.get_me()
-    except FloodWait as e:
-        logger.debug(f"FloodWait in get_me, sleeping for {e.value}s")
-        await asyncio.sleep(e.value)
-        bot_info = await StreamBot.get_me()
+    bot_info = await with_flood_retry(lambda: StreamBot.get_me())
     StreamBot.username = bot_info.username
     return bot_info
 
@@ -434,19 +421,11 @@ async def _start_services(resources: dict):
         if restart_message_data:
             try:
                 try:
-                    await StreamBot.edit_message_text(
+                    await with_flood_retry(lambda: StreamBot.edit_message_text(
                         chat_id=restart_message_data["chat_id"],
                         message_id=restart_message_data["message_id"],
                         text=MSG_ADMIN_RESTART_DONE,
-                    )
-                except FloodWait as e:
-                    logger.debug(f"FloodWait in restart message edit, sleeping for {e.value}s")
-                    await asyncio.sleep(e.value)
-                    await StreamBot.edit_message_text(
-                        chat_id=restart_message_data["chat_id"],
-                        message_id=restart_message_data["message_id"],
-                        text=MSG_ADMIN_RESTART_DONE,
-                    )
+                    ))
                 except MessageNotModified:
                     pass
                 await db.delete_restart_message(

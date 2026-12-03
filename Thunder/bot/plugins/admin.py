@@ -13,7 +13,7 @@ import psutil
 from pyrogram import filters
 from pyrogram.client import Client
 from pyrogram.enums import ParseMode
-from pyrogram.errors import FloodWait, MessageNotModified
+from pyrogram.errors import  MessageNotModified
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from Thunder import StartTime, __version__
@@ -21,6 +21,7 @@ from Thunder.bot import StreamBot, client_bot_ids, client_keys, multi_clients, w
 from Thunder.utils.bot_utils import get_user, reply
 from Thunder.utils.broadcast import broadcast_message
 from Thunder.utils.database import db
+from Thunder.utils.flood_wait import with_flood_retry
 from Thunder.utils.human_readable import humanbytes
 from Thunder.utils.logger import LOG_FILE, listener, logger
 from Thunder.utils.messages import (
@@ -121,15 +122,7 @@ async def _run_secondary_client_checks(report) -> None:
 
 
 async def _send_with_flood_retry(operation) -> None:
-    for attempt in range(3):
-        try:
-            await operation()
-            return
-        except FloodWait as e:
-            if attempt == 2:
-                raise
-            logger.debug(f"FloodWait during Telegram delivery: sleep {e.value}s")
-            await asyncio.sleep(e.value)
+    await with_flood_retry(operation, attempts=3)
 
 
 async def _deliver_doctor_report(status_msg, message, rendered: str) -> None:

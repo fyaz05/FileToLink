@@ -1,0 +1,124 @@
+"""FloodWait policy: sleep the integer wait, retry once by default, re-raise after `attempts`."""
+import pytest
+from pyrogram.errors import FloodWait
+
+from Thunder.utils import flood_wait
+
+
+@pytest.fixture
+def sleeps(monkeypatch):
+    """Record what the helper asks asyncio to sleep, without waiting."""
+    recorded = []
+
+    async def fake_sleep(delay):
+        recorded.append(delay)
+
+    monkeypatch.setattr(flood_wait.asyncio, "sleep", fake_sleep)
+    return recorded
+
+
+async def test_a_clean_call_runs_once_and_sleeps_nothing(sleeps):
+    calls = []
+
+    async def call():
+        calls.append(1)
+        return "ok"
+
+    assert await flood_wait.with_flood_retry(call) == "ok"
+    assert calls == [1]
+    assert sleeps == []
+
+
+async def test_one_flood_wait_sleeps_then_retries_once(sleeps):
+    calls = []
+
+    async def call():
+        calls.append(1)
+        if len(calls) == 1:
+            raise FloodWait(value=7)
+        return "second"
+
+    assert await flood_wait.with_flood_retry(call) == "second"
+    assert calls == [1, 1]
+    assert sleeps == [7], "the helper must sleep the integer Telegram sent"
+
+
+async def test_a_second_flood_wait_is_not_swallowed(sleeps):
+    calls = []
+
+    async def call():
+        calls.append(1)
+        raise FloodWait(value=3)
+
+    with pytest.raises(FloodWait):
+        await flood_wait.with_flood_retry(call)
+    assert calls == [1, 1], "default is one retry, matching the blocks it replaced"
+    assert sleeps == [3]
+
+
+async def test_attempts_counts_total_tries(sleeps):
+    calls = []
+
+    async def call():
+        calls.append(1)
+        raise FloodWait(value=0)
+
+    with pytest.raises(FloodWait):
+        await flood_wait.with_flood_retry(call, attempts=3)
+    assert len(calls) == 3
+    assert sleeps == [0, 0]
+
+
+async def test_other_exceptions_propagate_without_a_retry(sleeps):
+    calls = []
+
+    async def call():
+        calls.append(1)
+        raise ValueError("boom")
+
+    with pytest.raises(ValueError):
+        await flood_wait.with_flood_retry(call)
+    assert calls == [1]
+    assert sleeps == []
+
+
+async def test_arguments_are_re_evaluated_on_retry(sleeps):
+    """The lambda form must rebuild its arguments, exactly like the old retry did."""
+    seen = []
+    state = {"value": 1}
+
+    async def call(value):
+        seen.append(value)
+        if len(seen) == 1:
+            state["value"] = 2
+            raise FloodWait(value=0)
+        return value
+
+    assert await flood_wait.with_flood_retry(lambda: call(state["value"])) == 2
+    assert seen == [1, 2]
+
+
+async def test_zero_attempts_is_rejected(sleeps):
+    async def call():
+        return "unreachable"
+
+    with pytest.raises(AssertionError):
+        await flood_wait.with_flood_retry(call, attempts=0)
+    assert sleeps == []
+
+
+async def test_sleep_flood_wait_sleeps_the_integer_value(sleeps):
+    await flood_wait.sleep_flood_wait(FloodWait(value=12))
+    assert sleeps == [12]
+
+
+def test_flood_wait_seconds_returns_the_integer():
+    assert flood_wait.flood_wait_seconds(FloodWait(value=5)) == 5
+
+
+def test_a_non_integer_wait_is_rejected_instead_of_silently_slept():
+    """wzgram keeps a non-numeric value as-is; sleeping on it is a bug, not a wait."""
+    with pytest.raises(TypeError):
+        flood_wait.flood_wait_seconds(FloodWait(value="abc"))
+    with pytest.raises(TypeError):
+        flood_wait.flood_wait_seconds(FloodWait(value=None))

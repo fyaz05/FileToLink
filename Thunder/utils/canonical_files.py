@@ -15,6 +15,7 @@ from Thunder.bot import StreamBot
 from Thunder.utils.database import db
 from Thunder.utils.file_properties import (get_fname, get_media,
                                            get_uniqid, mime_from_media)
+from Thunder.utils.flood_wait import with_flood_retry
 from Thunder.utils.logger import logger
 from Thunder.vars import Var
 
@@ -253,17 +254,10 @@ async def _fetch_canonical_message(record: Dict[str, Any]) -> Optional[Message]:
         return None
 
     try:
-        try:
-            message = await StreamBot.get_messages(
-                chat_id=int(Var.BIN_CHANNEL),
-                message_ids=int(canonical_message_id)
-            )
-        except FloodWait as e:
-            await asyncio.sleep(e.value)
-            message = await StreamBot.get_messages(
-                chat_id=int(Var.BIN_CHANNEL),
-                message_ids=int(canonical_message_id)
-            )
+        message = await with_flood_retry(lambda: StreamBot.get_messages(
+            chat_id=int(Var.BIN_CHANNEL),
+            message_ids=int(canonical_message_id)
+        ))
     except Exception as e:
         logger.warning(
             f"Error fetching canonical message {canonical_message_id}: {e}",
