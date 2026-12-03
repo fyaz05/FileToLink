@@ -79,4 +79,6 @@ python -m ty check
 
 There is intentionally no `uv.lock`; floating requirements let CI catch bad releases. Windows/3.15 without `wzgram`/`warpcrypto` fails environmentally.
 
+All three commands are blocking CI gates: the image is built only after the suite and the type check pass. Suppressions (`# ty: ignore`, `# type: ignore`) and `[tool.ty.rules]` are not used, and a test fails the build if one appears.
+
 Regression tests should fail against the old code. Logs: `Thunder/logs/bot.txt`. Health: `/status`.

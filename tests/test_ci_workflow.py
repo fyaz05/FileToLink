@@ -1,5 +1,6 @@
 """CI publishing, smoke-test, and dependency invariants."""
 import re
+import tomllib
 from pathlib import Path
 
 import yaml
@@ -257,6 +258,59 @@ def test_every_advertised_command_has_a_handler():
 
     assert advertised <= registered, \
         f"advertised to Telegram but never registered: {sorted(advertised - registered)}"
+
+
+def test_the_type_check_is_a_blocking_gate():
+    doc = workflow()
+    job = doc["jobs"]["typecheck"]
+    assert job.get("continue-on-error") in (None, False), "the type check cannot be advisory"
+
+    checks = [str(step.get("run", "")).strip() for step in job["steps"]
+              if re.search(r"\bty\s+check\b", str(step.get("run", "")))]
+    assert checks, "the typecheck job no longer runs ty"
+    for run in checks:
+        assert re.fullmatch(r"python\s+-m\s+ty\s+check", run), (
+            f"{run!r} must be exactly `python -m ty check`: no --exit-zero, no extra flags"
+        )
+    for step in job["steps"]:
+        assert step.get("continue-on-error") in (None, False), \
+            f"typecheck step {step.get('name')!r} cannot be allowed to fail"
+
+    needs = doc["jobs"]["build"].get("needs") or []
+    needs = [needs] if isinstance(needs, str) else needs
+    assert "typecheck" in needs, "the image must not build unless the type check passed"
+
+
+def test_ty_checks_the_python_the_project_ships_on_every_platform():
+    ty_config = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["ty"]
+    assert ty_config["environment"]["python-version"] == PRIMARY_PYTHON
+    assert ty_config["environment"]["python-platform"] == "all", (
+        "update.py uses fcntl and msvcrt, so one gate has to see both platforms"
+    )
+
+
+def test_ty_floats_and_has_no_escape_hatch():
+    reqs = (REPO / "requirements-dev.txt").read_text(encoding="utf-8")
+    entries = [line.strip() for line in reqs.splitlines()
+               if line.strip() and not line.lstrip().startswith("#")]
+    ty_entries = [entry for entry in entries
+                  if re.split(r"[<>=!~;\[ (]", entry, maxsplit=1)[0].lower() == "ty"]
+    assert ty_entries == ["ty"], f"ty must float unpinned, once: {ty_entries}"
+
+    ty_config = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["ty"]
+    for table in ("rules", "overrides"):
+        assert table not in ty_config, f"[tool.ty.{table}] can silence findings"
+
+    # The patterns do not match their own source text.
+    ignore = re.compile(r"#\s*(?:ty|type)\s*:\s*ignore")
+    offenders = []
+    for path in sorted(REPO.rglob("*.py")):
+        if {"__pycache__", ".git", ".venv", "venv", "node_modules"} & set(path.parts):
+            continue
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if ignore.search(line):
+                offenders.append(f"{path.relative_to(REPO)}:{number}")
+    assert offenders == [], f"suppressions are not allowed: {offenders}"
 
 
 def test_dependabot_only_tracks_actions():

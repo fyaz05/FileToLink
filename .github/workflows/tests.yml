@@ -66,13 +66,11 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt
       - name: Type check
-        # Advisory until the backlog is empty; becomes blocking in the last PR.
-        continue-on-error: true
         run: python -m ty check
 
   build:
-    # Waiting for the tests is what stops a red main from publishing.
-    needs: [test]
+    # Waiting for the tests and the type check is what stops a red main from publishing.
+    needs: [test, typecheck]
     if: github.repository == 'fyaz05/FileToLink'
     runs-on: ubuntu-latest
     timeout-minutes: 30
