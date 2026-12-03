@@ -1,5 +1,6 @@
 """Request parsing, hash validation and range arithmetic."""
 import pytest
+from aiohttp import web
 
 from Thunder.server.exceptions import InvalidHash
 from Thunder.server.stream_routes import (
@@ -13,49 +14,44 @@ from Thunder.server.stream_routes import (
 from Thunder.bot import work_loads
 
 
-class FakeRequest:
-    def __init__(self, query=None):
-        self.query = query or {}
-
-
 class TestParseMediaRequest:
     def test_hash_first(self):
-        message_id, secure_hash = parse_media_request("AbCdEf12345", {})
+        message_id, secure_hash = parse_media_request("AbCdEf12345")
         assert message_id == 12345
         assert secure_hash == "AbCdEf"
 
     def test_hash_first_with_filename(self):
-        message_id, secure_hash = parse_media_request("AbCdEf12345/video.mp4", {})
+        message_id, secure_hash = parse_media_request("AbCdEf12345/video.mp4")
         assert message_id == 12345
         assert secure_hash == "AbCdEf"
 
     def test_rejects_bare_id(self):
         """The id?hash= form was removed; links always carry the hash in the path."""
         with pytest.raises(InvalidHash):
-            parse_media_request("12345", {"hash": "AbCdEf"})
+            parse_media_request("12345")
 
     def test_rejects_missing_hash(self):
         with pytest.raises(InvalidHash):
-            parse_media_request("12345", {})
+            parse_media_request("12345")
 
     def test_rejects_hash_with_no_message_id(self):
         # A bare 6-character hash has no id to extract.
         with pytest.raises(InvalidHash):
-            parse_media_request("AbCd12", {})
+            parse_media_request("AbCd12")
 
     def test_rejects_illegal_hash_characters(self):
         with pytest.raises(InvalidHash):
-            parse_media_request("ab.cd12345", {})
+            parse_media_request("ab.cd12345")
 
     def test_unquotes_path(self):
-        message_id, secure_hash = parse_media_request("AbCdEf12345/my%20file.mp4", {})
+        message_id, secure_hash = parse_media_request("AbCdEf12345/my%20file.mp4")
         assert message_id == 12345
         assert secure_hash == "AbCdEf"
 
     def test_requires_slash_before_filename(self):
         # Without the separator the id and filename are indistinguishable.
         with pytest.raises(InvalidHash):
-            parse_media_request("AbCdEf12345name.mp4", {})
+            parse_media_request("AbCdEf12345name.mp4")
 
 
 class TestValidatePublicHash:
@@ -96,13 +92,13 @@ class TestParseRangeHeader:
 
 class TestContentDisposition:
     def test_defaults_to_attachment(self):
-        assert get_content_disposition(FakeRequest()) == "attachment"
+        assert get_content_disposition({}) == "attachment"
 
     def test_accepts_inline(self):
-        assert get_content_disposition(FakeRequest({"disposition": "inline"})) == "inline"
+        assert get_content_disposition({"disposition": "inline"}) == "inline"
 
     def test_rejects_unknown_value(self):
-        assert get_content_disposition(FakeRequest({"disposition": "evil"})) == "attachment"
+        assert get_content_disposition({"disposition": "evil"}) == "attachment"
 
 
 class TestSelectOptimalClient:
@@ -118,13 +114,13 @@ class TestSelectOptimalClient:
     def test_raises_when_all_clients_saturated(self):
         work_loads.clear()
         work_loads[0] = MAX_CONCURRENT_PER_CLIENT
-        with pytest.raises(Exception) as exc:
+        with pytest.raises(web.HTTPServiceUnavailable) as exc:
             select_optimal_client()
         assert exc.value.status == 503
         assert work_loads[0] == MAX_CONCURRENT_PER_CLIENT
 
     def test_raises_when_no_clients(self):
         work_loads.clear()
-        with pytest.raises(Exception) as exc:
+        with pytest.raises(web.HTTPServiceUnavailable) as exc:
             select_optimal_client()
         assert exc.value.status == 503

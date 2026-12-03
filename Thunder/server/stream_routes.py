@@ -4,13 +4,14 @@ import gzip
 import re
 import secrets
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from urllib.parse import quote, unquote
 
 from aiohttp import web
 
 from Thunder import __version__, StartTime
-from Thunder.bot import StreamBot, multi_clients, work_loads
+from Thunder.bot import get_bot_username, multi_clients, work_loads
 from Thunder.server.exceptions import FileNotFound, InvalidHash
 from Thunder.utils.bot_utils import quote_media_name
 from Thunder.utils.canonical_files import (
@@ -54,7 +55,7 @@ def get_streamer(client_id: int) -> ByteStreamer:
     return streamers[client_id]
 
 
-def parse_media_request(path: str, query: dict) -> tuple[int, str]:
+def parse_media_request(path: str) -> tuple[int, str]:
     clean_path = unquote(path).strip('/')
 
     match = PATTERN_HASH_FIRST.match(clean_path)
@@ -113,8 +114,8 @@ def select_optimal_client() -> tuple[int, ByteStreamer]:
     return client_id, get_streamer(client_id)
 
 
-def get_content_disposition(request: web.Request) -> str:
-    disposition = request.query.get("disposition", "attachment").strip().lower()
+def get_content_disposition(query: Mapping[str, str]) -> str:
+    disposition = query.get("disposition", "attachment").strip().lower()
     return disposition if disposition in VALID_DISPOSITIONS else "attachment"
 
 
@@ -172,7 +173,7 @@ async def _serve_media_response(
     *,
     file_info: dict,
     streamer: ByteStreamer,
-    media_ref: int | str,
+    media_ref: int,
 ):
     file_size = int(file_info.get('file_size', 0) or 0)
     if file_size == 0:
@@ -187,7 +188,7 @@ async def _serve_media_response(
 
     mime_type = file_info.get('mime_type') or 'application/octet-stream'
     filename = _resolve_filename(file_info, mime_type)
-    disposition = get_content_disposition(request)
+    disposition = get_content_disposition(request.query)
 
     headers = {
         "Content-Type": mime_type,
@@ -335,6 +336,7 @@ async def root_redirect(request):
 async def status_endpoint(request):
     uptime = time.time() - StartTime
     total_load = sum(work_loads.values())
+    bot_username = get_bot_username()
 
     workload_distribution = {str(k): v for k, v in sorted(work_loads.items())}
 
@@ -349,8 +351,7 @@ async def status_endpoint(request):
         },
         "telegram_bot": {
             "username": (
-                f"@{StreamBot.username}"
-                if getattr(StreamBot, "username", None) else None
+                f"@{bot_username}" if bot_username else None
             ),
             "active_clients": len(multi_clients)
         },
@@ -441,7 +442,7 @@ async def canonical_media_preview(request: web.Request):
 async def media_preview(request: web.Request):
     try:
         path = request.match_info["path"]
-        message_id, secure_hash = parse_media_request(path, request.query)
+        message_id, secure_hash = parse_media_request(path)
 
         rendered_page = await render_page(message_id, secure_hash)
 
@@ -534,7 +535,7 @@ async def canonical_media_delivery(request: web.Request):
 async def media_delivery(request: web.Request):
     try:
         path = request.match_info["path"]
-        message_id, secure_hash = parse_media_request(path, request.query)
+        message_id, secure_hash = parse_media_request(path)
 
         client_id, streamer = select_optimal_client()
 

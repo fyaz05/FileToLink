@@ -81,6 +81,19 @@ StreamBot = Client(
 
 multi_clients = {}
 work_loads = {}
+# The bot's @username, known only once the primary client has connected.
+# Access it through these two functions: importing the variable by name would
+# freeze its import-time value in the caller.
+_bot_username: str | None = None
+
+
+def set_bot_username(username: str | None) -> None:
+    global _bot_username
+    _bot_username = username
+
+
+def get_bot_username() -> str | None:
+    return _bot_username
 # Active clients that must not receive traffic but still need shutdown retries.
 cleanup_registry = {}
 # Boot-time identity kept for /doctor so it never re-derives a client's slot.

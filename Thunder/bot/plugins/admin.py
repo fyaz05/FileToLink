@@ -17,7 +17,8 @@ from pyrogram.errors import  MessageNotModified
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from Thunder import StartTime, __version__
-from Thunder.bot import StreamBot, client_bot_ids, client_keys, multi_clients, work_loads
+from Thunder.bot import (StreamBot, client_bot_ids, client_keys, get_bot_username,
+                         multi_clients, work_loads)
 from Thunder.utils.bot_utils import get_user, reply
 from Thunder.utils.broadcast import broadcast_message
 from Thunder.utils.database import db
@@ -557,7 +558,7 @@ async def doctor_command(client: Client, message: Message):
     secondary_report = preflight.Report()
     outcomes = await asyncio.gather(
         preflight.verify_configuration(configuration_report),
-        preflight.check_public_url(Var.URL, getattr(StreamBot, "username", None)),
+        preflight.check_public_url(Var.URL, get_bot_username()),
         # Drift is caught against the keys recorded at boot, never re-derived here.
         _run_secondary_client_checks(secondary_report),
         return_exceptions=True,
@@ -647,7 +648,7 @@ def _format_speedtest_result(result_dict: dict) -> str:
     )
 
 
-async def _send_result(message: Message, status_msg: Message, result_text: str, image_url: str):
+async def _send_result(message: Message, status_msg: Message, result_text: str, image_url: str | None):
     if image_url:
         await _send_with_flood_retry(
             lambda: message.reply_photo(image_url, caption=result_text, parse_mode=ParseMode.MARKDOWN)

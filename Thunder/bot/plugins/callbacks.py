@@ -127,7 +127,10 @@ async def close_panel_callback(client: Client, callback_query: CallbackQuery):
 @StreamBot.on_callback_query(filters.regex(r"^cancel_"))
 async def cancel_broadcast(client: Client, callback_query: CallbackQuery):
     try:
-        broadcast_id = callback_query.data.split("_")[1]
+        data = callback_query.data
+        if not isinstance(data, str) or "_" not in data:
+            raise ValueError(f"Unexpected callback data: {data!r}")
+        broadcast_id = data.split("_", 1)[1]
         if broadcast_id in broadcast_ids:
             broadcast_ids[broadcast_id]["cancelled"] = True
             await with_flood_retry(lambda: callback_query.message.edit_text(

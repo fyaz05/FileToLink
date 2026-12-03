@@ -241,9 +241,12 @@ def test_every_advertised_command_has_a_handler():
     commands_src = (REPO / "Thunder" / "utils" / "commands.py").read_text(encoding="utf-8")
     advertised = set()
     for node in ast.walk(ast.parse(commands_src)):
-        if isinstance(node, ast.Assign) and any(
-                getattr(t, "id", "") == "command_descriptions" for t in node.targets):
-            advertised = {k.value for k in node.value.keys}
+        if (isinstance(node, ast.Assign) and isinstance(node.value, ast.Dict) and any(
+                getattr(t, "id", "") == "command_descriptions" for t in node.targets)):
+            advertised = {
+                k.value for k in node.value.keys
+                if isinstance(k, ast.Constant) and isinstance(k.value, str)
+            }
     assert advertised, "the command table could not be read"
 
     plugins = (REPO / "Thunder" / "bot" / "plugins").glob("*.py")

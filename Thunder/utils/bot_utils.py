@@ -98,7 +98,7 @@ async def reply_user_err(msg: Message, err_txt: str):
     ))
 
 
-async def log_newusr(cli: Client, uid: int, fname: str):
+async def log_newusr(cli: Client, uid: int, fname: str | None):
     try:
         is_new = await db.add_user(uid)
         if not is_new:

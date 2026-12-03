@@ -94,14 +94,12 @@ def test_status_reports_null_username_before_startup():
     import aiohttp
     from aiohttp import web
 
-    from Thunder.bot import StreamBot
+    from Thunder.bot import get_bot_username, set_bot_username
     from Thunder.server import stream_routes as sr
 
     async def run():
-        had = hasattr(StreamBot, "username")
-        previous = getattr(StreamBot, "username", None)
-        if had:
-            del StreamBot.username
+        previous = get_bot_username()
+        set_bot_username(None)
         try:
             app = web.Application()
             app.add_routes(sr.routes)
@@ -109,7 +107,7 @@ def test_status_reports_null_username_before_startup():
             await runner.setup()
             site = web.TCPSite(runner, "127.0.0.1", 0)
             await site.start()
-            port = site._server.sockets[0].getsockname()[1]
+            port = runner.addresses[0][1]
             try:
                 async with aiohttp.ClientSession() as session:
                     async with session.get(f"http://127.0.0.1:{port}/status") as r:
@@ -119,8 +117,7 @@ def test_status_reports_null_username_before_startup():
             finally:
                 await runner.cleanup()
         finally:
-            if had:
-                StreamBot.username = previous
+            set_bot_username(previous)
 
     asyncio.run(run())
 
@@ -150,7 +147,7 @@ def test_status_exposes_the_startup_check_counts():
         await runner.setup()
         site = web.TCPSite(runner, "127.0.0.1", 0)
         await site.start()
-        port = site._server.sockets[0].getsockname()[1]
+        port = runner.addresses[0][1]
         try:
             async with aiohttp.ClientSession() as session:
                 async with session.get(f"http://127.0.0.1:{port}/status") as r:
