@@ -72,7 +72,10 @@ Local runs use uid `10001` without a toolchain. `.dockerignore` excludes env fil
 pip install -r requirements-dev.txt
 python -m pytest -q
 python -m ruff check .
+python -m ty check
 ```
+
+`ty` resolves imports from the active environment (`VIRTUAL_ENV`, then `.venv`, then `python` on `PATH`), not from the interpreter running it. Activate the venv or pass `--python <path>`; an unactivated `venv/` reports bogus `import-not-found` findings.
 
 There is intentionally no `uv.lock`; floating requirements let CI catch bad releases. Windows/3.15 without `wzgram`/`warpcrypto` fails environmentally.
 

@@ -652,17 +652,18 @@ Contributions welcome. To contribute:
 
 1. Fork the repository.
 2. Create a new feature branch (`git checkout -b feature/amazing-feature`).
-3. Make your change and run the suite and linter:
+3. Make your change and run the suite, linter and type checker:
    ```bash
    pip install -r requirements-dev.txt
    python -m pytest -q
    python -m ruff check .
+   python -m ty check
    ```
 4. Commit your changes (`git commit -m 'Add some amazing feature'`).
 5. Push to the branch (`git push origin feature/amazing-feature`).
 6. Open a Pull Request.
 
-CI runs the suite on Linux and Windows, then builds the image once both pass.
+CI runs the suite on Linux and Windows, type-checks with `ty` on Linux, then builds the image once all of them pass.
 
 ## License
 

@@ -3,5 +3,7 @@ pytest
 pytest-asyncio
 # Lint gate (config in pyproject.toml), run locally and in CI.
 ruff
+# Type-check gate (config in pyproject.toml), run locally and in CI.
+ty
 # tests/test_ci_workflow.py parses the workflow files to check their invariants.
 pyyaml>=6.0.4
