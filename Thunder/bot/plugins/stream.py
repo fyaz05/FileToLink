@@ -157,14 +157,14 @@ async def send_link(msg: Message, links: Dict[str, Any]):
 @StreamBot.on_message(filters.command("link") & ~filters.private)
 async def link_handler(bot: Client, msg: Message, **kwargs):
     async def _actual_link_handler(client: Client, message: Message, **handler_kwargs):
-        shortener_val = await validate_request_common(client, message)
-        if shortener_val is None:
-            return
         chat = message.chat
         if chat is None or chat.id is None:
             logger.error(f"Message {message.id} has no chat ID. Ignoring.")
             return
         chat_id = chat.id
+        shortener_val = await validate_request_common(client, message)
+        if shortener_val is None:
+            return
         if message.from_user and not await db.is_user_exist(message.from_user.id):
             me = client.me
             if me is None or not me.username:
@@ -458,6 +458,8 @@ async def process_batch(
     chat = msg.chat
     if chat is None or chat.id is None:
         logger.error(f"Message {msg.id} has no chat ID. Skipping.")
+        if status_msg:
+            await safe_delete_message(status_msg)
         return
     chat_id = chat.id
     processed = 0

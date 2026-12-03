@@ -1,5 +1,6 @@
 """CI publishing, smoke-test, and dependency invariants."""
 import re
+import shlex
 import tomllib
 from pathlib import Path
 
@@ -268,10 +269,22 @@ def test_the_type_check_is_a_blocking_gate():
     checks = [str(step.get("run", "")).strip() for step in job["steps"]
               if re.search(r"\bty\s+check\b", str(step.get("run", "")))]
     assert checks, "the typecheck job no longer runs ty"
+    disallowed = {
+        "--exit-zero", "--exit-zero-on-warning", "--ignore", "--warn",
+        "--exclude", "--baseline", "--add-ignore", "-c", "--config",
+        "--config-file", "--no-respect-ignore-files", "--no-force-exclude",
+        "--python-version", "--python-platform",
+    }
     for run in checks:
-        assert re.fullmatch(r"python\s+-m\s+ty\s+check", run), (
-            f"{run!r} must be exactly `python -m ty check`: no --exit-zero, no extra flags"
+        assert not any(op in run for op in ("||", "&&", ";")), (
+            f"{run!r} must not chain or fall back"
         )
+        tokens = shlex.split(run)
+        assert tokens[:4] == ["python", "-m", "ty", "check"], (
+            f"{run!r} must invoke `python -m ty check`"
+        )
+        bad_flags = [tok for tok in tokens[4:] if tok.split("=", 1)[0] in disallowed]
+        assert not bad_flags, f"{run!r} uses disallowed flag(s): {bad_flags}"
     for step in job["steps"]:
         assert step.get("continue-on-error") in (None, False), \
             f"typecheck step {step.get('name')!r} cannot be allowed to fail"
@@ -310,6 +323,10 @@ def test_ty_floats_and_has_no_escape_hatch():
     ty_config = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["ty"]
     assert set(ty_config) == {"environment"}, (
         f"unexpected [tool.ty] keys can silence findings: {sorted(set(ty_config) - {'environment'})}"
+    )
+    assert set(ty_config["environment"]) == {"python-version", "python-platform"}, (
+        "unexpected [tool.ty.environment] keys: "
+        f"{sorted(set(ty_config['environment']) - {'python-version', 'python-platform'})}"
     )
 
     # The patterns do not match their own source text.

@@ -44,6 +44,7 @@ async def force_channel_check(client: Client, message: Message):
         return True
 
     try:
+        # Wait out consecutive FloodWaits instead of failing membership verification.
         while True:
             try:
                 member = await client.get_chat_member(Var.FORCE_CHANNEL_ID, message.from_user.id)

@@ -27,11 +27,7 @@ def as_messages(result: Message | Sequence[Message | None] | None) -> list[Messa
 
 
 def first_message(result: Message | Sequence[Message | None] | None) -> Optional[Message]:
-    if isinstance(result, Message):
-        return result
-    if isinstance(result, Sequence):
-        return next((item for item in result if isinstance(item, Message)), None)
-    return None
+    return next(iter(as_messages(result)), None)
 
 
 def get_media(message: Message) -> Optional[Any]:

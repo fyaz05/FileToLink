@@ -266,7 +266,7 @@ async def _cleanup_services(resources: dict) -> None:
             for _attempt in range(2):
                 try:
                     await with_flood_retry(lambda: StreamBot.stop())
-                except asyncio.CancelledError:
+                except (asyncio.CancelledError, FloodWait):
                     raise
                 except (KeyboardInterrupt, Exception) as exc:
                     last_error = exc

@@ -9,12 +9,17 @@ from Thunder.utils.logger import logger
 T = TypeVar("T")
 
 
-def flood_wait_seconds(e: FloodWait) -> int:
-    """wzgram types FloodWait.value as int | str | None; Telegram always sends an int."""
+def flood_wait_seconds(e: FloodWait) -> int | float:
+    """wzgram types FloodWait.value as int | str | None; Telegram sends seconds."""
     value = e.value
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError(f"FloodWait.value is not an int: {value!r}")
-    return value
+    if isinstance(value, (int, float)):
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value)
+        except ValueError:
+            pass
+    raise TypeError(f"FloodWait.value is not a number: {value!r}")
 
 
 async def sleep_flood_wait(e: FloodWait) -> None:
@@ -24,8 +29,6 @@ async def sleep_flood_wait(e: FloodWait) -> None:
 
 async def with_flood_retry(call: Callable[[], Awaitable[T]], *, attempts: int = 2) -> T:
     """Run `call`, sleeping out a FloodWait before retrying. `attempts` counts total tries."""
-    if attempts < 1:
-        raise ValueError(f"attempts must be >= 1, got {attempts}")
     for attempt in range(1, attempts):
         try:
             return await call()

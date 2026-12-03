@@ -3,7 +3,7 @@
 import asyncio
 
 from pyrogram import Client
-from pyrogram.errors import Unauthorized
+from pyrogram.errors import FloodWait, Unauthorized
 
 from Thunder.bot import (
     StreamBot, cleanup_registry, client_bot_ids, client_keys, multi_clients, work_loads,
@@ -48,6 +48,9 @@ async def cleanup_clients():
                 if task is not None and task.cancelling():
                     raise
                 logger.warning("Client cleanup was interrupted; continuing")
+                break
+            except FloodWait as e:
+                logger.error(f"Error stopping client {client_id}: {e}", exc_info=True)
                 break
             except KeyboardInterrupt:
                 logger.warning("Client cleanup was interrupted; retrying if still connected")

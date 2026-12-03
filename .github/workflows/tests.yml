@@ -52,7 +52,7 @@ jobs:
   typecheck:
     # Runs on the upstream repository, not in every fork.
     if: github.repository == 'fyaz05/FileToLink'
-    # Linux only: wzgram/warpcrypto may be missing on Windows, which would surface as import-not-found.
+    # Linux only: uvloop is excluded on Windows (and wzgram/warpcrypto may lack wheels), causing import-not-found.
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

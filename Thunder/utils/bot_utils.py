@@ -5,7 +5,6 @@ notifications that go to the owner or the log channel.
 """
 
 import asyncio
-from collections.abc import Sequence
 from typing import Any, Dict, Optional
 from urllib.parse import quote
 
@@ -132,15 +131,6 @@ async def gen_dc_txt(usr: User) -> str:
     return MSG_DC_USER_INFO.format(user_name=usr.first_name or 'User', user_id=usr.id, dc_id=dc_id_val)
 
 
-def _first_user(result: User | Sequence[User | None] | None) -> Optional[User]:
-    """get_users returns a bare User for one id and a list for several."""
-    if isinstance(result, User):
-        return result
-    if isinstance(result, Sequence):
-        return next((item for item in result if isinstance(item, User)), None)
-    return None
-
-
 async def get_user(cli: Client, qry: Any) -> Optional[User]:
     target: int | str | None = None
     if isinstance(qry, str):
@@ -152,7 +142,8 @@ async def get_user(cli: Client, qry: Any) -> Optional[User]:
         target = qry
     if target is None:
         return None
-    return _first_user(await with_flood_retry(lambda: cli.get_users(target)))
+    result = await with_flood_retry(lambda: cli.get_users(target))
+    return result if isinstance(result, User) else None
 
 
 async def is_admin(cli: Client, chat_id_val: int) -> bool:

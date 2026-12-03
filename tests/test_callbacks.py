@@ -3,6 +3,7 @@ from typing import cast
 
 import pytest
 from pyrogram.client import Client
+from pyrogram.errors import QueryIdInvalid
 from pyrogram.types import CallbackQuery
 
 from Thunder.bot.plugins import callbacks
@@ -80,3 +81,12 @@ async def test_inline_callback_without_a_message_answers_only_once(monkeypatch, 
     query = FakeCallbackQuery("action", message=None)
     await handler(cast(Client, object()), cast(CallbackQuery, query))
     assert query.answers == [(ERROR_ALERT, {"show_alert": True})]
+
+
+async def test_error_alert_failure_is_caught():
+    class FailingAnswerQuery(FakeCallbackQuery):
+        async def answer(self, text=None, **kwargs):
+            raise QueryIdInvalid
+
+    query = FailingAnswerQuery("cancel", message=None)
+    await run(query)

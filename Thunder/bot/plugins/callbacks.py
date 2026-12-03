@@ -32,11 +32,21 @@ def _message(callback_query: CallbackQuery) -> Message:
     return message
 
 
+async def _answer_error(callback_query: CallbackQuery) -> None:
+    """Best-effort error alert when a callback fails."""
+    try:
+        await with_flood_retry(
+            lambda: callback_query.answer("An error occurred. Please try again.", show_alert=True)
+        )
+    except Exception as e:
+        logger.error(f"Error sending callback error alert: {e}", exc_info=True)
+
+
 async def get_force_channel_button(client: Client):
     link, title = await get_force_info(client)
     if link:
         return [InlineKeyboardButton(
-            MSG_BUTTON_JOIN_CHANNEL.format(channel_title=title or "Channel"),
+            MSG_BUTTON_JOIN_CHANNEL.format(channel_title=title),
             url=link
         )]
     return None
@@ -60,7 +70,7 @@ async def help_callback(client: Client, callback_query: CallbackQuery):
         pass
     except Exception as e:
         logger.error(f"Error in help callback: {e}", exc_info=True)
-        await with_flood_retry(lambda: callback_query.answer("An error occurred. Please try again.", show_alert=True))
+        await _answer_error(callback_query)
 
 @StreamBot.on_callback_query(filters.regex(r"^about_command$"))
 async def about_callback(client: Client, callback_query: CallbackQuery):
@@ -83,7 +93,7 @@ async def about_callback(client: Client, callback_query: CallbackQuery):
         pass
     except Exception as e:
         logger.error(f"Error in about callback: {e}", exc_info=True)
-        await with_flood_retry(lambda: callback_query.answer("An error occurred. Please try again.", show_alert=True))
+        await _answer_error(callback_query)
 
 @StreamBot.on_callback_query(filters.regex(r"^restart_broadcast$"))
 async def restart_broadcast_callback(client: Client, callback_query: CallbackQuery):
@@ -107,7 +117,7 @@ async def restart_broadcast_callback(client: Client, callback_query: CallbackQue
         pass
     except Exception as e:
         logger.error(f"Error in restart broadcast callback: {e}", exc_info=True)
-        await with_flood_retry(lambda: callback_query.answer("An error occurred. Please try again.", show_alert=True))
+        await _answer_error(callback_query)
 
 @StreamBot.on_callback_query(filters.regex(r"^close_panel$"))
 async def close_panel_callback(client: Client, callback_query: CallbackQuery):
@@ -152,7 +162,7 @@ async def cancel_broadcast(client: Client, callback_query: CallbackQuery):
             ))
     except Exception as e:
         logger.error(f"Error in cancel broadcast callback: {e}", exc_info=True)
-        await with_flood_retry(lambda: callback_query.answer("An error occurred. Please try again.", show_alert=True))
+        await _answer_error(callback_query)
 
 @StreamBot.on_callback_query()
 async def fallback_callback(client: Client, callback_query: CallbackQuery):

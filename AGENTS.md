@@ -77,8 +77,8 @@ python -m ty check
 
 `ty` resolves imports from the active environment (`VIRTUAL_ENV`, then `.venv`, then `python` on `PATH`), not the interpreter running it: activate the venv or pass `--python <path>`; otherwise it reports bogus `import-not-found` findings.
 
-There is intentionally no `uv.lock`; floating requirements let CI catch bad releases. Windows/3.15 without `wzgram`/`warpcrypto` fails environmentally.
+There is intentionally no `uv.lock`; floating requirements let CI catch bad releases. `ty` is a Linux-only gate because `requirements.txt` excludes `uvloop` on Windows (causing `import-not-found` in `Thunder/__main__.py`); Windows/3.15 without `wzgram`/`warpcrypto` also fails `pytest` environmentally.
 
-All three commands are blocking CI gates. Type suppressions (`# ty: ignore`, `# type: ignore`, `no_type_check`), `ty.toml`, and extra `[tool.ty]` tables are forbidden by tests.
+All three commands are blocking CI gates. Type suppressions (`# ty: ignore`, `# type: ignore`, `no_type_check`), `ty.toml`, and `[tool.ty]` keys other than `environment` (`python-version`, `python-platform`) are forbidden by tests.
 
 Regression tests should fail against the old code. Logs: `Thunder/logs/bot.txt`. Health: `/status`.

@@ -129,6 +129,42 @@ print("CLEANUP_OK")
 ''')
 
 
+def test_primary_stop_does_not_nest_flood_wait_retries():
+    run_probe(r'''
+from pyrogram.errors import FloodWait
+import Thunder.__main__ as entry
+
+calls = []
+
+class Client:
+    is_initialized = True
+
+    async def stop(self):
+        calls.append("stop")
+        raise FloodWait(value=0)
+
+async def no_sleep(_seconds):
+    return None
+
+async def noop():
+    return None
+
+entry.StreamBot = Client()
+entry.asyncio.sleep = no_sleep
+entry.cleanup_clients = noop
+entry.rate_limiter.shutdown = noop
+entry.drain_background_touch_tasks = noop
+entry.db.close = noop
+
+entry.LOOP.run_until_complete(entry.cleanup_services({"app_runner": None, "background_tasks": []}))
+assert calls == ["stop", "stop"], calls
+from Thunder.utils.logger import listener
+listener.stop()
+entry.LOOP.close()
+print("CLEANUP_OK")
+''')
+
+
 def test_an_early_start_failure_still_closes_clients_and_database():
     run_probe(r'''
 import asyncio

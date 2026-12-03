@@ -70,7 +70,7 @@ class TestPluginSelection:
 
 
 class TestInitialize:
-    async def test_disabled_system_stays_unready(self, monkeypatch, caplog):
+    async def test_disabled_system_stays_unready(self, monkeypatch):
         # Credentials AND a known plugin are supplied, so if the flag check
         # were removed the system would initialise; only the flag can stop it.
         monkeypatch.setattr(Var, "SHORTEN_ENABLED", False, raising=False)

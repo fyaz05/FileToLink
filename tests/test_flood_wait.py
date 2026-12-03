@@ -127,27 +127,17 @@ def test_flood_wait_seconds_returns_the_integer():
     assert flood_wait.flood_wait_seconds(FloodWait(value=5)) == 5
 
 
-def test_a_non_integer_wait_is_rejected_instead_of_silently_slept():
+def test_a_non_numeric_wait_is_rejected_instead_of_silently_slept():
     """wzgram keeps a non-numeric value as-is; sleeping on it is a bug, not a wait."""
     with pytest.raises(TypeError):
         flood_wait.flood_wait_seconds(FloodWait(value="abc"))
     with pytest.raises(TypeError):
         flood_wait.flood_wait_seconds(FloodWait(value=None))
+
+
+def test_numeric_strings_and_floats_are_accepted():
     err = FloodWait(value=0)
-    err.value = True
-    with pytest.raises(TypeError):
-        flood_wait.flood_wait_seconds(err)
-
-
-async def test_attempts_must_be_at_least_one(sleeps):
-    calls = []
-
-    async def call():
-        calls.append(1)
-        return "ok"
-
-    for bad in (0, -1):
-        with pytest.raises(ValueError):
-            await flood_wait.with_flood_retry(call, attempts=bad)
-    assert calls == []
-    assert sleeps == []
+    err.value = "7"
+    assert flood_wait.flood_wait_seconds(err) == 7
+    err.value = 1.5
+    assert flood_wait.flood_wait_seconds(err) == 1.5

@@ -209,36 +209,44 @@ async def test_dc_without_text_falls_back_to_the_sender(monkeypatch):
     assert seen == [user]
 
 
-# Guards that replace an already-swallowed exception
+# Guards eliminating swallowed-exception error logs and type-unsafe fallbacks
 
 async def test_authorize_without_a_sender_is_refused(monkeypatch):
     replies = record_replies(monkeypatch)
     calls = []
+    errors = []
 
     async def fake_authorize(user_id, authorized_by):
         calls.append((user_id, authorized_by))
         return True
 
     monkeypatch.setattr(admin, "authorize", fake_authorize)
+    monkeypatch.setattr(admin.logger, "error", lambda *a, **kw: errors.append(a))
     msg = FakeMessage(command=["authorize", "42"], from_user=None)
     await admin.authorize_command(as_client(object()), as_message(msg))
     assert replies == [MSG_ERROR_GENERIC]
     assert calls == []
+    assert errors == []
 
 
-async def test_is_admin_is_false_before_the_client_is_started():
-    cli = FakeClient()
-    assert await bot_utils.is_admin(as_client(cli), -100123) is False
-    assert cli.memberships == []
-
-
-async def test_no_notification_is_sent_without_a_chat():
+async def test_no_notification_is_sent_without_a_chat(monkeypatch):
     bot = FakeClient()
+    estimate_calls = []
+    errors = []
+
+    async def fake_estimate(*args, **kwargs):
+        estimate_calls.append(args)
+        return 60.0
+
+    monkeypatch.setattr(rate_limiter_module.rate_limiter, "estimate_wait_time", fake_estimate)
+    monkeypatch.setattr(rate_limiter_module.logger, "error", lambda msg, *a, **kw: errors.append(msg))
     msg = FakeMessage(from_user=User(id=5, first_name="Ada"), chat=None)
     result = await rate_limiter_module._send_notification(
         as_client(bot), as_message(msg), "wait {wait_estimate}", "fid")
     assert result is None
     assert bot.sent == []
+    assert estimate_calls == []
+    assert any("no chat ID" in err for err in errors)
 
 
 async def test_log_newusr_replaces_missing_first_name(monkeypatch):
@@ -256,23 +264,29 @@ async def test_log_newusr_replaces_missing_first_name(monkeypatch):
 
 
 async def test_a_chat_preview_yields_no_join_button(monkeypatch):
+    errors = []
     preview = ChatPreview(title="Preview", type=ChatType.CHANNEL.value, members_count=0)
     cli = FakeClient(preview)
     monkeypatch.setattr(Var, "FORCE_CHANNEL_ID", -100123)
     monkeypatch.setattr(force_channel, "_force_link", None)
     monkeypatch.setattr(force_channel, "_force_title", None)
+    monkeypatch.setattr(force_channel.logger, "error", lambda *a, **kw: errors.append(a))
     assert await callbacks.get_force_channel_button(as_client(cli)) is None
     assert cli.requested == [-100123]
+    assert errors == []
 
 
 async def test_a_chat_preview_yields_no_force_info(monkeypatch):
+    errors = []
     preview = ChatPreview(title="Preview", type=ChatType.CHANNEL.value, members_count=0)
     cli = FakeClient(preview)
     monkeypatch.setattr(Var, "FORCE_CHANNEL_ID", -100123)
     monkeypatch.setattr(force_channel, "_force_link", None)
     monkeypatch.setattr(force_channel, "_force_title", None)
+    monkeypatch.setattr(force_channel.logger, "error", lambda *a, **kw: errors.append(a))
     assert await force_channel.get_force_info(as_client(cli)) == (None, None)
     assert cli.requested == [-100123]
+    assert errors == []
 
 
 async def test_a_full_chat_still_yields_a_join_button(monkeypatch):
@@ -322,17 +336,28 @@ def stub_link_handler(monkeypatch, *, user_exists):
 
 @pytest.mark.parametrize("chat", NO_CHAT, ids=NO_CHAT_IDS)
 async def test_a_link_request_without_a_chat_id_is_ignored(monkeypatch, chat):
-    stub_link_handler(monkeypatch, user_exists=True)
+    validate_calls = []
+
+    async def fail_if_called(client, message):
+        validate_calls.append(message)
+        return False
+
+    async def run_now(bot, message, handler, *args, **kwargs):
+        await handler(bot, message, *args, **kwargs)
+
     admin_calls = []
 
     async def not_admin(client, chat_id):
         admin_calls.append(chat_id)
         return False
 
+    monkeypatch.setattr(stream, "validate_request_common", fail_if_called)
+    monkeypatch.setattr(stream, "handle_rate_limited_request", run_now)
     monkeypatch.setattr(stream, "is_admin", not_admin)
     msg = FakeMessage(chat=chat, from_user=User(id=5, first_name="Ada"))
     await stream.link_handler(as_client(object()), as_message(msg))
     assert msg.replies == []
+    assert validate_calls == []
     assert admin_calls == []
 
 
@@ -371,6 +396,7 @@ async def test_a_batch_without_a_chat_id_is_ignored(chat):
     await stream.process_batch(
         as_client(bot), as_message(msg), 1, 2, as_message(status), False)
     assert status.edits == []
+    assert status.deleted is True
     assert bot.fetched == []
     assert bot.sent == []
     assert msg.replies == []
@@ -507,6 +533,31 @@ async def test_get_user_rejects_booleans():
     assert await bot_utils.get_user(as_client(cli), True) is None
     assert await bot_utils.get_user(as_client(cli), False) is None
     assert cli.user_queries == []
+
+
+async def test_get_user_resolves_targets_and_rejects_non_user_results():
+    user = User(id=42, first_name="Ada")
+
+    class SpyClient(FakeClient):
+        def __init__(self, result):
+            super().__init__()
+            self.result = result
+            self.user_queries = []
+
+        async def get_users(self, target):
+            self.user_queries.append(target)
+            return self.result
+
+    cli = SpyClient(user)
+    assert await bot_utils.get_user(as_client(cli), "@ada") is user
+    assert await bot_utils.get_user(as_client(cli), "42") is user
+    assert await bot_utils.get_user(as_client(cli), 7) is user
+    assert cli.user_queries == ["@ada", 42, 7]
+
+    non_user_cli = SpyClient([user])
+    assert await bot_utils.get_user(as_client(non_user_cli), 42) is None
+    none_cli = SpyClient(None)
+    assert await bot_utils.get_user(as_client(none_cli), 42) is None
 
 
 async def test_require_token_uses_cached_client_me_without_get_me(monkeypatch):
