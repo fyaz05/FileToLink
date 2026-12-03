@@ -20,6 +20,7 @@ from Thunder.utils.canonical_files import get_or_create_canonical_file
 from Thunder.utils.database import db
 from Thunder.utils.decorators import (check_banned, get_shortener_status,
                                       require_token)
+from Thunder.utils.file_properties import as_messages
 from Thunder.utils.flood_wait import sleep_flood_wait, with_flood_retry
 from Thunder.utils.force_channel import force_channel_check
 from Thunder.utils.logger import logger
@@ -181,8 +182,17 @@ async def link_handler(bot: Client, msg: Message, **kwargs):
         shortener_val = await validate_request_common(client, message)
         if shortener_val is None:
             return
+        chat = message.chat
+        if chat is None or chat.id is None:
+            logger.error(f"Message {message.id} has no chat ID. Ignoring.")
+            return
+        chat_id = chat.id
         if message.from_user and not await db.is_user_exist(message.from_user.id):
-            invite_link = f"https://t.me/{client.me.username}?start=start"
+            me = client.me
+            if me is None:
+                logger.error("Client is not initialized; cannot build the start link.")
+                return
+            invite_link = f"https://t.me/{me.username}?start=start"
             await with_flood_retry(lambda: message.reply_text(
                 MSG_ERROR_START_BOT.format(invite_link=invite_link),
                 disable_web_page_preview=True,
@@ -192,8 +202,8 @@ async def link_handler(bot: Client, msg: Message, **kwargs):
             ))
             return
 
-        if (message.chat.type in [enums.ChatType.GROUP, enums.ChatType.SUPERGROUP]
-                and not await is_admin(client, message.chat.id)):
+        if (chat.type in [enums.ChatType.GROUP, enums.ChatType.SUPERGROUP]
+                and not await is_admin(client, chat_id)):
             await reply_user_err(message, MSG_ERROR_NOT_ADMIN)
             return
 
@@ -205,7 +215,7 @@ async def link_handler(bot: Client, msg: Message, **kwargs):
 
         notification_msg = handler_kwargs.get('notification_msg')
 
-        parts = message.text.split()
+        parts = (message.text or "").split()
         num_files = 1
         if len(parts) > 1:
             try:
@@ -264,21 +274,26 @@ async def channel_receive_handler(bot: Client, msg: Message):
     async def _actual_channel_receive_handler(client: Client, message: Message, **handler_kwargs):
         if not Var.CHANNEL:
             return
+        chat = message.chat
+        if chat is None or chat.id is None:
+            logger.error(f"Message {message.id} has no chat ID. Ignoring.")
+            return
+        chat_id = chat.id
         notification_msg = handler_kwargs.get('notification_msg')
 
-        is_banned_statically = hasattr(Var, 'BANNED_CHANNELS') and message.chat.id in Var.BANNED_CHANNELS
-        is_banned_dynamically = await db.is_channel_banned(message.chat.id) is not None
+        is_banned_statically = hasattr(Var, 'BANNED_CHANNELS') and chat_id in Var.BANNED_CHANNELS
+        is_banned_dynamically = await db.is_channel_banned(chat_id) is not None
 
         if is_banned_statically or is_banned_dynamically:
             try:
-                await with_flood_retry(lambda: client.leave_chat(message.chat.id))
+                await with_flood_retry(lambda: client.leave_chat(chat_id))
             except Exception as e:
-                logger.error(f"Error leaving banned channel {message.chat.id}: {e}")
+                logger.error(f"Error leaving banned channel {chat_id}: {e}")
             return
-        if not await is_admin(client, message.chat.id):
+        if not await is_admin(client, chat_id):
             logger.debug(
-                f"Bot is not admin in channel {message.chat.id} "
-                f"({message.chat.title or 'Unknown'}). Ignoring message.")
+                f"Bot is not admin in channel {chat_id} "
+                f"({chat.title or 'Unknown'}). Ignoring message.")
             return
 
         try:
@@ -300,11 +315,11 @@ async def channel_receive_handler(bot: Client, msg: Message):
                     stored_msg = await fwd_media(message)
                     if not stored_msg:
                         logger.error(
-                            f"Failed to forward media from channel {message.chat.id}. Ignoring.")
+                            f"Failed to forward media from channel {chat_id}. Ignoring.")
                         return
                 links = await gen_links(stored_msg, shortener=shortener_val)
                 reply_to_message_id = stored_msg.id
-            source_info = message.chat.title or "Unknown Channel"
+            source_info = chat.title or "Unknown Channel"
             # When we reused an existing canonical BIN copy, stored_msg is intentionally
             # None so send_channel_links falls back to StreamBot.send_message(...,
             # reply_to_message_id=...) and keeps the log threaded to the canonical message.
@@ -314,7 +329,7 @@ async def channel_receive_handler(bot: Client, msg: Message):
                     await with_flood_retry(lambda: notification_msg.edit_text(
                         MSG_NEW_FILE_REQUEST.format(
                             source_info=source_info,
-                            id_=message.chat.id,
+                            id_=chat_id,
                             online_link=links['online_link'],
                             stream_link=links['stream_link']
                         ),
@@ -325,7 +340,7 @@ async def channel_receive_handler(bot: Client, msg: Message):
                     await send_channel_links(
                         links,
                         source_info,
-                        message.chat.id,
+                        chat_id,
                         target_msg=stored_msg,
                         reply_to_message_id=reply_to_message_id
                     )
@@ -333,7 +348,7 @@ async def channel_receive_handler(bot: Client, msg: Message):
                 await send_channel_links(
                     links,
                     source_info,
-                    message.chat.id,
+                    chat_id,
                     target_msg=stored_msg,
                     reply_to_message_id=reply_to_message_id
                 )
@@ -367,12 +382,17 @@ async def process_single(
     bot: Client,
     msg: Message,
     file_msg: Message,
-    status_msg: Message,
+    status_msg: Optional[Message],
     shortener_val: bool,
     original_request_msg: Optional[Message] = None,
     notification_msg: Optional[Message] = None
 ):
     try:
+        chat = msg.chat
+        if chat is None or chat.id is None:
+            logger.error(f"Message {msg.id} has no chat ID. Skipping.")
+            return None
+        chat_id = chat.id
         canonical_record, stored_msg, reused_existing = await get_or_create_canonical_file(file_msg, fwd_media)
         if reused_existing and stored_msg:
             await safe_delete_message(stored_msg)
@@ -410,8 +430,8 @@ async def process_single(
                 await send_link(msg, links)
         elif not original_request_msg:
             await send_link(msg, links)
-        if msg.chat.type != enums.ChatType.PRIVATE and msg.from_user and not original_request_msg:
-            await send_dm_links(bot, msg.from_user.id, links, msg.chat.title or "the chat")
+        if chat.type != enums.ChatType.PRIVATE and msg.from_user and not original_request_msg:
+            await send_dm_links(bot, msg.from_user.id, links, chat.title or "the chat")
         source_msg = original_request_msg if original_request_msg else msg
         source_info = ""
         source_id = 0
@@ -420,9 +440,9 @@ async def process_single(
             if not source_info:
                 source_info = f"@{source_msg.from_user.username}" if source_msg.from_user.username else "Unknown User"
             source_id = source_msg.from_user.id
-        elif source_msg.chat.type == enums.ChatType.CHANNEL:
-            source_info = source_msg.chat.title or "Unknown Channel"
-            source_id = source_msg.chat.id
+        elif chat.type == enums.ChatType.CHANNEL:
+            source_info = chat.title or "Unknown Channel"
+            source_id = chat_id
         if source_info and source_id:
             await with_flood_retry(lambda: send_channel_links(
                 links,
@@ -455,6 +475,11 @@ async def process_batch(
     shortener_val: bool,
     notification_msg: Optional[Message] = None
 ):
+    chat = msg.chat
+    if chat is None or chat.id is None:
+        logger.error(f"Message {msg.id} has no chat ID. Skipping.")
+        return
+    chat_id = chat.id
     processed = 0
     failed = 0
     links_list = []
@@ -472,9 +497,7 @@ async def process_batch(
         except MessageNotModified:
             pass
         try:
-            messages = await with_flood_retry(lambda: bot.get_messages(msg.chat.id, batch_ids))
-            if messages is None:
-                messages = []
+            messages = as_messages(await with_flood_retry(lambda: bot.get_messages(chat_id, batch_ids)))
         except Exception as e:
             logger.error(f"Error getting messages in batch: {e}", exc_info=True)
             messages = []
@@ -508,11 +531,12 @@ async def process_batch(
             disable_web_page_preview=True,
             parse_mode=enums.ParseMode.HTML
         ))
-        if msg.chat.type != enums.ChatType.PRIVATE and msg.from_user:
+        if chat.type != enums.ChatType.PRIVATE and msg.from_user:
+            user_id = msg.from_user.id
             try:
                 await with_flood_retry(lambda: bot.send_message(
-                    chat_id=msg.from_user.id,
-                    text=MSG_DM_BATCH_PREFIX.format(chat_title=msg.chat.title or "the chat") + "\n" + chunk_text,
+                    chat_id=user_id,
+                    text=MSG_DM_BATCH_PREFIX.format(chat_title=chat.title or "the chat") + "\n" + chunk_text,
                     disable_web_page_preview=True,
                     parse_mode=enums.ParseMode.HTML
                 ))

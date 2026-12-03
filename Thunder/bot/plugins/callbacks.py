@@ -7,8 +7,8 @@ was sent by the bot.
 
 from pyrogram import Client, filters
 from pyrogram.errors import  MessageNotModified, MessageDeleteForbidden
-from pyrogram.types import (CallbackQuery, InlineKeyboardButton,
-                            InlineKeyboardMarkup)
+from pyrogram.types import (CallbackQuery, Chat, InlineKeyboardButton,
+                            InlineKeyboardMarkup, Message)
 
 from Thunder.bot import StreamBot
 from Thunder.utils.broadcast import broadcast_ids
@@ -23,12 +23,21 @@ from Thunder.utils.messages import (
 )
 from Thunder.vars import Var
 
+def _message(callback_query: CallbackQuery) -> Message:
+    """Only inline results arrive without a message, and no handler here is registered for them."""
+    message = callback_query.message
+    if message is None:
+        raise ValueError("Callback query has no message")
+    return message
+
+
 async def get_force_channel_button(client: Client):
     if not Var.FORCE_CHANNEL_ID:
         return None
+    channel_id = Var.FORCE_CHANNEL_ID
     try:
-        chat = await with_flood_retry(lambda: client.get_chat(Var.FORCE_CHANNEL_ID))
-        if chat:
+        chat = await with_flood_retry(lambda: client.get_chat(channel_id))
+        if isinstance(chat, Chat):
             invite_link = chat.invite_link or (f"https://t.me/{chat.username}" if chat.username else None)
             if invite_link:
                 return [InlineKeyboardButton(
@@ -43,12 +52,13 @@ async def get_force_channel_button(client: Client):
 async def help_callback(client: Client, callback_query: CallbackQuery):
     try:
         await callback_query.answer()
+        message = _message(callback_query)
         buttons = [[InlineKeyboardButton(MSG_BUTTON_ABOUT, callback_data="about_command")]]
         force_button = await get_force_channel_button(client)
         if force_button:
             buttons.append(force_button)
         buttons.append([InlineKeyboardButton(MSG_BUTTON_CLOSE, callback_data="close_panel")])
-        await with_flood_retry(lambda: callback_query.message.edit_text(
+        await with_flood_retry(lambda: message.edit_text(
             text=MSG_HELP.format(max_files=Var.MAX_BATCH_FILES),
             reply_markup=InlineKeyboardMarkup(buttons),
             disable_web_page_preview=True
@@ -63,6 +73,7 @@ async def help_callback(client: Client, callback_query: CallbackQuery):
 async def about_callback(client: Client, callback_query: CallbackQuery):
     try:
         await callback_query.answer()
+        message = _message(callback_query)
         buttons = [
             [InlineKeyboardButton(MSG_BUTTON_GET_HELP, callback_data="help_command")],
             [
@@ -70,7 +81,7 @@ async def about_callback(client: Client, callback_query: CallbackQuery):
                 InlineKeyboardButton(MSG_BUTTON_CLOSE, callback_data="close_panel")
             ]
         ]
-        await with_flood_retry(lambda: callback_query.message.edit_text(
+        await with_flood_retry(lambda: message.edit_text(
             text=MSG_ABOUT,
             reply_markup=InlineKeyboardMarkup(buttons),
             disable_web_page_preview=True
@@ -87,13 +98,14 @@ async def restart_broadcast_callback(client: Client, callback_query: CallbackQue
         return
     try:
         await with_flood_retry(lambda: callback_query.answer(MSG_ERROR_BROADCAST_RESTART, show_alert=True))
+        message = _message(callback_query)
         buttons = [
             [
                 InlineKeyboardButton(MSG_BUTTON_GET_HELP, callback_data="help_command"),
                 InlineKeyboardButton(MSG_BUTTON_CLOSE, callback_data="close_panel")
             ]
         ]
-        await with_flood_retry(lambda: callback_query.message.edit_text(
+        await with_flood_retry(lambda: message.edit_text(
             MSG_ERROR_BROADCAST_INSTRUCTION,
             reply_markup=InlineKeyboardMarkup(buttons),
             disable_web_page_preview=True
@@ -106,16 +118,17 @@ async def restart_broadcast_callback(client: Client, callback_query: CallbackQue
 async def close_panel_callback(client: Client, callback_query: CallbackQuery):
     try:
         await with_flood_retry(lambda: callback_query.answer())
+        message = _message(callback_query)
         try:
-            await with_flood_retry(lambda: callback_query.message.delete())
+            await with_flood_retry(lambda: message.delete())
         except MessageDeleteForbidden:
-            logger.debug(f"Failed to delete callback query message due to permissions. Message ID: {callback_query.message.id}")
+            logger.debug(f"Failed to delete callback query message due to permissions. Message ID: {message.id}")
         except Exception as e:
             logger.error(f"Error deleting callback query message: {e}", exc_info=True)
 
-        if callback_query.message.reply_to_message:
+        if message.reply_to_message:
             try:
-                reply_msg = callback_query.message.reply_to_message
+                reply_msg = message.reply_to_message
                 await with_flood_retry(lambda: reply_msg.delete())
             except MessageDeleteForbidden:
                 logger.debug(f"Failed to delete replied message due to permissions. Message ID: {reply_msg.id}")
@@ -132,8 +145,9 @@ async def cancel_broadcast(client: Client, callback_query: CallbackQuery):
             raise ValueError(f"Unexpected callback data: {data!r}")
         broadcast_id = data.split("_", 1)[1]
         if broadcast_id in broadcast_ids:
+            message = _message(callback_query)
             broadcast_ids[broadcast_id]["cancelled"] = True
-            await with_flood_retry(lambda: callback_query.message.edit_text(
+            await with_flood_retry(lambda: message.edit_text(
                 MSG_BROADCAST_CANCEL.format(broadcast_id=broadcast_id)
             ))
         else:

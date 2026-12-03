@@ -6,7 +6,7 @@ Answers with a join button and a re-check callback when membership is missing.
 
 from pyrogram import Client
 from pyrogram.errors import FloodWait, UserNotParticipant
-from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
+from pyrogram.types import Chat, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from Thunder.utils.flood_wait import sleep_flood_wait, with_flood_retry
 from Thunder.utils.logger import logger
@@ -25,9 +25,10 @@ async def get_force_info(bot: Client):
     if _force_link is not None and _force_title is not None:
         return _force_link, _force_title
     
+    channel_id = Var.FORCE_CHANNEL_ID
     try:
-        chat = await with_flood_retry(lambda: bot.get_chat(Var.FORCE_CHANNEL_ID))
-        if chat:
+        chat = await with_flood_retry(lambda: bot.get_chat(channel_id))
+        if isinstance(chat, Chat):
             _force_link = chat.invite_link or (f"https://t.me/{chat.username}" if chat.username else None)
             _force_title = chat.title or "Channel"
         return _force_link, _force_title

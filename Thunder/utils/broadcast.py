@@ -30,7 +30,8 @@ from Thunder.utils.time_format import get_readable_time
 broadcast_ids = {}
 
 async def broadcast_message(client: Client, message: Message, mode: str = "all"):
-    if not message.reply_to_message:
+    reply_to_message = message.reply_to_message
+    if not reply_to_message:
         try:
             await message.reply_text(MSG_INVALID_BROADCAST_CMD)
         except FloodWait as e:
@@ -106,7 +107,7 @@ async def broadcast_message(client: Client, message: Message, mode: str = "all")
             try:
                 for attempt in range(3):
                     try:
-                        await message.reply_to_message.copy(user_id)
+                        await reply_to_message.copy(user_id)
                         stats["success"] += 1
                         break
                     except FloodWait as e:

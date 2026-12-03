@@ -44,11 +44,11 @@ async def _build_links(
     if shortener and getattr(Var, "SHORTEN_MEDIA_LINKS", False):
         try:
             s_results = await asyncio.gather(shorten(slink), shorten(olink), return_exceptions=True)
-            if not isinstance(s_results[0], Exception):
+            if isinstance(s_results[0], str):
                 slink = s_results[0]
             else:
                 logger.warning(f"Failed to shorten stream_link: {s_results[0]}")
-            if not isinstance(s_results[1], Exception):
+            if isinstance(s_results[1], str):
                 olink = s_results[1]
             else:
                 logger.warning(f"Failed to shorten online_link: {s_results[1]}")
@@ -131,24 +131,34 @@ async def gen_dc_txt(usr: User) -> str:
     return MSG_DC_USER_INFO.format(user_name=usr.first_name or 'User', user_id=usr.id, dc_id=dc_id_val)
 
 
+def _first_user(result: Any) -> Optional[User]:
+    """get_users returns a bare User for one id and a list for several."""
+    if isinstance(result, list):
+        result = result[0] if result else None
+    return result if isinstance(result, User) else None
+
+
 async def get_user(cli: Client, qry: Any) -> Optional[User]:
     if isinstance(qry, str):
         if qry.startswith('@'):
-            return await with_flood_retry(lambda: cli.get_users(qry))
+            return _first_user(await with_flood_retry(lambda: cli.get_users(qry)))
         elif qry.isdigit():
-            return await with_flood_retry(lambda: cli.get_users(int(qry)))
+            return _first_user(await with_flood_retry(lambda: cli.get_users(int(qry))))
     elif isinstance(qry, int):
-        return await with_flood_retry(lambda: cli.get_users(qry))
+        return _first_user(await with_flood_retry(lambda: cli.get_users(qry)))
     return None
 
 
 async def is_admin(cli: Client, chat_id_val: int) -> bool:
+    me = cli.me
+    if me is None:
+        return False
     try:
-        member = await cli.get_chat_member(chat_id_val, cli.me.id)
+        member = await cli.get_chat_member(chat_id_val, me.id)
     except FloodWait as e:
         await sleep_flood_wait(e)
         try:
-            member = await cli.get_chat_member(chat_id_val, cli.me.id)
+            member = await cli.get_chat_member(chat_id_val, me.id)
         except Exception:
             return False
     except Exception:

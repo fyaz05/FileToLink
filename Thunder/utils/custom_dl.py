@@ -7,7 +7,7 @@ from pyrogram.errors import FloodWait
 from pyrogram.types import Message
 
 from Thunder.server.exceptions import FileNotFound
-from Thunder.utils.file_properties import get_media
+from Thunder.utils.file_properties import first_message, get_media
 from Thunder.utils.flood_wait import sleep_flood_wait
 from Thunder.utils.logger import logger
 from Thunder.vars import Var
@@ -23,7 +23,7 @@ class ByteStreamer:
     async def get_message(self, message_id: int) -> Message:
         while True:
             try:
-                message = await self.client.get_messages(self.chat_id, message_id)
+                message = first_message(await self.client.get_messages(self.chat_id, message_id))
                 break
             except FloodWait as e:
                 logger.debug(f"FloodWait: get_message, sleep {e.value}s")

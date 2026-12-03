@@ -169,8 +169,11 @@ async def get_total_users(client: Client, message: Message):
 @StreamBot.on_message(filters.command("broadcast") & owner_filter)
 async def broadcast_handler(client: Client, message: Message):
     mode = "all"
-    if len(message.command) > 1:
-        arg = message.command[1].lower().strip()
+    command = message.command
+    if not command:
+        return await reply(message, text=MSG_INVALID_BROADCAST_CMD)
+    if len(command) > 1:
+        arg = command[1].lower().strip()
         if arg in ("help", "--help", "-h"):
             return await reply(message, text=MSG_BROADCAST_USAGE, parse_mode=ParseMode.MARKDOWN)
         if arg == "authorized":
@@ -279,8 +282,12 @@ def _flush_for_exec() -> None:
 
 @StreamBot.on_message(filters.command("restart") & owner_filter)
 async def restart_bot(client: Client, message: Message):
+    chat = message.chat
+    if chat is None or chat.id is None:
+        await reply(message, text=MSG_ERROR_GENERIC)
+        return
     msg = await reply(message, text=MSG_RESTARTING)
-    await db.add_restart_message(msg.id, message.chat.id)
+    await db.add_restart_message(msg.id, chat.id)
 
     # Prefer thunder.sh for updates; otherwise restart Python directly.
     repo_dir = Path(__file__).resolve().parents[3]
@@ -321,12 +328,15 @@ async def send_logs(client: Client, message: Message):
 
 @StreamBot.on_message(filters.command("authorize") & owner_filter)
 async def authorize_command(client: Client, message: Message):
-    if len(message.command) != 2:
+    command = message.command or []
+    if len(command) != 2:
         return await reply(
             message, text=MSG_AUTHORIZE_USAGE, parse_mode=ParseMode.MARKDOWN)
+    if message.from_user is None:
+        return await reply(message, text=MSG_ERROR_GENERIC)
 
     try:
-        user_id = int(message.command[1])
+        user_id = int(command[1])
         success = await authorize(user_id, message.from_user.id)
         await reply(message,
                     text=(MSG_AUTHORIZE_SUCCESS.format(user_id=user_id)
@@ -340,12 +350,13 @@ async def authorize_command(client: Client, message: Message):
 
 @StreamBot.on_message(filters.command("deauthorize") & owner_filter)
 async def deauthorize_command(client: Client, message: Message):
-    if len(message.command) != 2:
+    command = message.command or []
+    if len(command) != 2:
         return await reply(
             message, text=MSG_DEAUTHORIZE_USAGE, parse_mode=ParseMode.MARKDOWN)
 
     try:
-        user_id = int(message.command[1])
+        user_id = int(command[1])
         success = await deauthorize(user_id)
         await reply(message,
                     text=(MSG_DEAUTHORIZE_SUCCESS.format(user_id=user_id)
@@ -392,12 +403,13 @@ async def list_authorized_command(client: Client, message: Message):
 
 @StreamBot.on_message(filters.command("ban") & owner_filter)
 async def ban_command(client: Client, message: Message):
-    if len(message.command) < 2:
+    command = message.command or []
+    if len(command) < 2:
         return await reply(message, text=MSG_BAN_USAGE)
 
     try:
-        target_id = int(message.command[1])
-        reason = " ".join(message.command[2:]) or MSG_ADMIN_NO_BAN_REASON
+        target_id = int(command[1])
+        reason = " ".join(command[2:]) or MSG_ADMIN_NO_BAN_REASON
         banned_by_id = message.from_user.id if message.from_user else None
 
         if target_id == Var.OWNER_ID:
@@ -443,11 +455,12 @@ async def ban_command(client: Client, message: Message):
 
 @StreamBot.on_message(filters.command("unban") & owner_filter)
 async def unban_command(client: Client, message: Message):
-    if len(message.command) != 2:
+    command = message.command or []
+    if len(command) != 2:
         return await reply(message, text=MSG_UNBAN_USAGE)
 
     try:
-        target_id = int(message.command[1])
+        target_id = int(command[1])
 
         if target_id < 0:
             if await db.remove_banned_channel(channel_id=target_id):
@@ -489,11 +502,12 @@ def _shell_caption(command: str, limit: int = 1024) -> str:
 
 @StreamBot.on_message(filters.command("shell") & owner_filter)
 async def run_shell_command(client: Client, message: Message):
-    if len(message.command) < 2:
+    args = message.command or []
+    if len(args) < 2:
         return await reply(
             message, text=MSG_SHELL_USAGE, parse_mode=ParseMode.HTML)
 
-    command = " ".join(message.command[1:])
+    command = " ".join(args[1:])
     status_msg = await reply(
         message,
         text=MSG_SHELL_EXECUTING.format(command=html.escape(command)),

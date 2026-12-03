@@ -13,7 +13,7 @@ from pymongo.errors import DuplicateKeyError
 
 from Thunder.bot import StreamBot
 from Thunder.utils.database import db
-from Thunder.utils.file_properties import (get_fname, get_media,
+from Thunder.utils.file_properties import (first_message, get_fname, get_media,
                                            get_uniqid, mime_from_media)
 from Thunder.utils.flood_wait import with_flood_retry
 from Thunder.utils.logger import logger
@@ -254,10 +254,10 @@ async def _fetch_canonical_message(record: Dict[str, Any]) -> Optional[Message]:
         return None
 
     try:
-        message = await with_flood_retry(lambda: StreamBot.get_messages(
+        message = first_message(await with_flood_retry(lambda: StreamBot.get_messages(
             chat_id=int(Var.BIN_CHANNEL),
             message_ids=int(canonical_message_id)
-        ))
+        )))
     except Exception as e:
         logger.warning(
             f"Error fetching canonical message {canonical_message_id}: {e}",

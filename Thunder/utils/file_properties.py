@@ -16,6 +16,19 @@ from Thunder.utils.flood_wait import with_flood_retry
 from Thunder.utils.logger import logger
 
 
+def first_message(result: Any) -> Optional[Message]:
+    """get_messages returns a bare Message for one id and a list for several."""
+    if isinstance(result, list):
+        result = result[0] if result else None
+    return result if isinstance(result, Message) else None
+
+
+def as_messages(result: Any) -> list[Message]:
+    """get_messages returns a bare Message for one id and a list for several."""
+    items = result if isinstance(result, list) else [result]
+    return [item for item in items if isinstance(item, Message)]
+
+
 def get_media(message: Message) -> Optional[Any]:
     for attr in ("audio", "document", "photo", "sticker", "animation", "video", "voice", "video_note"):
         media = getattr(message, attr, None)
@@ -101,7 +114,7 @@ def get_fname(msg: Message) -> str:
 
 async def get_fids(client: Client, chat_id: int, message_id: int) -> FileId:
     try:
-        msg = await with_flood_retry(lambda: client.get_messages(chat_id, message_id))
+        msg = first_message(await with_flood_retry(lambda: client.get_messages(chat_id, message_id)))
 
         if not msg or getattr(msg, 'empty', False):
             raise FileNotFound("Message not found")

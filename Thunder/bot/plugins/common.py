@@ -39,15 +39,16 @@ async def start_command(bot: Client, msg: Message):
     if user:
         await log_newusr(bot, user.id, user.first_name)
     
-    if len(msg.command) == 2:
-        payload = msg.command[1]
+    command = msg.command or []
+    if len(command) == 2:
+        payload = command[1]
         
         if payload == "start":
             pass
         else:
             token = await db.token_col.find_one({"token": payload})
             if token:
-                if token["user_id"] != user.id:
+                if user is None or token["user_id"] != user.id:
                     return await with_flood_retry(lambda: msg.reply_text(text=MSG_TOKEN_FAILED.format(
                         reason="This activation link is not for your account.",
                         error_id=str(int(time.time()))[-8:]
@@ -178,7 +179,7 @@ async def dc_command(bot: Client, msg: Message):
     if not msg.from_user and not msg.reply_to_message:
         return await reply_user_err(msg, MSG_DC_ANON_ERROR)
     
-    args = msg.text.strip().split(maxsplit=1)
+    args = (msg.text or "").strip().split(maxsplit=1)
     if len(args) > 1:
         user = await get_user(bot, args[1].strip())
         if user:
