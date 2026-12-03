@@ -73,8 +73,8 @@ async def require_token(client, message: Message):
                 "Sorry, could not generate an access token link. Please try again later.", quote=True))
             return False
 
-        me = await with_flood_retry(lambda: client.get_me())
-        if not me:
+        me = getattr(client, "me", None) or await with_flood_retry(lambda: client.get_me())
+        if not me or not me.username:
             logger.error(f"Failed to get bot info for user {user_id} in require_token.", exc_info=True)
             await with_flood_retry(
                 lambda: message.reply_text("Sorry, an unexpected error occurred. Please try again later.", quote=True))

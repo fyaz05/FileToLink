@@ -33,7 +33,7 @@ from Thunder import __version__
 from Thunder.utils.config_values import ConfigError, render_config_error, resolve_config_file
 
 try:
-    from Thunder.bot import StreamBot, get_bot_username, set_bot_username
+    from Thunder.bot import StreamBot
     from Thunder.bot.clients import cleanup_clients, initialize_clients
     from Thunder.server import web_server
     from Thunder.utils import preflight
@@ -317,7 +317,7 @@ async def _connect_primary():
     await with_flood_retry(lambda: StreamBot.start())
 
     bot_info = await with_flood_retry(lambda: StreamBot.get_me())
-    set_bot_username(bot_info.username)
+    StreamBot.me = bot_info
     return bot_info
 
 
@@ -496,7 +496,7 @@ async def _start_services(resources: dict):
             )
             resources["background_tasks"].append(channel_watch_task)
 
-        url_results = await preflight.check_public_url(Var.URL, get_bot_username())
+        url_results = await preflight.check_public_url(Var.URL, bot_info.username)
         report.extend(url_results)
         refresh_configuration_summary(app[CONFIGURATION_STATUS_KEY], report)
         logger.info(report.render(verbose=VERBOSE, corrections=CORRECTIONS))

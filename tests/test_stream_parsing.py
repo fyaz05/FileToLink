@@ -30,10 +30,6 @@ class TestParseMediaRequest:
         with pytest.raises(InvalidHash):
             parse_media_request("12345")
 
-    def test_rejects_missing_hash(self):
-        with pytest.raises(InvalidHash):
-            parse_media_request("12345")
-
     def test_rejects_hash_with_no_message_id(self):
         # A bare 6-character hash has no id to extract.
         with pytest.raises(InvalidHash):

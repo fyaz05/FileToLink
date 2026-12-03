@@ -1,12 +1,14 @@
 """Inline-keyboard callbacks: malformed data must reach the user as an alert, never as a crash."""
 from typing import cast
 
+import pytest
 from pyrogram.client import Client
 from pyrogram.types import CallbackQuery
 
 from Thunder.bot.plugins import callbacks
 
 ERROR_ALERT = "An error occurred. Please try again."
+_MISSING = object()
 
 
 class FakeMessage:
@@ -18,12 +20,12 @@ class FakeMessage:
 
 
 class FakeCallbackQuery:
-    def __init__(self, data, message=None):
+    def __init__(self, data, message=_MISSING):
         self.data = data
-        self.message = message or FakeMessage()
+        self.message = FakeMessage() if message is _MISSING else message
         self.answers = []
 
-    async def answer(self, text, **kwargs):
+    async def answer(self, text=None, **kwargs):
         self.answers.append((text, kwargs))
 
 
@@ -63,3 +65,18 @@ async def test_non_string_data_alerts_instead_of_raising():
         query = await run(FakeCallbackQuery(data))
         assert query.message.edits == []
         assert query.answers == [(ERROR_ALERT, {"show_alert": True})]
+
+
+@pytest.mark.parametrize("handler", [
+    callbacks.help_callback,
+    callbacks.about_callback,
+    callbacks.restart_broadcast_callback,
+])
+async def test_inline_callback_without_a_message_answers_only_once(monkeypatch, handler):
+    async def allow_owner(_client, _update):
+        return True
+
+    monkeypatch.setattr(callbacks, "owner_only", allow_owner)
+    query = FakeCallbackQuery("action", message=None)
+    await handler(cast(Client, object()), cast(CallbackQuery, query))
+    assert query.answers == [(ERROR_ALERT, {"show_alert": True})]

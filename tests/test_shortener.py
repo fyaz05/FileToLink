@@ -164,7 +164,7 @@ class TestShortUrl:
 
 
 class TestBuildLinks:
-    """Only a string result may replace a link; anything else is a failure."""
+    """Only a non-empty string result may replace a link."""
 
     async def links(self, monkeypatch, result):
         monkeypatch.setattr(Var, "URL", "https://bot.example.com/", raising=False)
@@ -180,8 +180,9 @@ class TestBuildLinks:
             download_path="/dl/1", stream_path="/st/1",
             media_name="name.bin", media_size="1.00 B")
 
-    async def test_a_non_string_result_keeps_the_original_links(self, monkeypatch):
-        links = await self.links(monkeypatch, None)
+    @pytest.mark.parametrize("bad_result", [None, ""])
+    async def test_a_non_string_or_empty_result_keeps_the_original_links(self, monkeypatch, bad_result):
+        links = await self.links(monkeypatch, bad_result)
         assert links["stream_link"] == "https://bot.example.com/st/1"
         assert links["online_link"] == "https://bot.example.com/dl/1"
 

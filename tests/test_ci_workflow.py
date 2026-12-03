@@ -287,6 +287,10 @@ def test_ty_checks_the_python_the_project_ships_on_every_platform():
     assert ty_config["environment"]["python-platform"] == "all", (
         "update.py uses fcntl and msvcrt, so one gate has to see both platforms"
     )
+    setup_steps = uses_of(workflow(), "typecheck", "actions/setup-python@")
+    assert setup_steps, "typecheck job must configure Python"
+    for step in setup_steps:
+        assert str(step.get("with", {}).get("python-version")) == PRIMARY_PYTHON
 
 
 def test_ty_floats_and_has_no_escape_hatch():
@@ -297,15 +301,22 @@ def test_ty_floats_and_has_no_escape_hatch():
                   if re.split(r"[<>=!~;\[ (]", entry, maxsplit=1)[0].lower() == "ty"]
     assert ty_entries == ["ty"], f"ty must float unpinned, once: {ty_entries}"
 
+    ignored_dirs = {"__pycache__", ".git", ".venv", "venv", "node_modules"}
+    ty_tomls = [
+        p.relative_to(REPO) for p in sorted(REPO.rglob("ty.toml"))
+        if not (ignored_dirs & set(p.parts))
+    ]
+    assert ty_tomls == [], f"ty.toml overrides pyproject.toml and can silence findings: {ty_tomls}"
     ty_config = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["ty"]
-    for table in ("rules", "overrides"):
-        assert table not in ty_config, f"[tool.ty.{table}] can silence findings"
+    assert set(ty_config) == {"environment"}, (
+        f"unexpected [tool.ty] keys can silence findings: {sorted(set(ty_config) - {'environment'})}"
+    )
 
     # The patterns do not match their own source text.
-    ignore = re.compile(r"#\s*(?:ty|type)\s*:\s*ignore")
+    ignore = re.compile(r"#\s*(?:ty|type)\s*:\s*ignore|\bno_" + r"type_check\b")
     offenders = []
     for path in sorted(REPO.rglob("*.py")):
-        if {"__pycache__", ".git", ".venv", "venv", "node_modules"} & set(path.parts):
+        if ignored_dirs & set(path.parts):
             continue
         for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             if ignore.search(line):

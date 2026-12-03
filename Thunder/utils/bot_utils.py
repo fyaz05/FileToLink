@@ -5,18 +5,18 @@ notifications that go to the owner or the log channel.
 """
 
 import asyncio
+from collections.abc import Sequence
 from typing import Any, Dict, Optional
 from urllib.parse import quote
 
 from pyrogram import Client
 from pyrogram.enums import ChatMemberStatus
-from pyrogram.errors import FloodWait
 from pyrogram.types import (InlineKeyboardButton, InlineKeyboardMarkup,
                             Message, User)
 
 from Thunder.utils.database import db
 from Thunder.utils.file_properties import get_fname, get_fsize, get_hash
-from Thunder.utils.flood_wait import sleep_flood_wait, with_flood_retry
+from Thunder.utils.flood_wait import with_flood_retry
 from Thunder.utils.human_readable import humanbytes
 from Thunder.utils.logger import logger
 from Thunder.utils.messages import (MSG_BUTTON_GET_HELP, MSG_DC_UNKNOWN,
@@ -44,11 +44,11 @@ async def _build_links(
     if shortener and getattr(Var, "SHORTEN_MEDIA_LINKS", False):
         try:
             s_results = await asyncio.gather(shorten(slink), shorten(olink), return_exceptions=True)
-            if isinstance(s_results[0], str):
+            if isinstance(s_results[0], str) and s_results[0]:
                 slink = s_results[0]
             else:
                 logger.warning(f"Failed to shorten stream_link: {s_results[0]}")
-            if isinstance(s_results[1], str):
+            if isinstance(s_results[1], str) and s_results[1]:
                 olink = s_results[1]
             else:
                 logger.warning(f"Failed to shorten online_link: {s_results[1]}")
@@ -105,7 +105,8 @@ async def log_newusr(cli: Client, uid: int, fname: str | None):
             return
         if hasattr(Var, 'BIN_CHANNEL') and isinstance(Var.BIN_CHANNEL, int) and Var.BIN_CHANNEL != 0:
             await with_flood_retry(lambda: cli.send_message(
-                chat_id=Var.BIN_CHANNEL, text=MSG_NEW_USER.format(first_name=fname, user_id=uid)))
+                chat_id=Var.BIN_CHANNEL,
+                text=MSG_NEW_USER.format(first_name=fname or "Unknown", user_id=uid)))
     except Exception as e:
         logger.error(f"Database error in log_newusr for user {uid}: {e}")
 
@@ -131,22 +132,27 @@ async def gen_dc_txt(usr: User) -> str:
     return MSG_DC_USER_INFO.format(user_name=usr.first_name or 'User', user_id=usr.id, dc_id=dc_id_val)
 
 
-def _first_user(result: Any) -> Optional[User]:
+def _first_user(result: User | Sequence[User | None] | None) -> Optional[User]:
     """get_users returns a bare User for one id and a list for several."""
-    if isinstance(result, list):
-        result = result[0] if result else None
-    return result if isinstance(result, User) else None
+    if isinstance(result, User):
+        return result
+    if isinstance(result, Sequence):
+        return next((item for item in result if isinstance(item, User)), None)
+    return None
 
 
 async def get_user(cli: Client, qry: Any) -> Optional[User]:
+    target: int | str | None = None
     if isinstance(qry, str):
         if qry.startswith('@'):
-            return _first_user(await with_flood_retry(lambda: cli.get_users(qry)))
+            target = qry
         elif qry.isdigit():
-            return _first_user(await with_flood_retry(lambda: cli.get_users(int(qry))))
-    elif isinstance(qry, int):
-        return _first_user(await with_flood_retry(lambda: cli.get_users(qry)))
-    return None
+            target = int(qry)
+    elif isinstance(qry, int) and not isinstance(qry, bool):
+        target = qry
+    if target is None:
+        return None
+    return _first_user(await with_flood_retry(lambda: cli.get_users(target)))
 
 
 async def is_admin(cli: Client, chat_id_val: int) -> bool:
@@ -154,13 +160,7 @@ async def is_admin(cli: Client, chat_id_val: int) -> bool:
     if me is None:
         return False
     try:
-        member = await cli.get_chat_member(chat_id_val, me.id)
-    except FloodWait as e:
-        await sleep_flood_wait(e)
-        try:
-            member = await cli.get_chat_member(chat_id_val, me.id)
-        except Exception:
-            return False
+        member = await with_flood_retry(lambda: cli.get_chat_member(chat_id_val, me.id))
     except Exception:
         return False
     if member is None:

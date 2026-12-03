@@ -7,7 +7,6 @@ from Thunder.utils import flood_wait
 
 @pytest.fixture
 def sleeps(monkeypatch):
-    """Record what the helper asks asyncio to sleep, without waiting."""
     recorded = []
 
     async def fake_sleep(delay):
@@ -134,3 +133,21 @@ def test_a_non_integer_wait_is_rejected_instead_of_silently_slept():
         flood_wait.flood_wait_seconds(FloodWait(value="abc"))
     with pytest.raises(TypeError):
         flood_wait.flood_wait_seconds(FloodWait(value=None))
+    err = FloodWait(value=0)
+    err.value = True
+    with pytest.raises(TypeError):
+        flood_wait.flood_wait_seconds(err)
+
+
+async def test_attempts_must_be_at_least_one(sleeps):
+    calls = []
+
+    async def call():
+        calls.append(1)
+        return "ok"
+
+    for bad in (0, -1):
+        with pytest.raises(ValueError):
+            await flood_wait.with_flood_retry(call, attempts=bad)
+    assert calls == []
+    assert sleeps == []

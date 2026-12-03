@@ -1,24 +1,28 @@
-"""Optional-field guards: a malformed update must degrade, never crash.
-
-The first group changes what a handler does and fails against the pre-guard
-code. The second only replaces an exception the surrounding ``try`` already
-swallowed. The third covers the stream handlers.
-"""
+"""Optional-field guards and FloodWait edge cases."""
 from typing import cast
 
 import pytest
 from pyrogram.client import Client
 from pyrogram.enums import ChatType
+from pyrogram.errors import FloodWait
 from pyrogram.types import Chat, ChatPreview, Message, User
 
 from Thunder.bot.plugins import admin, callbacks, common, stream
-from Thunder.utils import bot_utils, force_channel
+from Thunder.utils import bot_utils, broadcast, decorators, flood_wait, force_channel
 from Thunder.utils import rate_limiter as rate_limiter_module
 from Thunder.utils.messages import (
-    MSG_BAN_USAGE, MSG_DEAUTHORIZE_USAGE, MSG_ERROR_GENERIC,
+    MSG_AUTHORIZE_USAGE, MSG_BAN_USAGE, MSG_DEAUTHORIZE_USAGE, MSG_ERROR_GENERIC,
     MSG_INVALID_BROADCAST_CMD, MSG_SHELL_USAGE, MSG_UNBAN_USAGE, MSG_WELCOME
 )
 from Thunder.vars import Var
+
+
+def as_client(obj) -> Client:
+    return cast(Client, obj)
+
+
+def as_message(obj) -> Message:
+    return cast(Message, obj)
 
 
 class FakeMessage:
@@ -32,14 +36,54 @@ class FakeMessage:
         self.sender_chat = sender_chat
         self.id = 10
         self.replies = []
+        self.deleted = False
 
     async def reply_text(self, text=None, **kwargs):
         self.replies.append(text)
         return self
 
+    async def delete(self):
+        self.deleted = True
+
+
+class FakeClient:
+    def __init__(self, chat=None):
+        self.chat = chat
+        self.me = None
+        self.requested = []
+        self.memberships = []
+        self.fetched = []
+        self.sent = []
+
+    async def get_chat(self, chat_id):
+        self.requested.append(chat_id)
+        return self.chat
+
+    async def get_chat_member(self, chat_id, user_id):
+        self.memberships.append((chat_id, user_id))
+        return None
+
+    async def get_messages(self, chat_id, message_ids):
+        self.fetched.append((chat_id, message_ids))
+        return []
+
+    async def send_message(self, **kwargs):
+        self.sent.append(kwargs)
+
+
+class FakeStatus:
+    def __init__(self):
+        self.edits = []
+        self.deleted = False
+
+    async def edit_text(self, text, **kwargs):
+        self.edits.append(text)
+
+    async def delete(self):
+        self.deleted = True
+
 
 def record_replies(monkeypatch):
-    """Capture what an admin handler sends through ``reply``."""
     replies = []
 
     async def fake_reply(message, **kwargs):
@@ -68,12 +112,13 @@ async def test_broadcast_without_a_command_list_asks_for_a_reply_instead_of_broa
 
     monkeypatch.setattr(admin, "broadcast_message", fake_broadcast)
     msg = FakeMessage(command=None, reply_to_message=object())
-    await admin.broadcast_handler(cast(Client, object()), cast(Message, msg))
+    await admin.broadcast_handler(as_client(object()), as_message(msg))
     assert replies == [MSG_INVALID_BROADCAST_CMD]
     assert sent == []
 
 
 @pytest.mark.parametrize(("handler", "usage"), [
+    (admin.authorize_command, MSG_AUTHORIZE_USAGE),
     (admin.deauthorize_command, MSG_DEAUTHORIZE_USAGE),
     (admin.ban_command, MSG_BAN_USAGE),
     (admin.unban_command, MSG_UNBAN_USAGE),
@@ -81,7 +126,7 @@ async def test_broadcast_without_a_command_list_asks_for_a_reply_instead_of_broa
 ])
 async def test_owner_commands_without_a_command_list_show_usage(monkeypatch, handler, usage):
     replies = record_replies(monkeypatch)
-    await handler(cast(Client, object()), cast(Message, FakeMessage(command=None)))
+    await handler(as_client(object()), as_message(FakeMessage(command=None)))
     assert replies == [usage]
 
 
@@ -102,7 +147,7 @@ async def test_restart_without_a_chat_is_refused(monkeypatch, chat):
     monkeypatch.setattr(admin, "_flush_for_exec", lambda: None)
     monkeypatch.setattr(admin.os, "chdir", lambda path: None)
     monkeypatch.setattr(admin.os, "execv", lambda file, args: None)
-    await admin.restart_bot(cast(Client, object()), cast(Message, FakeMessage(chat=chat)))
+    await admin.restart_bot(as_client(object()), as_message(FakeMessage(chat=chat)))
     assert replies == [MSG_ERROR_GENERIC]
     assert restarts == []
 
@@ -128,7 +173,7 @@ async def test_an_anonymous_sender_cannot_activate_a_token(monkeypatch):
     monkeypatch.setattr(common, "db", FakeDB(token_col))
 
     msg = FakeMessage(command=["start", "tok"], from_user=None)
-    await common.start_command(cast(Client, object()), cast(Message, msg))
+    await common.start_command(as_client(object()), as_message(msg))
     assert len(msg.replies) == 1
     assert "not for your account" in msg.replies[0]
     assert token_col.updates == []
@@ -142,7 +187,7 @@ async def test_start_without_a_command_list_still_sends_the_welcome(monkeypatch)
 
     monkeypatch.setattr(common, "get_force_info", no_force_channel)
     msg = FakeMessage(command=None)
-    await common.start_command(cast(Client, object()), cast(Message, msg))
+    await common.start_command(as_client(object()), as_message(msg))
     assert msg.replies == [MSG_WELCOME.format(user_name="Unknown")]
 
 
@@ -160,7 +205,7 @@ async def test_dc_without_text_falls_back_to_the_sender(monkeypatch):
     monkeypatch.setattr(common, "send_user_dc", fake_send_user_dc)
     user = User(id=5, first_name="Ada")
     msg = FakeMessage(text=None, from_user=user)
-    await common.dc_command(cast(Client, object()), cast(Message, msg))
+    await common.dc_command(as_client(object()), as_message(msg))
     assert seen == [user]
 
 
@@ -176,34 +221,14 @@ async def test_authorize_without_a_sender_is_refused(monkeypatch):
 
     monkeypatch.setattr(admin, "authorize", fake_authorize)
     msg = FakeMessage(command=["authorize", "42"], from_user=None)
-    await admin.authorize_command(cast(Client, object()), cast(Message, msg))
+    await admin.authorize_command(as_client(object()), as_message(msg))
     assert replies == [MSG_ERROR_GENERIC]
     assert calls == []
 
 
-class FakeClient:
-    def __init__(self, chat=None):
-        self.chat = chat
-        self.me = None
-        self.requested = []
-        self.memberships = []
-        self.sent = []
-
-    async def get_chat(self, chat_id):
-        self.requested.append(chat_id)
-        return self.chat
-
-    async def get_chat_member(self, chat_id, user_id):
-        self.memberships.append((chat_id, user_id))
-        return None
-
-    async def send_message(self, **kwargs):
-        self.sent.append(kwargs)
-
-
 async def test_is_admin_is_false_before_the_client_is_started():
     cli = FakeClient()
-    assert await bot_utils.is_admin(cast(Client, cli), -100123) is False
+    assert await bot_utils.is_admin(as_client(cli), -100123) is False
     assert cli.memberships == []
 
 
@@ -211,16 +236,32 @@ async def test_no_notification_is_sent_without_a_chat():
     bot = FakeClient()
     msg = FakeMessage(from_user=User(id=5, first_name="Ada"), chat=None)
     result = await rate_limiter_module._send_notification(
-        cast(Client, bot), cast(Message, msg), "wait {wait_estimate}", "fid")
+        as_client(bot), as_message(msg), "wait {wait_estimate}", "fid")
     assert result is None
     assert bot.sent == []
+
+
+async def test_log_newusr_replaces_missing_first_name(monkeypatch):
+    class FakeDB:
+        async def add_user(self, uid):
+            return True
+
+    cli = FakeClient()
+    monkeypatch.setattr(bot_utils, "db", FakeDB())
+    monkeypatch.setattr(Var, "BIN_CHANNEL", -100999)
+    await bot_utils.log_newusr(as_client(cli), 42, None)
+    assert len(cli.sent) == 1
+    assert "None" not in cli.sent[0]["text"]
+    assert "Unknown" in cli.sent[0]["text"]
 
 
 async def test_a_chat_preview_yields_no_join_button(monkeypatch):
     preview = ChatPreview(title="Preview", type=ChatType.CHANNEL.value, members_count=0)
     cli = FakeClient(preview)
     monkeypatch.setattr(Var, "FORCE_CHANNEL_ID", -100123)
-    assert await callbacks.get_force_channel_button(cast(Client, cli)) is None
+    monkeypatch.setattr(force_channel, "_force_link", None)
+    monkeypatch.setattr(force_channel, "_force_title", None)
+    assert await callbacks.get_force_channel_button(as_client(cli)) is None
     assert cli.requested == [-100123]
 
 
@@ -230,7 +271,7 @@ async def test_a_chat_preview_yields_no_force_info(monkeypatch):
     monkeypatch.setattr(Var, "FORCE_CHANNEL_ID", -100123)
     monkeypatch.setattr(force_channel, "_force_link", None)
     monkeypatch.setattr(force_channel, "_force_title", None)
-    assert await force_channel.get_force_info(cast(Client, cli)) == (None, None)
+    assert await force_channel.get_force_info(as_client(cli)) == (None, None)
     assert cli.requested == [-100123]
 
 
@@ -239,7 +280,9 @@ async def test_a_full_chat_still_yields_a_join_button(monkeypatch):
                 invite_link="https://t.me/+abc")
     cli = FakeClient(chat)
     monkeypatch.setattr(Var, "FORCE_CHANNEL_ID", -100123)
-    button = await callbacks.get_force_channel_button(cast(Client, cli))
+    monkeypatch.setattr(force_channel, "_force_link", None)
+    monkeypatch.setattr(force_channel, "_force_title", None)
+    button = await callbacks.get_force_channel_button(as_client(cli))
     assert button is not None
     assert button[0].url == "https://t.me/+abc"
     assert "Chan" in button[0].text
@@ -252,38 +295,16 @@ async def test_a_full_chat_still_yields_force_info(monkeypatch):
     monkeypatch.setattr(Var, "FORCE_CHANNEL_ID", -100123)
     monkeypatch.setattr(force_channel, "_force_link", None)
     monkeypatch.setattr(force_channel, "_force_title", None)
-    assert await force_channel.get_force_info(cast(Client, cli)) == ("https://t.me/chan", "Chan")
+    assert await force_channel.get_force_info(as_client(cli)) == ("https://t.me/chan", "Chan")
 
 
-# Stream handlers: a message with no chat (ID) is ignored, never a crash
-
-class FakeStreamBot:
-    def __init__(self):
-        self.fetched = []
-        self.sent = []
-
-    async def get_messages(self, chat_id, message_ids):
-        self.fetched.append((chat_id, message_ids))
-        return []
-
-    async def send_message(self, **kwargs):
-        self.sent.append(kwargs)
-
-
-class FakeStatus:
-    def __init__(self):
-        self.edits = []
-
-    async def edit_text(self, text, **kwargs):
-        self.edits.append(text)
-
+# Stream handlers and FloodWait edge cases
 
 NO_CHAT = [None, Chat(id=None, type=ChatType.SUPERGROUP)]
 NO_CHAT_IDS = ["no-chat", "chat-without-id"]
 
 
 def stub_link_handler(monkeypatch, *, user_exists):
-    """Run link_handler inline, with the user in (or out of) the database."""
     async def no_shortener(client, message):
         return False
 
@@ -310,7 +331,7 @@ async def test_a_link_request_without_a_chat_id_is_ignored(monkeypatch, chat):
 
     monkeypatch.setattr(stream, "is_admin", not_admin)
     msg = FakeMessage(chat=chat, from_user=User(id=5, first_name="Ada"))
-    await stream.link_handler(cast(Client, object()), cast(Message, msg))
+    await stream.link_handler(as_client(object()), as_message(msg))
     assert msg.replies == []
     assert admin_calls == []
 
@@ -319,7 +340,7 @@ async def test_a_link_request_before_the_client_is_started_is_ignored(monkeypatc
     stub_link_handler(monkeypatch, user_exists=False)
     msg = FakeMessage(chat=Chat(id=-100123, type=ChatType.SUPERGROUP),
                       from_user=User(id=5, first_name="Ada"))
-    await stream.link_handler(cast(Client, FakeClient()), cast(Message, msg))
+    await stream.link_handler(as_client(FakeClient()), as_message(msg))
     assert msg.replies == []
 
 
@@ -338,32 +359,31 @@ async def test_a_channel_post_without_a_chat_id_is_ignored(monkeypatch, chat):
     monkeypatch.setattr(Var, "CHANNEL", True)
     monkeypatch.setattr(stream, "db", db)
     msg = FakeMessage(chat=chat)
-    await stream.channel_receive_handler(cast(Client, object()), cast(Message, msg))
+    await stream.channel_receive_handler(as_client(object()), as_message(msg))
     assert db.checked == []
 
 
 @pytest.mark.parametrize("chat", NO_CHAT, ids=NO_CHAT_IDS)
 async def test_a_batch_without_a_chat_id_is_ignored(chat):
-    bot = FakeStreamBot()
+    bot = FakeClient()
     status = FakeStatus()
     msg = FakeMessage(chat=chat, from_user=User(id=5, first_name="Ada"))
     await stream.process_batch(
-        cast(Client, bot), cast(Message, msg), 1, 2, cast(Message, status), False)
+        as_client(bot), as_message(msg), 1, 2, as_message(status), False)
     assert status.edits == []
     assert bot.fetched == []
     assert bot.sent == []
     assert msg.replies == []
 
 
-def stub_single_pipeline(monkeypatch):
-    """Stub the canonical/link pipeline; return the owner alerts it would send."""
+def stub_single_pipeline(monkeypatch, *, stored_msg=None):
     alerts = []
 
     async def fake_notify_own(cli, text):
         alerts.append(text)
 
     async def fake_canonical(file_msg, forward):
-        return None, FakeMessage(), False
+        return None, (stored_msg if stored_msg is not None else FakeMessage()), False
 
     async def fake_gen_links(message, shortener=None):
         return {"media_name": "n", "media_size": "1 B",
@@ -375,24 +395,149 @@ def stub_single_pipeline(monkeypatch):
     return alerts
 
 
-async def test_a_file_request_without_a_chat_is_skipped_without_alerting(monkeypatch):
+async def test_a_file_request_without_a_chat_is_skipped_and_cleans_status(monkeypatch):
     alerts = stub_single_pipeline(monkeypatch)
+    status = FakeStatus()
     msg = FakeMessage(chat=None, from_user=User(id=5, first_name="Ada"))
     result = await stream.process_single(
-        cast(Client, FakeStreamBot()), cast(Message, msg), cast(Message, FakeMessage()),
-        None, False)
+        as_client(FakeClient()), as_message(msg), as_message(FakeMessage()),
+        as_message(status), False)
     assert result is None
+    assert status.deleted is True
     assert msg.replies == []
     assert alerts == []
 
 
 async def test_a_source_without_a_sender_or_a_chat_sends_no_channel_links(monkeypatch):
     alerts = stub_single_pipeline(monkeypatch)
+    channel_calls = []
+
+    async def record_channel_links(*args, **kwargs):
+        channel_calls.append((args, kwargs))
+
+    monkeypatch.setattr(stream, "send_channel_links", record_channel_links)
     msg = FakeMessage(chat=Chat(id=-100123, type=ChatType.SUPERGROUP),
                       from_user=User(id=5, first_name="Ada"))
     result = await stream.process_single(
-        cast(Client, FakeStreamBot()), cast(Message, msg), cast(Message, FakeMessage()),
-        None, False, original_request_msg=cast(Message, FakeMessage(chat=None)))
+        as_client(FakeClient()), as_message(msg), as_message(FakeMessage()),
+        None, False, original_request_msg=as_message(FakeMessage(chat=None)))
     assert result is not None
+    assert channel_calls == []
     assert msg.replies == []
     assert alerts == []
+
+
+async def test_channel_links_attribute_to_original_request_chat(monkeypatch):
+    alerts = stub_single_pipeline(monkeypatch)
+    channel_calls = []
+
+    async def record_channel_links(links, source_info, source_id, **kwargs):
+        channel_calls.append((source_info, source_id))
+
+    monkeypatch.setattr(stream, "send_channel_links", record_channel_links)
+    msg = FakeMessage(chat=Chat(id=-100111, type=ChatType.SUPERGROUP))
+    orig = FakeMessage(chat=Chat(id=-100222, type=ChatType.CHANNEL, title="OrigChan"))
+    result = await stream.process_single(
+        as_client(FakeClient()), as_message(msg), as_message(FakeMessage()),
+        None, False, original_request_msg=as_message(orig))
+    assert result is not None
+    assert channel_calls == [("OrigChan", -100222)]
+    assert alerts == []
+
+
+async def test_process_single_retries_channel_links_only_once_on_flood_wait(monkeypatch):
+    class AlwaysFloodMessage(FakeMessage):
+        def __init__(self):
+            super().__init__()
+            self.attempts = 0
+
+        async def reply_text(self, text=None, **kwargs):
+            self.attempts += 1
+            raise FloodWait(value=0)
+
+    async def no_sleep(_delay):
+        pass
+
+    stored = AlwaysFloodMessage()
+    stub_single_pipeline(monkeypatch, stored_msg=stored)
+    monkeypatch.setattr(flood_wait.asyncio, "sleep", no_sleep)
+    msg = FakeMessage(chat=Chat(id=-100123, type=ChatType.PRIVATE),
+                      from_user=User(id=5, first_name="Ada"))
+    result = await stream.process_single(
+        as_client(FakeClient()), as_message(msg), as_message(FakeMessage()),
+        None, False, original_request_msg=as_message(msg))
+    assert result is None
+    assert stored.attempts == 2
+
+
+async def test_broadcast_cleans_up_state_when_status_retry_fails(monkeypatch):
+    class FailingBroadcastMsg(FakeMessage):
+        def __init__(self):
+            super().__init__(reply_to_message=object())
+            self.attempts = 0
+
+        async def reply_text(self, text=None, **kwargs):
+            self.attempts += 1
+            if self.attempts == 1:
+                raise FloodWait(value=0)
+            raise RuntimeError("telegram down")
+
+    async def no_sleep(_delay):
+        pass
+
+    monkeypatch.setattr(flood_wait.asyncio, "sleep", no_sleep)
+    before = set(broadcast.broadcast_ids)
+    msg = FailingBroadcastMsg()
+    await broadcast.broadcast_message(as_client(FakeClient()), as_message(msg))
+    assert msg.attempts == 2
+    assert set(broadcast.broadcast_ids) == before
+
+
+async def test_get_user_rejects_booleans():
+    class SpyClient(FakeClient):
+        def __init__(self):
+            super().__init__()
+            self.user_queries = []
+
+        async def get_users(self, target):
+            self.user_queries.append(target)
+            return User(id=1, first_name="Ada")
+
+    cli = SpyClient()
+    assert await bot_utils.get_user(as_client(cli), True) is None
+    assert await bot_utils.get_user(as_client(cli), False) is None
+    assert cli.user_queries == []
+
+
+async def test_require_token_uses_cached_client_me_without_get_me(monkeypatch):
+    class CachedMeClient(FakeClient):
+        def __init__(self):
+            super().__init__()
+            self.me = User(id=1, first_name="Bot", username="mybot")
+            self.get_me_calls = 0
+
+        async def get_me(self):
+            self.get_me_calls += 1
+            return self.me
+
+    async def deny(_uid):
+        return False
+
+    async def fake_generate(_uid):
+        return "tok123"
+
+    async def passthrough(url):
+        return url
+
+    monkeypatch.setattr(Var, "TOKEN_ENABLED", True)
+    monkeypatch.setattr(Var, "OWNER_ID", 999)
+    monkeypatch.setattr(decorators, "allowed", deny)
+    monkeypatch.setattr(decorators, "check", deny)
+    monkeypatch.setattr(decorators, "generate", fake_generate)
+    monkeypatch.setattr(decorators, "shorten", passthrough)
+
+    cli = CachedMeClient()
+    msg = FakeMessage(from_user=User(id=5, first_name="Ada"))
+    assert await decorators.require_token(as_client(cli), as_message(msg)) is False
+    assert cli.get_me_calls == 0
+    assert len(msg.replies) == 1

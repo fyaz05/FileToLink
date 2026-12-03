@@ -94,12 +94,12 @@ def test_status_reports_null_username_before_startup():
     import aiohttp
     from aiohttp import web
 
-    from Thunder.bot import get_bot_username, set_bot_username
+    from Thunder.bot import StreamBot
     from Thunder.server import stream_routes as sr
 
     async def run():
-        previous = get_bot_username()
-        set_bot_username(None)
+        previous = StreamBot.me
+        StreamBot.me = None
         try:
             app = web.Application()
             app.add_routes(sr.routes)
@@ -117,7 +117,7 @@ def test_status_reports_null_username_before_startup():
             finally:
                 await runner.cleanup()
         finally:
-            set_bot_username(previous)
+            StreamBot.me = previous
 
     asyncio.run(run())
 
@@ -705,22 +705,22 @@ print(f"CLOSED={','.join(closed)}")
 
 
 async def test_send_with_flood_retry_stops_after_three_attempts(monkeypatch):
+    from pyrogram.errors import FloodWait
+
     admin = pytest.importorskip("Thunder.bot.plugins.admin")
     flood_wait = pytest.importorskip("Thunder.utils.flood_wait")
 
-    class FakeFloodWait(Exception):
-        def __init__(self, value):
-            self.value = value
+    async def no_sleep(_delay):
+        pass
 
     attempts = []
 
     async def operation():
         attempts.append(1)
-        raise FakeFloodWait(0)
+        raise FloodWait(value=0)
 
-    # The retry policy lives in Thunder.utils.flood_wait; admin only wraps it.
-    monkeypatch.setattr(flood_wait, "FloodWait", FakeFloodWait)
-    with pytest.raises(FakeFloodWait):
+    monkeypatch.setattr(flood_wait.asyncio, "sleep", no_sleep)
+    with pytest.raises(FloodWait):
         await asyncio.wait_for(admin._send_with_flood_retry(operation), timeout=2)
     assert len(attempts) == 3
 

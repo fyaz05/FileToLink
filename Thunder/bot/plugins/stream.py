@@ -9,7 +9,7 @@ import secrets
 from typing import Any, Dict, Optional
 
 from pyrogram import Client, enums, filters
-from pyrogram.errors import FloodWait, MessageNotModified, MessageDeleteForbidden, MessageIdInvalid
+from pyrogram.errors import MessageNotModified, MessageDeleteForbidden, MessageIdInvalid
 from pyrogram.types import (InlineKeyboardButton, InlineKeyboardMarkup,
                             Message)
 
@@ -21,7 +21,7 @@ from Thunder.utils.database import db
 from Thunder.utils.decorators import (check_banned, get_shortener_status,
                                       require_token)
 from Thunder.utils.file_properties import as_messages
-from Thunder.utils.flood_wait import sleep_flood_wait, with_flood_retry
+from Thunder.utils.flood_wait import with_flood_retry
 from Thunder.utils.force_channel import force_channel_check
 from Thunder.utils.logger import logger
 from Thunder.utils.messages import (
@@ -78,47 +78,25 @@ async def send_channel_links(
     target_msg: Optional[Message] = None,
     reply_to_message_id: Optional[int] = None
 ):
-    try:
-        text = MSG_NEW_FILE_REQUEST.format(
-            source_info=source_info,
-            id_=source_id,
-            online_link=links['online_link'],
-            stream_link=links['stream_link']
-        )
-        if target_msg:
-            await target_msg.reply_text(
-                text,
-                disable_web_page_preview=True,
-                quote=True
-            )
-        else:
-            await StreamBot.send_message(
-                chat_id=Var.BIN_CHANNEL,
-                text=text,
-                disable_web_page_preview=True,
-                reply_to_message_id=reply_to_message_id
-            )
-    except FloodWait as e:
-        await sleep_flood_wait(e)
-        text = MSG_NEW_FILE_REQUEST.format(
-            source_info=source_info,
-            id_=source_id,
-            online_link=links['online_link'],
-            stream_link=links['stream_link']
-        )
-        if target_msg:
-            await target_msg.reply_text(
-                text,
-                disable_web_page_preview=True,
-                quote=True
-            )
-        else:
-            await StreamBot.send_message(
-                chat_id=Var.BIN_CHANNEL,
-                text=text,
-                disable_web_page_preview=True,
-                reply_to_message_id=reply_to_message_id
-            )
+    text = MSG_NEW_FILE_REQUEST.format(
+        source_info=source_info,
+        id_=source_id,
+        online_link=links['online_link'],
+        stream_link=links['stream_link']
+    )
+    if target_msg:
+        await with_flood_retry(lambda: target_msg.reply_text(
+            text,
+            disable_web_page_preview=True,
+            quote=True
+        ))
+    else:
+        await with_flood_retry(lambda: StreamBot.send_message(
+            chat_id=Var.BIN_CHANNEL,
+            text=text,
+            disable_web_page_preview=True,
+            reply_to_message_id=reply_to_message_id
+        ))
 
 
 async def safe_edit_message(message: Message, text: str, **kwargs):
@@ -189,8 +167,8 @@ async def link_handler(bot: Client, msg: Message, **kwargs):
         chat_id = chat.id
         if message.from_user and not await db.is_user_exist(message.from_user.id):
             me = client.me
-            if me is None:
-                logger.error("Client is not initialized; cannot build the start link.")
+            if me is None or not me.username:
+                logger.error("Bot username unavailable; cannot build start link.")
                 return
             invite_link = f"https://t.me/{me.username}?start=start"
             await with_flood_retry(lambda: message.reply_text(
@@ -391,6 +369,8 @@ async def process_single(
         chat = msg.chat
         if chat is None:
             logger.error(f"Message {msg.id} has no chat. Skipping.")
+            if status_msg:
+                await safe_delete_message(status_msg)
             return None
         canonical_record, stored_msg, reused_existing = await get_or_create_canonical_file(file_msg, fwd_media)
         if reused_existing and stored_msg:
@@ -444,13 +424,13 @@ async def process_single(
             source_info = source_chat.title or "Unknown Channel"
             source_id = source_chat.id
         if source_info and source_id:
-            await with_flood_retry(lambda: send_channel_links(
+            await send_channel_links(
                 links,
                 source_info,
                 source_id,
                 target_msg=stored_msg,
                 reply_to_message_id=canonical_reply_id
-            ))
+            )
         if status_msg:
             await safe_delete_message(status_msg)
         return links

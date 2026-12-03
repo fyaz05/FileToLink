@@ -1,4 +1,4 @@
-"""One place for the Telegram FloodWait policy: how long to sleep, how often to retry."""
+"""Telegram FloodWait sleep and retry helpers."""
 import asyncio
 from typing import Awaitable, Callable, TypeVar
 
@@ -12,22 +12,25 @@ T = TypeVar("T")
 def flood_wait_seconds(e: FloodWait) -> int:
     """wzgram types FloodWait.value as int | str | None; Telegram always sends an int."""
     value = e.value
-    if not isinstance(value, int):
+    if isinstance(value, bool) or not isinstance(value, int):
         raise TypeError(f"FloodWait.value is not an int: {value!r}")
     return value
 
 
 async def sleep_flood_wait(e: FloodWait) -> None:
-    """Sleep out a FloodWait without retrying the call that raised it."""
+    """Sleep out a FloodWait without retrying."""
     await asyncio.sleep(flood_wait_seconds(e))
 
 
 async def with_flood_retry(call: Callable[[], Awaitable[T]], *, attempts: int = 2) -> T:
     """Run `call`, sleeping out a FloodWait before retrying. `attempts` counts total tries."""
+    if attempts < 1:
+        raise ValueError(f"attempts must be >= 1, got {attempts}")
     for attempt in range(1, attempts):
         try:
             return await call()
         except FloodWait as e:
-            logger.debug(f"FloodWait: sleeping {flood_wait_seconds(e)}s before try {attempt + 1} of {attempts}")
-            await sleep_flood_wait(e)
+            wait = flood_wait_seconds(e)
+            logger.debug(f"FloodWait: sleeping {wait}s before try {attempt + 1} of {attempts}")
+            await asyncio.sleep(wait)
     return await call()

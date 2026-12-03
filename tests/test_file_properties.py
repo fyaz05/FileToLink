@@ -17,6 +17,7 @@ def test_first_message_passes_a_single_message_through():
 def test_first_message_takes_the_first_of_a_list():
     first, second = message(1), message(2)
     assert first_message([first, second]) is first
+    assert first_message([None, second]) is second
 
 
 def test_first_message_is_none_without_a_message():
@@ -45,5 +46,6 @@ def test_first_user_takes_the_first_of_a_list():
     first = User(id=1, first_name="Ada")
     second = User(id=2, first_name="Bob")
     assert _first_user([first, second]) is first
+    assert _first_user([None, second]) is second
     assert _first_user([]) is None
     assert _first_user(None) is None

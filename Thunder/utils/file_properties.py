@@ -4,6 +4,7 @@ Every media type nests its metadata differently, so these helpers give the rest
 of the code one shape to work with.
 """
 
+from collections.abc import Sequence
 from datetime import datetime as dt
 from typing import Any, Optional
 
@@ -16,16 +17,21 @@ from Thunder.utils.flood_wait import with_flood_retry
 from Thunder.utils.logger import logger
 
 
-def as_messages(result: Any) -> list[Message]:
+def as_messages(result: Message | Sequence[Message | None] | None) -> list[Message]:
     """get_messages returns a bare Message for one id and a list for several."""
-    items = result if isinstance(result, list) else [result]
-    return [item for item in items if isinstance(item, Message)]
+    if isinstance(result, Message):
+        return [result]
+    if isinstance(result, Sequence):
+        return [item for item in result if isinstance(item, Message)]
+    return []
 
 
-def first_message(result: Any) -> Optional[Message]:
-    """The first message of a get_messages result, or None."""
-    messages = as_messages(result)
-    return messages[0] if messages else None
+def first_message(result: Message | Sequence[Message | None] | None) -> Optional[Message]:
+    if isinstance(result, Message):
+        return result
+    if isinstance(result, Sequence):
+        return next((item for item in result if isinstance(item, Message)), None)
+    return None
 
 
 def get_media(message: Message) -> Optional[Any]:

@@ -7,13 +7,14 @@ was sent by the bot.
 
 from pyrogram import Client, filters
 from pyrogram.errors import MessageNotModified, MessageDeleteForbidden
-from pyrogram.types import (CallbackQuery, Chat, InlineKeyboardButton,
+from pyrogram.types import (CallbackQuery, InlineKeyboardButton,
                             InlineKeyboardMarkup, Message)
 
 from Thunder.bot import StreamBot
 from Thunder.utils.broadcast import broadcast_ids
 from Thunder.utils.decorators import owner_only
 from Thunder.utils.flood_wait import with_flood_retry
+from Thunder.utils.force_channel import get_force_info
 from Thunder.utils.logger import logger
 from Thunder.utils.messages import (
     MSG_ABOUT, MSG_BROADCAST_CANCEL, MSG_BUTTON_ABOUT, MSG_BUTTON_CLOSE,
@@ -32,27 +33,19 @@ def _message(callback_query: CallbackQuery) -> Message:
 
 
 async def get_force_channel_button(client: Client):
-    if not Var.FORCE_CHANNEL_ID:
-        return None
-    channel_id = Var.FORCE_CHANNEL_ID
-    try:
-        chat = await with_flood_retry(lambda: client.get_chat(channel_id))
-        if isinstance(chat, Chat):
-            invite_link = chat.invite_link or (f"https://t.me/{chat.username}" if chat.username else None)
-            if invite_link:
-                return [InlineKeyboardButton(
-                    MSG_BUTTON_JOIN_CHANNEL.format(channel_title=chat.title or "Channel"),
-                    url=invite_link
-                )]
-    except Exception as e:
-        logger.error(f"Error getting force channel button: {e}", exc_info=True)
+    link, title = await get_force_info(client)
+    if link:
+        return [InlineKeyboardButton(
+            MSG_BUTTON_JOIN_CHANNEL.format(channel_title=title or "Channel"),
+            url=link
+        )]
     return None
 
 @StreamBot.on_callback_query(filters.regex(r"^help_command$"))
 async def help_callback(client: Client, callback_query: CallbackQuery):
     try:
-        await callback_query.answer()
         message = _message(callback_query)
+        await with_flood_retry(lambda: callback_query.answer())
         buttons = [[InlineKeyboardButton(MSG_BUTTON_ABOUT, callback_data="about_command")]]
         force_button = await get_force_channel_button(client)
         if force_button:
@@ -72,8 +65,8 @@ async def help_callback(client: Client, callback_query: CallbackQuery):
 @StreamBot.on_callback_query(filters.regex(r"^about_command$"))
 async def about_callback(client: Client, callback_query: CallbackQuery):
     try:
-        await callback_query.answer()
         message = _message(callback_query)
+        await with_flood_retry(lambda: callback_query.answer())
         buttons = [
             [InlineKeyboardButton(MSG_BUTTON_GET_HELP, callback_data="help_command")],
             [
@@ -97,8 +90,8 @@ async def restart_broadcast_callback(client: Client, callback_query: CallbackQue
     if not await owner_only(client, callback_query):
         return
     try:
-        await with_flood_retry(lambda: callback_query.answer(MSG_ERROR_BROADCAST_RESTART, show_alert=True))
         message = _message(callback_query)
+        await with_flood_retry(lambda: callback_query.answer(MSG_ERROR_BROADCAST_RESTART, show_alert=True))
         buttons = [
             [
                 InlineKeyboardButton(MSG_BUTTON_GET_HELP, callback_data="help_command"),
@@ -110,6 +103,8 @@ async def restart_broadcast_callback(client: Client, callback_query: CallbackQue
             reply_markup=InlineKeyboardMarkup(buttons),
             disable_web_page_preview=True
         ))
+    except MessageNotModified:
+        pass
     except Exception as e:
         logger.error(f"Error in restart broadcast callback: {e}", exc_info=True)
         await with_flood_retry(lambda: callback_query.answer("An error occurred. Please try again.", show_alert=True))

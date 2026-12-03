@@ -11,7 +11,7 @@ from urllib.parse import quote, unquote
 from aiohttp import web
 
 from Thunder import __version__, StartTime
-from Thunder.bot import get_bot_username, multi_clients, work_loads
+from Thunder.bot import StreamBot, multi_clients, work_loads
 from Thunder.server.exceptions import FileNotFound, InvalidHash
 from Thunder.utils.bot_utils import quote_media_name
 from Thunder.utils.canonical_files import (
@@ -336,7 +336,7 @@ async def root_redirect(request):
 async def status_endpoint(request):
     uptime = time.time() - StartTime
     total_load = sum(work_loads.values())
-    bot_username = get_bot_username()
+    bot_username = StreamBot.me.username if StreamBot.me else None
 
     workload_distribution = {str(k): v for k, v in sorted(work_loads.items())}
 
