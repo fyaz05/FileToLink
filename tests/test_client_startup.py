@@ -284,3 +284,138 @@ async def test_keyboard_interrupt_during_rejected_client_stop_keeps_cleanup_visi
     client = Interrupted.instances[0]
     assert 1 not in clients_module.multi_clients
     assert clients_module.cleanup_registry.get(1) is client
+
+
+async def test_a_starting_or_unverified_secondary_is_not_routable_until_verified(monkeypatch):
+    start_entered = asyncio.Event()
+    release_start = asyncio.Event()
+    check_entered = asyncio.Event()
+    release_check = asyncio.Event()
+
+    class SlowClient(HealthyClient):
+        is_initialized = True
+
+        async def start(self):
+            start_entered.set()
+            await release_start.wait()
+
+    async def slow_check(*args, **kwargs):
+        check_entered.set()
+        await release_check.wait()
+        return [(preflight.OK, "MULTI_TOKEN1 ok")]
+
+    monkeypatch.setattr(clients_module, "check_secondary_client", slow_check)
+    install(monkeypatch, SlowClient, {1: ("MULTI_TOKEN1", "123456:ok")})
+    task = asyncio.create_task(clients_module.initialize_clients(preflight.Report()))
+
+    await start_entered.wait()
+    assert 1 not in clients_module.work_loads, "half-started client must not receive traffic"
+    assert 1 not in clients_module.multi_clients
+    assert 1 in clients_module.cleanup_registry
+
+    release_start.set()
+    await check_entered.wait()
+    assert 1 not in clients_module.work_loads, "unverified client must not receive traffic"
+    assert 1 not in clients_module.multi_clients
+
+    release_check.set()
+    await task
+    assert clients_module.work_loads.get(1) == 0
+    assert 1 in clients_module.multi_clients
+    assert 1 not in clients_module.cleanup_registry
+
+
+async def test_primary_workload_is_preserved_during_secondary_init(monkeypatch):
+    install(monkeypatch, HealthyClient, {1: ("MULTI_TOKEN1", "123456:ok")})
+    clients_module.work_loads[0] = 3
+    await clients_module.initialize_clients(preflight.Report())
+    assert clients_module.work_loads[0] == 3
+    assert clients_module.work_loads[1] == 0
+
+
+async def test_secondary_starts_run_concurrently_up_to_the_configured_limit(monkeypatch):
+    real_sleep = asyncio.sleep
+    state = {"active": 0, "peak": 0}
+    sleeps = []
+
+    class CountingClient(HealthyClient):
+        async def start(self):
+            state["active"] += 1
+            state["peak"] = max(state["peak"], state["active"])
+            await real_sleep(0.01)
+            state["active"] -= 1
+
+    async def yielding_sleep(seconds):
+        sleeps.append(seconds)
+        await real_sleep(0)
+
+    tokens = {index: (f"MULTI_TOKEN{index}", "123456:AA" + "x" * 30) for index in range(1, 7)}
+    install(monkeypatch, CountingClient, tokens)
+    monkeypatch.setattr(asyncio, "sleep", yielding_sleep)
+
+    monkeypatch.setattr(clients_module.Var, "CLIENT_START_CONCURRENCY", 1)
+    await clients_module.initialize_clients(preflight.Report())
+    assert state["peak"] == 1, "the default must keep starts serialized"
+    assert len(sleeps) == 5, "no trailing sleep after the last client"
+
+    state.update(active=0, peak=0)
+    sleeps.clear()
+    monkeypatch.setattr(clients_module.Var, "CLIENT_START_CONCURRENCY", 3)
+    await clients_module.initialize_clients(preflight.Report())
+    assert state["peak"] == 3, state["peak"]
+    assert sorted(clients_module.multi_clients) == [0, 1, 2, 3, 4, 5, 6]
+    assert len(sleeps) <= 3, "final concurrent wave must not sleep once no clients remain"
+
+
+async def test_cancelled_and_failed_secondary_start_closes_open_storage(monkeypatch):
+    entered = asyncio.Event()
+
+    class Storage:
+        def __init__(self):
+            self.conn = None
+            self.close_calls = 0
+
+        async def close(self):
+            self.close_calls += 1
+            self.conn = None
+
+    class BlockingUnconnectedClient:
+        def __init__(self, **_kwargs):
+            self.is_initialized = False
+            self.is_connected = False
+            self.storage = Storage()
+
+        async def start(self):
+            self.storage.conn = object()
+            entered.set()
+            await asyncio.Event().wait()
+
+    install(monkeypatch, BlockingUnconnectedClient, {1: ("MULTI_TOKEN1", "123456:ok")})
+    task = asyncio.create_task(clients_module.initialize_clients(preflight.Report()))
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    retained = clients_module.cleanup_registry[1]
+    await clients_module.cleanup_clients()
+    assert retained.storage.close_calls == 1
+    assert retained.storage.conn is None
+    assert 1 not in clients_module.cleanup_registry
+
+    created = []
+
+    class FailingUnconnectedClient(BlockingUnconnectedClient):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            created.append(self)
+
+        async def start(self):
+            self.storage.conn = object()
+            raise OSError("network unreachable")
+
+    install(monkeypatch, FailingUnconnectedClient, {1: ("MULTI_TOKEN1", "123456:ok")})
+    await clients_module.initialize_clients(preflight.Report())
+    assert created[0].storage.close_calls == 1
+    assert created[0].storage.conn is None
+    assert 1 not in clients_module.cleanup_registry

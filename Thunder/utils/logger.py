@@ -7,9 +7,11 @@ import atexit
 import logging
 import os
 import queue
+import stat
 import sys
 import tempfile
 from logging.handlers import QueueHandler, QueueListener, RotatingFileHandler
+from pathlib import Path
 
 from Thunder.utils.config_values import clean_env_str, load_config_env
 
@@ -31,11 +33,50 @@ log_queue = queue.Queue(maxsize=10000)
 formatter = logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 
 first_warning: str | None = None
+
+
+def _assert_dir_mode(directory: Path, forbidden_mode: int) -> None:
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode):
+        raise OSError(f"fallback directory is not a directory: {directory}")
+    if os.name != "nt" and (info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) & forbidden_mode):
+        raise OSError(f"fallback directory is not private: {directory}")
+
+
+def _ensure_private_dir(directory: Path, forbidden_mode: int) -> None:
+    try:
+        directory.mkdir(mode=0o700)
+    except FileExistsError:
+        pass
+    else:
+        if os.name != "nt":
+            os.chmod(directory, 0o700)
+    _assert_dir_mode(directory, forbidden_mode)
+
+
+def prepare_private_fallback_dir(target: Path, base: Path | None = None) -> None:
+    """Create and validate a private temp fallback tree independent of umask."""
+    root = Path(tempfile.gettempdir()) if base is None else base
+    if target.is_relative_to(root) and target != root:
+        current = root
+        for part in target.relative_to(root).parts:
+            current = current / part
+            _ensure_private_dir(current, 0o077 if current == target else 0o022)
+    else:
+        _assert_dir_mode(target.parent, 0o022)
+        _ensure_private_dir(target, 0o077)
+    with tempfile.NamedTemporaryFile(dir=target):
+        pass
+
+
 file_handler = None
 for _candidate_dir in dict.fromkeys((LOG_DIR, _fallback_log_dir)):
     _candidate_file = os.path.join(_candidate_dir, "bot.txt")
     try:
-        os.makedirs(_candidate_dir, exist_ok=True)
+        if _candidate_dir == _fallback_log_dir:
+            prepare_private_fallback_dir(Path(_candidate_dir))
+        else:
+            os.makedirs(_candidate_dir, exist_ok=True)
         file_handler = RotatingFileHandler(
             _candidate_file, maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8"
         )

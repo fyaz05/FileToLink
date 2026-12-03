@@ -805,3 +805,179 @@ listener.stop()
 entry.LOOP.close()
 print("CLEANUP_OK")
 ''')
+
+
+def test_the_port_is_bound_before_secondary_clients_start():
+    run_probe(r'''
+import asyncio
+from types import SimpleNamespace
+import Thunder.__main__ as entry
+
+bound = asyncio.Event()
+events = []
+
+class Bot:
+    async def start(self):
+        return None
+
+    async def get_me(self):
+        return SimpleNamespace(username="bot", first_name="Bot")
+
+async def verify(report):
+    return None
+
+async def initialize(report):
+    events.append(bound.is_set())
+
+async def web_server():
+    return {}
+
+class Runner:
+    def __init__(self, app, **kwargs):
+        pass
+
+    async def setup(self):
+        return None
+
+class Site:
+    def __init__(self, runner, address, port):
+        pass
+
+    async def start(self):
+        assert entry.multi_clients.get(0) is entry.StreamBot
+        assert entry.work_loads.get(0) == 0
+        bound.set()
+
+async def stop_after_bind():
+    raise RuntimeError("stop once the port is bound")
+
+entry.StreamBot = Bot()
+entry.print_banner = lambda: None
+entry.preflight.verify_configuration = verify
+entry.initialize_clients = initialize
+entry.web_server = web_server
+entry.web.AppRunner = Runner
+entry.web.TCPSite = Site
+entry.set_commands = stop_after_bind
+entry.logger.info = lambda *args, **kwargs: None
+entry.logger.error = lambda *args, **kwargs: None
+
+async def main():
+    try:
+        await entry._start_services({"app_runner": None, "background_tasks": []})
+    except SystemExit as exc:
+        assert exc.code == 1
+    else:
+        raise AssertionError("the stub must stop startup after the bind")
+    await asyncio.sleep(0)
+
+entry.LOOP.run_until_complete(main())
+assert events == [True], events
+from Thunder.utils.logger import listener
+listener.stop()
+entry.LOOP.close()
+print("CLEANUP_OK")
+''')
+
+
+def test_a_failing_secondary_is_reported_without_claiming_the_bot_did_not_start():
+    run_probe(r'''
+import Thunder.__main__ as entry
+from Thunder.utils import preflight
+
+logs = []
+
+async def initialize(report):
+    report.add("fail", "✖ MULTI_TOKEN12: Telegram rejected this token.")
+
+entry.initialize_clients = initialize
+entry.logger.info = lambda text: logs.append(text)
+
+base_report = preflight.Report()
+base_report.add(preflight.OK, "BOT_TOKEN verified")
+summary = {"startup": True}
+entry.LOOP.run_until_complete(entry.start_secondary_clients(base_report, summary))
+text = "\n".join(logs)
+assert "MULTI_TOKEN12" in text, text
+assert "BOT_TOKEN verified" not in text, text
+assert "did not start" not in text, text
+assert "Fix them, then restart to apply" in text, text
+assert summary["startup"] is False
+from Thunder.utils.logger import listener
+listener.stop()
+entry.LOOP.close()
+print("CLEANUP_OK")
+''')
+
+
+def test_empty_secondary_startup_does_not_log_duplicate_report():
+    run_probe(r'''
+import Thunder.__main__ as entry
+from Thunder.utils import preflight
+
+logs = []
+
+async def initialize(report):
+    return None
+
+entry.initialize_clients = initialize
+entry.logger.info = lambda text: logs.append(text)
+
+base_report = preflight.Report()
+summary = {"startup": True}
+entry.LOOP.run_until_complete(entry.start_secondary_clients(base_report, summary))
+assert logs == [], logs
+from Thunder.utils.logger import listener
+listener.stop()
+entry.LOOP.close()
+print("CLEANUP_OK")
+''')
+
+
+def test_cleanup_closes_unconnected_primary_storage():
+    run_probe(r'''
+import Thunder.__main__ as entry
+
+calls = []
+
+class Storage:
+    conn = object()
+
+    async def close(self):
+        calls.append("primary_storage")
+        self.conn = None
+
+class Client:
+    is_initialized = False
+    is_connected = False
+    storage = Storage()
+
+async def cleanup_clients():
+    calls.append("clients")
+
+async def shutdown():
+    calls.append("limiter")
+
+async def drain():
+    calls.append("touches")
+
+async def close_db():
+    calls.append("database")
+
+entry.rate_limiter.shutdown = shutdown
+entry.cleanup_clients = cleanup_clients
+entry.drain_background_touch_tasks = drain
+entry.db.close = close_db
+entry.StreamBot = Client()
+
+async def main():
+    await entry.cleanup_services({"app_runner": None, "background_tasks": []})
+    assert calls == ["limiter", "clients", "primary_storage", "touches", "database"], calls
+    assert entry.StreamBot.storage.conn is None
+    print("CLEANUP_OK")
+
+entry.LOOP.run_until_complete(main())
+from Thunder.utils.logger import listener
+listener.stop()
+entry.LOOP.close()
+''')

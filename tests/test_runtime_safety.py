@@ -309,7 +309,8 @@ def test_logger_and_bot_honor_config_env_b64(tmp_path):
 
 @pytest.mark.skipif(os.name == "nt", reason="chmod does not block directory writes on Windows")
 @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root bypasses chmod 0o500")
-def test_logger_and_session_dir_fall_back_when_unwritable(tmp_path):
+@pytest.mark.parametrize("umask", [None, 0o002])
+def test_logger_and_session_dir_fall_back_when_unwritable(tmp_path, umask):
     locked = tmp_path / "locked"
     locked.mkdir()
     locked.chmod(0o500)
@@ -321,11 +322,13 @@ def test_logger_and_session_dir_fall_back_when_unwritable(tmp_path):
             SESSION_DIR=str(locked / "sessions"),
             TMPDIR=str(temp_root), TEMP=str(temp_root), TMP=str(temp_root),
         )
+        prefix = f"import os; os.umask({umask:#o}); " if umask is not None else ""
         code = (
-            "from Thunder.utils.logger import LOG_DIR, listener; "
-            "from Thunder.bot import SESSION_DIR; "
-            "listener.stop(); "
-            "print(f'LOG={LOG_DIR}'); print(f'SES={SESSION_DIR}')"
+            prefix
+            + "from Thunder.utils.logger import LOG_DIR, listener; "
+            + "from Thunder.bot import SESSION_DIR; "
+            + "listener.stop(); "
+            + "print(f'LOG={LOG_DIR}'); print(f'SES={SESSION_DIR}')"
         )
         result = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=env,
                                 capture_output=True, text=True, timeout=30)

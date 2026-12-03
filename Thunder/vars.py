@@ -44,6 +44,8 @@ class Var:
 
     SLEEP_THRESHOLD: int = int_env("SLEEP_THRESHOLD", 600, minimum=0)
     WORKERS: int = int_env("WORKERS", 8, minimum=1)
+    # 1 starts secondary clients one at a time, the safest for Telegram flood limits.
+    CLIENT_START_CONCURRENCY: int = int_env("CLIENT_START_CONCURRENCY", 1, minimum=1)
 
     # A channel id is always negative; a positive value would resolve to a user
     # chat, and every upload would fail with a confusing copy error.

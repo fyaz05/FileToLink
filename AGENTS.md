@@ -32,7 +32,7 @@ Plugins: `admin.py`, `common.py`, `stream.py`, `callbacks.py`.
 ## Startup validation
 
 1. `utils/config_values.py` records every parse problem; `vars.py` raises one `ConfigError`.
-2. `utils/preflight.py` checks Telegram/Mongo token, channel rights, database writes, owner, force channel, and shortener. Definite failures stop startup; transient failures warn. The public URL is checked after the server binds.
+2. `utils/preflight.py` checks Telegram/Mongo token, channel rights, database writes, owner, force channel, and shortener. Definite failures stop startup; transient failures warn. The port binds after these checks and before the secondary clients, which start in a background task and never stop a serving bot. The public URL is checked after the server binds.
 3. `utils/channel_watch.py` reports access transitions every `CHANNEL_WATCH_INTERVAL` seconds; `0` disables it.
 
 `utils/public_host.py` resolves `FQDN` or platform variables and reports missing-host/port drift.
@@ -48,6 +48,7 @@ Independent checks must stay concurrent. Only the channel check waits for a stor
 - `is_admin()` and `owner_only()` are async functions. Use `filters.user(Var.OWNER_ID)` on handlers.
 - A failed channel probe is not proof of lost access.
 - With `DYNO` set, cleanup is capped per step and globally (~25s + up to 1s for DB close); R12 risk drops but is not eliminated.
+- Heroku kills a web dyno that has not bound `$PORT` within 60s (R10): keep slow or optional work after the bind.
 
 ## Docker
 
@@ -79,6 +80,6 @@ python -m ty check
 
 There is intentionally no `uv.lock`; floating requirements let CI catch bad releases. `ty` is a Linux-only gate because `requirements.txt` excludes `uvloop` on Windows (causing `import-not-found` in `Thunder/__main__.py`); Windows/3.15 without `wzgram`/`warpcrypto` also fails `pytest` environmentally.
 
-All three commands are blocking CI gates. Type suppressions (`# ty: ignore`, `# type: ignore`, `no_type_check`), `ty.toml`, and `[tool.ty]` keys other than `environment` (`python-version`, `python-platform`) are forbidden by tests.
+All three commands are blocking CI gates. Type suppressions (`# ty: ignore`, `# type: ignore`, `no_type_check`), `ty.toml`, and `[tool.ty]` keys other than `environment` (which allows only `python-version` and `python-platform`) are forbidden by tests.
 
 Regression tests should fail against the old code. Logs: `Thunder/logs/bot.txt`. Health: `/status`.
