@@ -8,6 +8,7 @@ import json
 import re
 from pathlib import Path
 
+import minijinja
 import pytest
 
 from Thunder.utils import render_template
@@ -30,7 +31,7 @@ def _template_dir(monkeypatch):
 
 def _config_blob(page: str) -> dict:
     """Extract and parse window.__CINEMA_CONFIG__ from a rendered page."""
-    match = re.search(r"window\.__CINEMA_CONFIG__ = (\{.*?\});\n", page, re.S)
+    match = re.search(r"window\.__CINEMA_CONFIG__ = (\{.*?\});\n", page, re.DOTALL)
     assert match, "config blob not found"
     return json.loads(match.group(1))
 
@@ -91,7 +92,7 @@ async def test_attribute_context_escapes_quotes_and_angles():
     page = await render_template.render_media_page(BREAKOUT, URL_WITH_AMPERSAND, mime_type="video/mp4")
 
     assert 'onload="alert(1)' not in page, "filename escaped the title attribute"
-    title_tags = re.findall(r'<h1 class="title"[^>]*>.*?</h1>', page, re.S)
+    title_tags = re.findall(r'<h1 class="title"[^>]*>.*?</h1>', page, re.DOTALL)
     assert title_tags, "title element missing"
     assert "<script>" not in title_tags[0]
 
@@ -132,7 +133,7 @@ async def test_player_is_configured_for_mkv_playback():
 
 
 @pytest.mark.parametrize(
-    "file_name, mime_type, expected",
+    ("file_name", "mime_type", "expected"),
     [
         # The extension decides, because Telegram labels documents inconsistently.
         ("Fear.Street.1994.480p.WEB-DL.mkv", "application/octet-stream", "video"),
@@ -204,12 +205,13 @@ async def test_asset_urls_are_fingerprinted():
     page = await render_template.render_media_page("clip.mp4", URL_WITH_AMPERSAND, mime_type="video/mp4")
 
     version = render_template.ASSET_VERSION
-    assert version and len(version) == 12
+    assert version
+    assert len(version) == 12
     assert f'/assets/player.css?v={version}' in page
     assert f'/assets/player.js?v={version}' in page
 
 
 async def test_unknown_template_variable_fails_loudly():
     """undefined_behavior="strict" must raise, not render an empty slot."""
-    with pytest.raises(Exception):
+    with pytest.raises(minijinja.TemplateError):
         render_template.template_env.render_template("req.html", file_name="x")

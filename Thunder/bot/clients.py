@@ -2,19 +2,29 @@
 
 import asyncio
 import inspect
+from functools import partial
 
 from pyrogram import Client
 from pyrogram.errors import FloodWait, Unauthorized
 
 from Thunder.bot import (
-    StreamBot, cleanup_registry, client_bot_ids, client_keys, multi_clients, work_loads,
+    StreamBot,
+    cleanup_registry,
+    client_bot_ids,
+    client_keys,
+    multi_clients,
+    work_loads,
 )
 from Thunder.utils.config_parser import TokenParser
 from Thunder.utils.flood_wait import with_flood_retry
 from Thunder.utils.logger import logger
 from Thunder.utils.messages import MSG_SECONDARY_CLIENT_START_FAILED
 from Thunder.utils.preflight import (
-    FAIL, WARN, check_secondary_client, token_bot_id, token_rejected_message,
+    FAIL,
+    WARN,
+    check_secondary_client,
+    token_bot_id,
+    token_rejected_message,
 )
 from Thunder.vars import Var
 
@@ -87,7 +97,7 @@ async def cleanup_clients():
         if _client_active(client):
             for _attempt in range(2):
                 try:
-                    await with_flood_retry(lambda: client.stop())
+                    await with_flood_retry(partial(client.stop))
                 except asyncio.CancelledError:
                     task = asyncio.current_task()
                     if task is not None and task.cancelling():
@@ -230,7 +240,7 @@ async def initialize_clients(report=None):
 
             cancelled_error = None
             first_error = None
-            for (client_id, _key, _token, client), outcome in zip(to_check, outcomes):
+            for (client_id, _key, _token, client), outcome in zip(to_check, outcomes, strict=True):
                 if isinstance(outcome, BaseException):
                     _remove_routing(client_id)
                     _retain_for_cleanup(client_id, client)

@@ -6,33 +6,45 @@ replies with the direct download and streaming links.
 
 import asyncio
 import secrets
-from typing import Any, Dict, Optional
+from functools import partial
+from typing import Any
 
 from pyrogram import Client, enums, filters
-from pyrogram.errors import MessageNotModified, MessageDeleteForbidden, MessageIdInvalid
-from pyrogram.types import (InlineKeyboardButton, InlineKeyboardMarkup,
-                            Message)
+from pyrogram.errors import MessageDeleteForbidden, MessageIdInvalid, MessageNotModified
+from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from Thunder.bot import StreamBot
-from Thunder.utils.bot_utils import (gen_canonical_links, gen_links, is_admin,
-                                     log_newusr, notify_own, reply_user_err)
+from Thunder.utils.bot_utils import gen_canonical_links, gen_links, is_admin, log_newusr, notify_own, reply_user_err
 from Thunder.utils.canonical_files import get_or_create_canonical_file
 from Thunder.utils.database import db
-from Thunder.utils.decorators import (check_banned, get_shortener_status,
-                                      require_token)
+from Thunder.utils.decorators import check_banned, get_shortener_status, require_token
 from Thunder.utils.file_properties import as_messages
 from Thunder.utils.flood_wait import with_flood_retry
 from Thunder.utils.force_channel import force_channel_check
 from Thunder.utils.logger import logger
 from Thunder.utils.messages import (
-    MSG_BATCH_LINKS_READY, MSG_BUTTON_DOWNLOAD, MSG_BUTTON_START_CHAT,
-    MSG_BUTTON_STREAM_NOW, MSG_CRITICAL_ERROR, MSG_DM_BATCH_PREFIX,
-    MSG_DM_SINGLE_PREFIX, MSG_ERROR_DM_FAILED, MSG_ERROR_INVALID_NUMBER,
-    MSG_ERROR_NO_FILE, MSG_ERROR_NOT_ADMIN, MSG_ERROR_NUMBER_RANGE,
-    MSG_ERROR_PROCESSING_MEDIA, MSG_ERROR_REPLY_FILE, MSG_ERROR_START_BOT,
-    MSG_LINKS, MSG_NEW_FILE_REQUEST, MSG_PROCESSING_BATCH,
-    MSG_PROCESSING_FILE, MSG_PROCESSING_REQUEST, MSG_PROCESSING_RESULT,
-    MSG_PROCESSING_STATUS
+    MSG_BATCH_LINKS_READY,
+    MSG_BUTTON_DOWNLOAD,
+    MSG_BUTTON_START_CHAT,
+    MSG_BUTTON_STREAM_NOW,
+    MSG_CRITICAL_ERROR,
+    MSG_DM_BATCH_PREFIX,
+    MSG_DM_SINGLE_PREFIX,
+    MSG_ERROR_DM_FAILED,
+    MSG_ERROR_INVALID_NUMBER,
+    MSG_ERROR_NO_FILE,
+    MSG_ERROR_NOT_ADMIN,
+    MSG_ERROR_NUMBER_RANGE,
+    MSG_ERROR_PROCESSING_MEDIA,
+    MSG_ERROR_REPLY_FILE,
+    MSG_ERROR_START_BOT,
+    MSG_LINKS,
+    MSG_NEW_FILE_REQUEST,
+    MSG_PROCESSING_BATCH,
+    MSG_PROCESSING_FILE,
+    MSG_PROCESSING_REQUEST,
+    MSG_PROCESSING_RESULT,
+    MSG_PROCESSING_STATUS,
 )
 from Thunder.utils.rate_limiter import handle_rate_limited_request
 from Thunder.vars import Var
@@ -43,7 +55,7 @@ BATCH_UPDATE_INTERVAL = 5
 MESSAGE_DELAY = 0.5
 
 
-async def fwd_media(m_msg: Message) -> Optional[Message]:
+async def fwd_media(m_msg: Message) -> Message | None:
     try:
         return await with_flood_retry(lambda: m_msg.copy(chat_id=Var.BIN_CHANNEL))
     except Exception as e:
@@ -60,7 +72,7 @@ def get_link_buttons(links):
         InlineKeyboardButton(MSG_BUTTON_DOWNLOAD, url=links['online_link'])
     ]])
 
-async def validate_request_common(client: Client, message: Message) -> Optional[bool]:
+async def validate_request_common(client: Client, message: Message) -> bool | None:
     if not await check_banned(client, message):
         return None
     if not await require_token(client, message):
@@ -71,12 +83,12 @@ async def validate_request_common(client: Client, message: Message) -> Optional[
 
 
 async def send_channel_links(
-    links: Dict[str, Any],
+    links: dict[str, Any],
     source_info: str,
     source_id: int,
     *,
-    target_msg: Optional[Message] = None,
-    reply_to_message_id: Optional[int] = None
+    target_msg: Message | None = None,
+    reply_to_message_id: int | None = None
 ):
     text = MSG_NEW_FILE_REQUEST.format(
         source_info=source_info,
@@ -119,7 +131,7 @@ async def safe_delete_message(message: Message):
         logger.error(f"Error deleting message {message.id}: {e}", exc_info=True)
 
 
-async def send_dm_links(bot: Client, user_id: int, links: Dict[str, Any], chat_title: str):
+async def send_dm_links(bot: Client, user_id: int, links: dict[str, Any], chat_title: str):
     try:
         dm_text = MSG_DM_SINGLE_PREFIX.format(chat_title=chat_title) + "\n" + \
                   MSG_LINKS.format(
@@ -139,7 +151,7 @@ async def send_dm_links(bot: Client, user_id: int, links: Dict[str, Any], chat_t
         logger.error(f"Error sending DM to user {user_id}: {e}", exc_info=True)
 
 
-async def send_link(msg: Message, links: Dict[str, Any]):
+async def send_link(msg: Message, links: dict[str, Any]):
     await with_flood_retry(lambda: msg.reply_text(
         MSG_LINKS.format(
             file_name=links['media_name'],
@@ -210,9 +222,24 @@ async def link_handler(bot: Client, msg: Message, **kwargs):
         status_msg = await with_flood_retry(lambda: message.reply_text(MSG_PROCESSING_REQUEST, quote=True))
         shortener_val = handler_kwargs.get('shortener', shortener_val)
         if num_files == 1:
-            await process_single(client, message, message.reply_to_message, status_msg, shortener_val, notification_msg=notification_msg)
+            await process_single(
+                client,
+                message,
+                message.reply_to_message,
+                status_msg,
+                shortener_val,
+                notification_msg=notification_msg,
+            )
         else:
-            await process_batch(client, message, message.reply_to_message.id, num_files, status_msg, shortener_val, notification_msg=notification_msg)
+            await process_batch(
+                client,
+                message,
+                message.reply_to_message.id,
+                num_files,
+                status_msg,
+                shortener_val,
+                notification_msg=notification_msg,
+            )
 
     await handle_rate_limited_request(bot, msg, _actual_link_handler, **kwargs)
 
@@ -334,7 +361,10 @@ async def channel_receive_handler(bot: Client, msg: Message):
             try:
                 await with_flood_retry(lambda: message.edit_reply_markup(reply_markup=get_link_buttons(links)))
             except (MessageNotModified, MessageDeleteForbidden, MessageIdInvalid):
-                logger.debug(f"Failed to edit reply markup for message {message.id} due to not modified, permissions or invalid ID. Sending new link instead.")
+                logger.debug(
+                    f"Failed to edit reply markup for message {message.id} "
+                    "due to not modified, permissions or invalid ID. Sending new link instead."
+                )
                 await send_link(message, links)
             except Exception as e:
                 logger.error(f"Error editing reply markup for message {message.id}: {e}", exc_info=True)
@@ -347,9 +377,12 @@ async def channel_receive_handler(bot: Client, msg: Message):
         rl_user_id = msg.sender_chat.id
     elif msg.from_user:
         rl_user_id = msg.from_user.id
-    
+
     if rl_user_id is None:
-        logger.debug(f"No identifiable user/channel for rate limiting for message {msg.id}. Skipping rate limit check and processing directly.")
+        logger.debug(
+            f"No identifiable user/channel for rate limiting for message {msg.id}. "
+            "Skipping rate limit check and processing directly."
+        )
         await _actual_channel_receive_handler(bot, msg)
         return
 
@@ -360,10 +393,10 @@ async def process_single(
     bot: Client,
     msg: Message,
     file_msg: Message,
-    status_msg: Optional[Message],
+    status_msg: Message | None,
     shortener_val: bool,
-    original_request_msg: Optional[Message] = None,
-    notification_msg: Optional[Message] = None
+    original_request_msg: Message | None = None,
+    notification_msg: Message | None = None
 ):
     try:
         chat = msg.chat
@@ -438,7 +471,7 @@ async def process_single(
         logger.error(f"Error processing single file for message {file_msg.id}: {e}", exc_info=True)
         if status_msg:
             await safe_edit_message(status_msg, MSG_ERROR_PROCESSING_MEDIA)
-        
+
         await notify_own(bot, MSG_CRITICAL_ERROR.format(
             error=str(e),
             error_id=secrets.token_hex(6)
@@ -453,7 +486,7 @@ async def process_batch(
     count: int,
     status_msg: Message,
     shortener_val: bool,
-    notification_msg: Optional[Message] = None
+    notification_msg: Message | None = None
 ):
     chat = msg.chat
     if chat is None or chat.id is None:
@@ -469,17 +502,18 @@ async def process_batch(
         batch_size = min(BATCH_SIZE, count - batch_start)
         batch_ids = list(range(start_id + batch_start, start_id + batch_start + batch_size))
         try:
-            await with_flood_retry(lambda: status_msg.edit_text(
+            await with_flood_retry(partial(
+                status_msg.edit_text,
                 MSG_PROCESSING_BATCH.format(
                     batch_number=(batch_start // BATCH_SIZE) + 1,
                     total_batches=(count + BATCH_SIZE - 1) // BATCH_SIZE,
-                    file_count=batch_size
-                )
+                    file_count=batch_size,
+                ),
             ))
         except MessageNotModified:
             pass
         try:
-            messages = as_messages(await with_flood_retry(lambda: bot.get_messages(chat_id, batch_ids)))
+            messages = as_messages(await with_flood_retry(partial(bot.get_messages, chat_id, batch_ids)))
         except Exception as e:
             logger.error(f"Error getting messages in batch: {e}", exc_info=True)
             messages = []
@@ -495,32 +529,35 @@ async def process_batch(
                 failed += 1
         if (processed + failed) % BATCH_UPDATE_INTERVAL == 0 or (processed + failed) == count:
             try:
-                await with_flood_retry(lambda: status_msg.edit_text(
+                await with_flood_retry(partial(
+                    status_msg.edit_text,
                     MSG_PROCESSING_STATUS.format(
                         processed=processed,
                         total=count,
-                        failed=failed
-                    )
+                        failed=failed,
+                    ),
                 ))
             except MessageNotModified:
                 pass
     for i in range(0, len(links_list), LINK_CHUNK_SIZE):
         chunk = links_list[i:i+LINK_CHUNK_SIZE]
         chunk_text = MSG_BATCH_LINKS_READY.format(count=len(chunk)) + f"\n\n<code>{chr(10).join(chunk)}</code>"
-        await with_flood_retry(lambda: msg.reply_text(
+        await with_flood_retry(partial(
+            msg.reply_text,
             chunk_text,
             quote=True,
             disable_web_page_preview=True,
-            parse_mode=enums.ParseMode.HTML
+            parse_mode=enums.ParseMode.HTML,
         ))
         if chat.type != enums.ChatType.PRIVATE and msg.from_user:
             user_id = msg.from_user.id
             try:
-                await with_flood_retry(lambda: bot.send_message(
+                await with_flood_retry(partial(
+                    bot.send_message,
                     chat_id=user_id,
                     text=MSG_DM_BATCH_PREFIX.format(chat_title=chat.title or "the chat") + "\n" + chunk_text,
                     disable_web_page_preview=True,
-                    parse_mode=enums.ParseMode.HTML
+                    parse_mode=enums.ParseMode.HTML,
                 ))
             except Exception as e:
                 logger.error(f"Error sending DM in batch: {e}", exc_info=True)

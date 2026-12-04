@@ -622,6 +622,7 @@ def _stale_sessions() -> list[str]:
     """
     try:
         import asyncio
+
         from pyrogram.storage import FileStorage
     except Exception:
         return []

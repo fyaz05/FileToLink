@@ -53,7 +53,7 @@ class FakeSession:
 
 
 class TestPluginSelection:
-    @pytest.mark.parametrize("domain,expected", [
+    @pytest.mark.parametrize(("domain", "expected"), [
         ("https://linkvertise.com/x", LinkvertisePlugin),
         ("https://bitly.com/", BitlyPlugin),
         ("https://ouo.io/", OuoIoPlugin),
@@ -198,7 +198,7 @@ class TestBuildLinks:
 
 
 class TestPlugins:
-    @pytest.mark.parametrize("plugin,response", [
+    @pytest.mark.parametrize(("plugin", "response"), [
         (BitlyPlugin(), FakeResponse(payload={"link": "https://bit.ly/x"})),
         (OuoIoPlugin(), FakeResponse(text="https://ouo.io/x")),
         (CuttLyPlugin(), FakeResponse(payload={"url": {"shortLink": "https://cutt.ly/x"}})),

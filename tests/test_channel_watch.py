@@ -47,7 +47,8 @@ async def test_a_persistent_problem_is_reported_only_once():
     second = await watcher.check_once()
     third = await watcher.check_once()
     assert first is not None
-    assert second is None and third is None
+    assert second is None
+    assert third is None
 
 
 async def test_recovery_is_reported():
@@ -70,7 +71,8 @@ async def test_an_undelivered_recovery_message_is_retried():
     assert "restored" in recovery.lower()
     watcher.message_undelivered()
     retry = await watcher.check_once()
-    assert retry is not None and retry == recovery
+    assert retry is not None
+    assert retry == recovery
     watcher.message_delivered()
     assert await watcher.check_once() is None
     assert watcher.state == HEALTHY
@@ -107,7 +109,8 @@ async def test_a_blip_then_a_real_recovery_still_reports():
     watcher.message_delivered()
     assert await watcher.check_once() is None
     message = await watcher.check_once()
-    assert message is not None and "restored" in message.lower()
+    assert message is not None
+    assert "restored" in message.lower()
 
 
 def run_watcher(monkeypatch, outcomes, ticks):

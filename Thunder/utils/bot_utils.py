@@ -5,21 +5,19 @@ notifications that go to the owner or the log channel.
 """
 
 import asyncio
-from typing import Any, Dict, Optional
+from typing import Any
 from urllib.parse import quote
 
 from pyrogram import Client
 from pyrogram.enums import ChatMemberStatus
-from pyrogram.types import (InlineKeyboardButton, InlineKeyboardMarkup,
-                            Message, User)
+from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message, User
 
 from Thunder.utils.database import db
 from Thunder.utils.file_properties import get_fname, get_fsize, get_hash
 from Thunder.utils.flood_wait import with_flood_retry
 from Thunder.utils.human_readable import humanbytes
 from Thunder.utils.logger import logger
-from Thunder.utils.messages import (MSG_BUTTON_GET_HELP, MSG_DC_UNKNOWN,
-                                    MSG_DC_USER_INFO, MSG_NEW_USER)
+from Thunder.utils.messages import MSG_BUTTON_GET_HELP, MSG_DC_UNKNOWN, MSG_DC_USER_INFO, MSG_NEW_USER
 from Thunder.utils.shortener import shorten
 from Thunder.vars import Var
 
@@ -35,7 +33,7 @@ async def _build_links(
     media_name: str,
     media_size: str,
     shortener: bool = True
-) -> Dict[str, str]:
+) -> dict[str, str]:
     base_url = Var.URL.rstrip("/")
     slink = f"{base_url}{stream_path}"
     olink = f"{base_url}{download_path}"
@@ -63,7 +61,7 @@ async def gen_canonical_links(
     file_size: int,
     public_hash: str,
     shortener: bool = True
-) -> Dict[str, str]:
+) -> dict[str, str]:
     media_name = str(file_name)
     media_size = humanbytes(file_size)
     encoded_name = quote_media_name(media_name)
@@ -79,10 +77,10 @@ async def gen_canonical_links(
 
 async def notify_own(cli: Client, txt: str):
     o_ids = Var.OWNER_ID if isinstance(Var.OWNER_ID, (list, tuple, set)) else [Var.OWNER_ID]
-    
+
     async def send_with_flood_wait(chat_id: int):
         await with_flood_retry(lambda: cli.send_message(chat_id=chat_id, text=txt))
-    
+
     tasks = [send_with_flood_wait(oid) for oid in o_ids]
     if hasattr(Var, 'BIN_CHANNEL') and isinstance(Var.BIN_CHANNEL, int) and Var.BIN_CHANNEL != 0:
         tasks.append(send_with_flood_wait(Var.BIN_CHANNEL))
@@ -110,7 +108,7 @@ async def log_newusr(cli: Client, uid: int, fname: str | None):
         logger.error(f"Database error in log_newusr for user {uid}: {e}")
 
 
-async def gen_links(fwd_msg: Message, shortener: bool = True) -> Dict[str, str]:
+async def gen_links(fwd_msg: Message, shortener: bool = True) -> dict[str, str]:
     fid = fwd_msg.id
     m_name_raw = get_fname(fwd_msg)
     m_name = m_name_raw.decode('utf-8', errors='replace') if isinstance(m_name_raw, bytes) else str(m_name_raw)
@@ -131,7 +129,7 @@ async def gen_dc_txt(usr: User) -> str:
     return MSG_DC_USER_INFO.format(user_name=usr.first_name or 'User', user_id=usr.id, dc_id=dc_id_val)
 
 
-async def get_user(cli: Client, qry: Any) -> Optional[User]:
+async def get_user(cli: Client, qry: Any) -> User | None:
     target: int | str | None = None
     if isinstance(qry, str):
         if qry.startswith('@'):

@@ -1,18 +1,16 @@
 """Telegram FloodWait sleep and retry helpers."""
 import asyncio
-from typing import Awaitable, Callable, TypeVar
+from collections.abc import Awaitable, Callable
 
 from pyrogram.errors import FloodWait
 
 from Thunder.utils.logger import logger
 
-T = TypeVar("T")
-
 
 def flood_wait_seconds(e: FloodWait) -> int | float:
     """wzgram types FloodWait.value as int | str | None; Telegram sends seconds."""
     value = e.value
-    if isinstance(value, (int, float)):
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
         return value
     if isinstance(value, str):
         try:
@@ -27,8 +25,10 @@ async def sleep_flood_wait(e: FloodWait) -> None:
     await asyncio.sleep(flood_wait_seconds(e))
 
 
-async def with_flood_retry(call: Callable[[], Awaitable[T]], *, attempts: int = 2) -> T:
+async def with_flood_retry[T](call: Callable[[], Awaitable[T]], *, attempts: int = 2) -> T:
     """Run `call`, sleeping out a FloodWait before retrying. `attempts` counts total tries."""
+    if attempts < 1:
+        raise ValueError("attempts must be at least 1")
     for attempt in range(1, attempts):
         try:
             return await call()

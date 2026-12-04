@@ -115,4 +115,4 @@ elif first_warning is not None:
 
 atexit.register(listener.stop)
 
-__all__ = ["logger", "LOG_FILE"]
+__all__ = ["LOG_FILE", "logger"]

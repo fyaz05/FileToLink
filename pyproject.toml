@@ -1,14 +1,39 @@
 # Tool configuration only: the app is not a distributable package, so there is
-# no [project] table. One config file for both tools.
+# no [project] table. One config file for ruff, ty, and pytest.
 
 [tool.ruff]
 line-length = 120
 target-version = "py315"
 
 [tool.ruff.lint]
-# E4 stays out on purpose: __main__.py imports after creating the event loop,
-# which Pyrogram requires, so its E402 findings are all intentional.
-select = ["E7", "E9", "F"]
+select = [
+    "E4",
+    "E501",
+    "E7",
+    "E9",
+    "F",
+    "W",
+    "I",
+    "B",
+    "UP",
+    "ASYNC",
+    "C4",
+    "LOG",
+    "PGH",
+    "PIE",
+    "PLE",
+    "PT",
+    "RUF006",
+    "RUF100",
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["Thunder", "update_helpers"]
+combine-as-imports = true
+
+[tool.ruff.lint.per-file-ignores]
+# wzgram binds StreamBot to the active loop on import, so Thunder/__main__.py creates LOOP first.
+"Thunder/__main__.py" = ["E402"]
 
 [tool.ty.environment]
 # Must match .python-version and the Dockerfile minor (asserted in tests).
@@ -23,4 +48,4 @@ asyncio_default_fixture_loop_scope = "function"
 filterwarnings = [
     "ignore:There is no current event loop:DeprecationWarning",
 ]
-addopts = "-ra"
+addopts = "-ra --strict-markers --strict-config"

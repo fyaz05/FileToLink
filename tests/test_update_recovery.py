@@ -7,8 +7,16 @@ from pathlib import Path
 
 import pytest
 
-from update_helpers import (BASE_ENV, GIT_ENV, force_rmtree, load_update, make_deployment,
-                            make_source_deployment, make_upstream, run_update)
+from update_helpers import (
+    BASE_ENV,
+    GIT_ENV,
+    force_rmtree,
+    load_update,
+    make_deployment,
+    make_source_deployment,
+    make_upstream,
+    run_update,
+)
 
 
 def test_source_only_deployment_bootstraps_and_keeps_generated_state():
@@ -337,8 +345,8 @@ def test_a_successful_update_leaves_a_workable_checkout():
         assert status.returncode == 0, "the remaining .git must be a valid repository"
         head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=app,
                               capture_output=True, text=True, timeout=120)
-        assert head.returncode == 0 and len(head.stdout.strip()) == 40, \
-            "the checkout must resolve to a commit"
+        assert head.returncode == 0, "the checkout must resolve to a commit"
+        assert len(head.stdout.strip()) == 40, "the checkout must resolve to a commit"
 
         assert (app / ".git" / "CANARY").exists(), \
             "the update replaced the user's repository"
@@ -407,8 +415,12 @@ def test_rollback_keeps_the_open_log_file():
         assert "live log" in (app / "Thunder" / "logs" / "bot.txt").read_text(
             encoding="utf-8", errors="replace")
         combined = (result.stderr or "") + (result.stdout or "")
-        assert "Could not clear" not in combined and "Could not remove" not in combined, \
+        assert "Could not clear" not in combined, (
             f"the rollback must skip the live log, not fail on it:\n{combined[-600:]}"
+        )
+        assert "Could not remove" not in combined, (
+            f"the rollback must skip the live log, not fail on it:\n{combined[-600:]}"
+        )
         assert (app / "Thunder" / "utils" / "logger.py").exists()
     finally:
         force_rmtree(deploy_root)

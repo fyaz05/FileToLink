@@ -1,4 +1,5 @@
 """Optional-field guards and FloodWait edge cases."""
+import asyncio
 from typing import cast
 
 import pytest
@@ -8,11 +9,23 @@ from pyrogram.errors import FloodWait
 from pyrogram.types import Chat, ChatPreview, Message, User
 
 from Thunder.bot.plugins import admin, callbacks, common, stream
-from Thunder.utils import bot_utils, broadcast, decorators, flood_wait, force_channel
-from Thunder.utils import rate_limiter as rate_limiter_module
+from Thunder.utils import (
+    bot_utils,
+    broadcast,
+    decorators,
+    flood_wait,
+    force_channel,
+    rate_limiter as rate_limiter_module,
+)
 from Thunder.utils.messages import (
-    MSG_AUTHORIZE_USAGE, MSG_BAN_USAGE, MSG_DEAUTHORIZE_USAGE, MSG_ERROR_GENERIC,
-    MSG_INVALID_BROADCAST_CMD, MSG_SHELL_USAGE, MSG_UNBAN_USAGE, MSG_WELCOME
+    MSG_AUTHORIZE_USAGE,
+    MSG_BAN_USAGE,
+    MSG_DEAUTHORIZE_USAGE,
+    MSG_ERROR_GENERIC,
+    MSG_INVALID_BROADCAST_CMD,
+    MSG_SHELL_USAGE,
+    MSG_UNBAN_USAGE,
+    MSG_WELCOME,
 )
 from Thunder.vars import Var
 
@@ -519,6 +532,139 @@ async def test_broadcast_cleans_up_state_when_status_retry_fails(monkeypatch):
     assert set(broadcast.broadcast_ids) == before
 
 
+async def test_broadcast_tracks_task_and_cleans_id_on_cursor_error(monkeypatch):
+    started = asyncio.Event()
+    release = asyncio.Event()
+    closed = False
+
+    class BrokenCursor:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            started.set()
+            await release.wait()
+            raise RuntimeError("cursor lost")
+
+        async def close(self):
+            nonlocal closed
+            closed = True
+
+    class FakeStatus:
+        def __init__(self):
+            self.edits = []
+
+        async def delete(self):
+            return None
+
+        async def edit_text(self, text):
+            self.edits.append(text)
+
+    status = FakeStatus()
+
+    class FakeBroadcastMessage:
+        reply_to_message = object()
+
+        async def reply_text(self, *_args, **_kwargs):
+            return status
+
+    async def fake_count():
+        return 1
+
+    async def fake_cursor():
+        return BrokenCursor()
+
+    monkeypatch.setattr(broadcast.db, "total_users_count", fake_count)
+    monkeypatch.setattr(broadcast.db, "get_all_users", fake_cursor)
+
+    before_ids = set(broadcast.broadcast_ids)
+    before_tasks = set(broadcast._background_tasks)
+    await broadcast.broadcast_message(as_client(FakeClient()), as_message(FakeBroadcastMessage()))
+
+    await asyncio.wait_for(started.wait(), timeout=2)
+    new_tasks = set(broadcast._background_tasks) - before_tasks
+    assert len(new_tasks) == 1
+    assert len(broadcast.broadcast_ids) == len(before_ids) + 1
+
+    release.set()
+    await asyncio.wait_for(asyncio.gather(*new_tasks), timeout=2)
+    await asyncio.sleep(0)
+    assert closed is True
+    assert status.edits
+    assert set(broadcast.broadcast_ids) == before_ids
+    assert set(broadcast._background_tasks) == before_tasks
+
+
+async def test_broadcast_drain_and_delete_user_resilience(monkeypatch):
+    from pyrogram.errors import UserIsBlocked
+
+    started = asyncio.Event()
+    closed = False
+
+    class BlockingCursor:
+        def __init__(self):
+            self.items = [{"id": 10}, {"id": 20}]
+            self.index = 0
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if self.index == 1:
+                started.set()
+                await asyncio.Event().wait()
+            if self.index >= len(self.items):
+                raise StopAsyncIteration
+            item = self.items[self.index]
+            self.index += 1
+            return item
+
+        async def close(self):
+            nonlocal closed
+            closed = True
+
+    class FakeMedia:
+        async def copy(self, _user_id):
+            raise UserIsBlocked()
+
+    class FakeBroadcastMessage:
+        reply_to_message = FakeMedia()
+
+        async def reply_text(self, *_args, **_kwargs):
+            return FakeStatus()
+
+    class FakeStatus:
+        async def delete(self):
+            return None
+
+    async def fake_count():
+        return 2
+
+    async def fake_cursor():
+        return BlockingCursor()
+
+    async def fake_auth(_uid):
+        return False
+
+    async def broken_delete(_uid):
+        raise RuntimeError("db delete failed")
+
+    monkeypatch.setattr(broadcast.db, "total_users_count", fake_count)
+    monkeypatch.setattr(broadcast.db, "get_all_users", fake_cursor)
+    monkeypatch.setattr(broadcast.db, "is_user_authorized", fake_auth)
+    monkeypatch.setattr(broadcast.db, "delete_user", broken_delete)
+
+    before_ids = set(broadcast.broadcast_ids)
+    await broadcast.broadcast_message(as_client(FakeClient()), as_message(FakeBroadcastMessage()))
+    await asyncio.wait_for(started.wait(), timeout=2)
+
+    await broadcast.drain_broadcast_tasks()
+    await asyncio.sleep(0)
+    assert closed is True
+    assert set(broadcast.broadcast_ids) == before_ids
+    assert broadcast._background_tasks == set()
+
+
 async def test_get_user_rejects_booleans():
     class SpyClient(FakeClient):
         def __init__(self):
@@ -592,3 +738,96 @@ async def test_require_token_uses_cached_client_me_without_get_me(monkeypatch):
     assert await decorators.require_token(as_client(cli), as_message(msg)) is False
     assert cli.get_me_calls == 0
     assert len(msg.replies) == 1
+
+
+async def test_broadcast_regular_shares_authorized_ids_once(monkeypatch):
+    distinct_calls = []
+    seen_auth_ids = []
+
+    class FakeAuthCol:
+        async def distinct(self, field):
+            distinct_calls.append(field)
+            return [101, 202]
+
+    async def fake_count(*, auth_ids=None):
+        seen_auth_ids.append(("count", auth_ids))
+        return 0
+
+    async def fake_cursor(*, auth_ids=None):
+        seen_auth_ids.append(("cursor", auth_ids))
+        raise AssertionError("cursor must not open when total is 0")
+
+    class FakeStatus:
+        def __init__(self):
+            self.edits = []
+
+        async def edit_text(self, text):
+            self.edits.append(text)
+
+    status = FakeStatus()
+
+    class FakeBroadcastMessage:
+        reply_to_message = object()
+
+        async def reply_text(self, *_args, **_kwargs):
+            return status
+
+    monkeypatch.setattr(broadcast.db, "authorized_users_col", FakeAuthCol())
+    monkeypatch.setattr(broadcast.db, "get_regular_users_count", fake_count)
+    monkeypatch.setattr(broadcast.db, "get_regular_users_cursor", fake_cursor)
+
+    await broadcast.broadcast_message(as_client(FakeClient()), as_message(FakeBroadcastMessage()), mode="regular")
+    assert distinct_calls == ["user_id"]
+    assert seen_auth_ids == [("count", [101, 202])]
+    assert status.edits
+
+
+def test_shared_media_fallback_extensions_and_mime_types():
+    from types import SimpleNamespace
+
+    from Thunder.utils.custom_dl import ByteStreamer
+    from Thunder.utils.file_properties import get_fname, get_mime_type
+
+    class VideoNote:
+        file_id = None
+
+    msg = SimpleNamespace(
+        id=99,
+        audio=None,
+        document=None,
+        photo=None,
+        sticker=None,
+        animation=None,
+        video=None,
+        voice=None,
+        video_note=VideoNote(),
+    )
+    assert get_mime_type(as_message(msg)) == "video/mp4"
+    assert get_fname(as_message(msg)).endswith(".mp4")
+
+    streamer = ByteStreamer(as_client(FakeClient()))
+    info = streamer.get_file_info_sync(as_message(msg))
+    assert info["mime_type"] == "video/mp4"
+    assert info["file_name"] == "Thunder_99.mp4"
+
+
+async def test_canonical_drain_flushes_pending_touches_and_continues_on_error(monkeypatch):
+    from Thunder.utils import canonical_files
+
+    touched = []
+
+    async def fake_touch(public_hash, *, reused=False):
+        touched.append((public_hash, reused))
+        if public_hash == "bad":
+            raise RuntimeError("db touch error")
+
+    monkeypatch.setattr(canonical_files.db, "touch_file_record", fake_touch)
+    canonical_files._pending_touches.clear()
+
+    canonical_files.schedule_touch_file_record({"public_hash": "bad"}, reused=False)
+    canonical_files.schedule_touch_file_record({"public_hash": "good"}, reused=True)
+    await canonical_files.drain_background_touch_tasks()
+
+    assert touched == [("bad", False), ("good", True)]
+    assert canonical_files._pending_touches == {}
+    assert canonical_files._flush_task is None

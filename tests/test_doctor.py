@@ -50,10 +50,13 @@ async def test_secondary_doctor_checks_run_concurrently_in_stable_order(monkeypa
 
 async def test_doctor_check_groups_run_concurrently(monkeypatch):
     started = []
+    all_started = asyncio.Event()
     release = asyncio.Event()
 
     async def check(name, result=None):
         started.append(name)
+        if len(started) == 3:
+            all_started.set()
         await release.wait()
         return result
 
@@ -79,11 +82,7 @@ async def test_doctor_check_groups_run_concurrently(monkeypatch):
     monkeypatch.setattr(admin, "_deliver_doctor_report", deliver)
     task = asyncio.create_task(admin.doctor_command(object(), object()))
 
-    async def wait_for_all():
-        while len(started) < 3:
-            await asyncio.sleep(0)
-
-    await asyncio.wait_for(wait_for_all(), timeout=1)
+    await asyncio.wait_for(all_started.wait(), timeout=1)
     assert started == ["configuration", "public", "secondary"]
     release.set()
     await task

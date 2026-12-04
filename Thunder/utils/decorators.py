@@ -9,8 +9,7 @@ from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 from Thunder.utils.database import db
 from Thunder.utils.flood_wait import with_flood_retry
 from Thunder.utils.logger import logger
-from Thunder.utils.messages import (MSG_DECORATOR_BANNED,
-                                    MSG_ERROR_UNAUTHORIZED, MSG_TOKEN_INVALID)
+from Thunder.utils.messages import MSG_DECORATOR_BANNED, MSG_ERROR_UNAUTHORIZED, MSG_TOKEN_INVALID
 from Thunder.utils.shortener import shorten
 from Thunder.utils.tokens import allowed, check, generate
 from Thunder.vars import Var
@@ -68,7 +67,10 @@ async def require_token(client, message: Message):
             return False
 
         if not temp_token_string:
-            logger.error(f"Temporary token generation returned empty for user {user_id} in require_token.", exc_info=True)
+            logger.error(
+                f"Temporary token generation returned empty for user {user_id} in require_token.",
+                exc_info=True,
+            )
             await with_flood_retry(lambda: message.reply_text(
                 "Sorry, could not generate an access token link. Please try again later.", quote=True))
             return False
@@ -116,7 +118,11 @@ async def get_shortener_status(client, message: Message):
                 if user_id == Var.OWNER_ID or await allowed(user_id):
                     use_shortener = False
             except Exception as e:
-                logger.warning(f"Error checking allowed status for user {user_id} in get_shortener_status: {e}. Defaulting shortener behavior.", exc_info=True)
+                logger.warning(
+                    f"Error checking allowed status for user {user_id} in get_shortener_status: {e}. "
+                    "Defaulting shortener behavior.",
+                    exc_info=True,
+                )
         return use_shortener
     except Exception as e:
         logger.error(f"Error in get_shortener_status: {e}", exc_info=True)

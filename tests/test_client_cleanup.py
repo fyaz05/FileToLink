@@ -100,7 +100,8 @@ async def test_a_transient_stop_failure_is_retried():
     multi_clients[0] = client
     await cleanup_clients()
     assert client.stop_calls == 2
-    assert not client.is_initialized and not client.is_connected
+    assert not client.is_initialized
+    assert not client.is_connected
 
 
 async def test_a_failing_stop_does_not_prevent_the_rest():

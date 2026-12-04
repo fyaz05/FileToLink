@@ -9,8 +9,7 @@ import minijinja
 from Thunder.bot import StreamBot
 from Thunder.server.exceptions import InvalidHash
 from Thunder.utils.bot_utils import quote_media_name
-from Thunder.utils.file_properties import (first_message, get_fname, get_fsize, get_mime_type,
-                                           get_uniqid)
+from Thunder.utils.file_properties import first_message, get_fname, get_fsize, get_mime_type, get_uniqid
 from Thunder.utils.flood_wait import with_flood_retry
 from Thunder.utils.human_readable import humanbytes
 from Thunder.utils.logger import logger

@@ -18,13 +18,13 @@ _force_title = None
 
 async def get_force_info(bot: Client):
     global _force_link, _force_title
-    
+
     if not Var.FORCE_CHANNEL_ID:
         return None, None
-    
+
     if _force_link is not None and _force_title is not None:
         return _force_link, _force_title
-    
+
     channel_id = Var.FORCE_CHANNEL_ID
     try:
         chat = await with_flood_retry(lambda: bot.get_chat(channel_id))
@@ -39,7 +39,7 @@ async def get_force_info(bot: Client):
 async def force_channel_check(client: Client, message: Message):
     if not Var.FORCE_CHANNEL_ID:
         return True
-    
+
     if message.from_user is None:
         return True
 
@@ -49,7 +49,10 @@ async def force_channel_check(client: Client, message: Message):
             try:
                 member = await client.get_chat_member(Var.FORCE_CHANNEL_ID, message.from_user.id)
                 if member is None:
-                    logger.error(f"Failed to get chat member for {message.from_user.id} in force channel {Var.FORCE_CHANNEL_ID} after retries.")
+                    logger.error(
+                        f"Failed to get chat member for {message.from_user.id} "
+                        f"in force channel {Var.FORCE_CHANNEL_ID} after retries."
+                    )
                     return False
                 return True
             except FloodWait as e:

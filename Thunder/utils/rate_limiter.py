@@ -4,21 +4,23 @@ Counts per-user and global requests inside a sliding window and re-queues a
 request that arrives over the limit instead of rejecting it.
 """
 
-import time
-import math
 import asyncio
+import math
+import time
 from collections import deque
-from typing import Callable, Dict, Optional, Tuple
+from collections.abc import Callable
+
 from pyrogram import Client
-from pyrogram.types import Message
 from pyrogram.errors import FloodWait, RPCError
+from pyrogram.types import Message
+
+from Thunder.utils.database import db
 from Thunder.utils.flood_wait import sleep_flood_wait, with_flood_retry
 from Thunder.utils.logger import logger
-from Thunder.utils.database import db
 from Thunder.utils.messages import (
+    MSG_RATE_LIMIT_QUEUE_FULL,
     MSG_RATE_LIMIT_QUEUE_PRIORITY,
     MSG_RATE_LIMIT_QUEUE_REGULAR,
-    MSG_RATE_LIMIT_QUEUE_FULL
 )
 from Thunder.vars import Var
 
@@ -31,20 +33,21 @@ class RateLimiter:
     def __init__(self):
         self.request_queue: deque = deque()
         self.priority_queue: deque = deque()
-        self.user_queue_counts: Dict[int, int] = {}
+        self.user_queue_counts: dict[int, int] = {}
 
         self.request_event: asyncio.Event = asyncio.Event()
         self.request_lock: asyncio.Lock = asyncio.Lock()
 
-        self.user_requests: Dict[int, deque] = {}
+        self.user_requests: dict[int, deque] = {}
         self.global_requests: deque = deque()
 
         self.processing_times: deque = deque(maxlen=100)
-        self.file_processing_times: Dict[str, deque] = {}
+        self.file_processing_times: dict[str, deque] = {}
         self.average_processing_time: float = 1.0
 
-        self.auth_cache: Dict[int, Tuple[bool, float]] = {}
+        self.auth_cache: dict[int, tuple[bool, float]] = {}
         self.auth_cache_ttl_seconds: int = 300
+        self.max_auth_cache_size: int = 4096
 
         self._initialization_error = False
         self._shutdown = False
@@ -107,16 +110,31 @@ class RateLimiter:
         if user_id in self.auth_cache:
             is_auth, timestamp = self.auth_cache[user_id]
             if current_time - timestamp < self.auth_cache_ttl_seconds:
+                self.auth_cache[user_id] = self.auth_cache.pop(user_id)
                 return is_auth
+            self.auth_cache.pop(user_id, None)
 
         try:
             authorized_user = await db.authorized_users_col.find_one({"user_id": user_id})
             is_auth = bool(authorized_user)
-            self.auth_cache[user_id] = (is_auth, current_time)
+            self._store_auth_cache(user_id, is_auth, current_time)
             return is_auth
         except Exception as e:
             logger.error(f"Database error checking authorized user {user_id}: {e}")
             return False
+
+    def _store_auth_cache(self, user_id: int, is_auth: bool, now: float) -> None:
+        self.auth_cache.pop(user_id, None)
+        if self.max_auth_cache_size <= 0:
+            return
+        if len(self.auth_cache) >= self.max_auth_cache_size:
+            cutoff = now - self.auth_cache_ttl_seconds
+            expired = [uid for uid, (_flag, ts) in self.auth_cache.items() if ts <= cutoff]
+            for uid in expired:
+                self.auth_cache.pop(uid, None)
+            while len(self.auth_cache) >= self.max_auth_cache_size:
+                self.auth_cache.pop(next(iter(self.auth_cache)))
+        self.auth_cache[user_id] = (is_auth, now)
 
     async def get_user_priority(self, user_id: int) -> str:
         if self.is_owner(user_id):
@@ -137,16 +155,19 @@ class RateLimiter:
             if len(self.global_requests) >= self.max_global_requests_per_minute:
                 return False
 
-        user_timestamps = self.user_requests.setdefault(user_id, deque())
-        while user_timestamps and user_timestamps[0] <= current_time - self.rate_limit_period_seconds:
-            user_timestamps.popleft()
-        if len(user_timestamps) >= self.max_requests_per_period:
-            return False
+        user_timestamps = self.user_requests.get(user_id)
+        if user_timestamps:
+            while user_timestamps and user_timestamps[0] <= current_time - self.rate_limit_period_seconds:
+                user_timestamps.popleft()
+            if not user_timestamps:
+                self.user_requests.pop(user_id, None)
+            elif len(user_timestamps) >= self.max_requests_per_period:
+                return False
 
         if record:
             if self.global_rate_limit_enabled:
                 self.global_requests.append(current_time)
-            user_timestamps.append(current_time)
+            self.user_requests.setdefault(user_id, deque()).append(current_time)
         return True
 
     async def _requeue_request(self, request_data: dict, queue_type: str):
@@ -160,7 +181,7 @@ class RateLimiter:
             self.request_event.set()
         logger.debug(f"Re-queued request for user {request_data['user_id']} to {queue_type} queue.")
 
-    async def add_to_queue(self, func: Callable, user_id: int, file_identifier: Optional[str] = None, *args, **kwargs):
+    async def add_to_queue(self, func: Callable, user_id: int, file_identifier: str | None = None, *args, **kwargs):
         if self.is_shutdown:
             raise RuntimeError("rate limiter is shut down")
         if not self.enabled:
@@ -198,7 +219,10 @@ class RateLimiter:
                 await self.request_event.wait()
 
                 async with self.request_lock:
-                    queue, queue_type = (self.priority_queue, "priority") if self.priority_queue else (self.request_queue, "regular")
+                    if self.priority_queue:
+                        queue, queue_type = self.priority_queue, "priority"
+                    else:
+                        queue, queue_type = self.request_queue, "regular"
                     if not queue:
                         self.request_event.clear()
                         continue
@@ -206,12 +230,11 @@ class RateLimiter:
 
                 user_id = request_data['user_id']
                 processed = False
-                if not self.is_owner(user_id):
-                    if not await self.check_limits(user_id, record=True):
-                        if not self._shutdown:
-                            await self._requeue_request(request_data, queue_type)
-                            await asyncio.sleep(0.5)
-                        continue
+                if not self.is_owner(user_id) and not await self.check_limits(user_id, record=True):
+                    if not self._shutdown:
+                        await self._requeue_request(request_data, queue_type)
+                        await asyncio.sleep(0.5)
+                    continue
 
                 logger.debug(f"Processing request for user {user_id} from {queue_type} queue.")
                 start_time = time.time()
@@ -278,7 +301,7 @@ class RateLimiter:
         user_priority = await self.get_user_priority(user_id)
         position = -1
         queue_to_search = self.priority_queue if user_priority == 'authorized' else self.request_queue
-        
+
         for idx, req in enumerate(queue_to_search):
             if req.get('user_id') == user_id:
                 position = idx + 1
@@ -297,7 +320,7 @@ class RateLimiter:
             'bypasses_rate_limit': user_priority == 'owner'
         }
 
-    def _get_base_processing_time(self, file_identifier: Optional[str]) -> float:
+    def _get_base_processing_time(self, file_identifier: str | None) -> float:
         if file_identifier and file_identifier in self.file_processing_times:
             file_times = self.file_processing_times[file_identifier]
             if file_times:
@@ -309,35 +332,53 @@ class RateLimiter:
         items_ahead = (pos_info['effective_position'] - 1) if pos_info['effective_position'] else 0
         return items_ahead * effective_processing_time
 
-    def _calculate_user_rate_limit_wait(self, user_id: int, future_time: float) -> float:
-        user_timestamps = self.user_requests.get(user_id, deque())
-        future_user_timestamps = deque(ts for ts in user_timestamps if ts > future_time - self.rate_limit_period_seconds)
-
-        if len(future_user_timestamps) >= self.max_requests_per_period:
-            reset_time = future_user_timestamps[0] + self.rate_limit_period_seconds
-            return max(0.0, reset_time - future_time)
+    @staticmethod
+    def _rate_limit_wait(timestamps: deque[float], limit: int, window: float, future_time: float) -> float:
+        cutoff = future_time - window
+        count = 0
+        oldest: float | None = None
+        for ts in timestamps:
+            if ts > cutoff:
+                if oldest is None:
+                    oldest = ts
+                count += 1
+        if oldest is not None and count >= limit:
+            return max(0.0, oldest + window - future_time)
         return 0.0
+
+    def _calculate_user_rate_limit_wait(self, user_id: int, future_time: float) -> float:
+        timestamps = self.user_requests.get(user_id)
+        if not timestamps:
+            return 0.0
+        return self._rate_limit_wait(
+            timestamps,
+            self.max_requests_per_period,
+            self.rate_limit_period_seconds,
+            future_time,
+        )
 
     def _calculate_global_rate_limit_wait(self, future_time: float) -> float:
         if not self.global_rate_limit_enabled:
             return 0.0
+        return self._rate_limit_wait(
+            self.global_requests,
+            self.max_global_requests_per_minute,
+            60,
+            future_time,
+        )
 
-        future_global_requests = deque(ts for ts in self.global_requests if ts > future_time - 60)
-        
-        if len(future_global_requests) >= self.max_global_requests_per_minute:
-            oldest_request_time = future_global_requests[0]
-            reset_time = oldest_request_time + 60
-            return max(0.0, reset_time - future_time)
-        return 0.0
-
-    async def estimate_wait_time(self, user_id: int, file_identifier: Optional[str] = None) -> float:
+    async def estimate_wait_time(self, user_id: int, file_identifier: str | None = None) -> float:
         if self.is_owner(user_id):
             return 0.0
 
         base_processing_time = self._get_base_processing_time(file_identifier)
-        min_time_per_request = self.rate_limit_period_seconds / self.max_requests_per_period if self.max_requests_per_period > 0 else 0
+        min_time_per_request = (
+            self.rate_limit_period_seconds / self.max_requests_per_period
+            if self.max_requests_per_period > 0
+            else 0
+        )
         effective_processing_time = max(base_processing_time, min_time_per_request)
-        
+
         if self.global_rate_limit_enabled and self.max_global_requests_per_minute > 0:
             min_time_per_global = 60 / self.max_global_requests_per_minute
             effective_processing_time = max(effective_processing_time, min_time_per_global)
@@ -360,7 +401,10 @@ async def request_executor():
 
 async def handle_rate_limited_request(bot: Client, message: Message, handler: Callable, *args, **kwargs):
     rl_user_id = kwargs.pop('rl_user_id', None)
-    user_id = rl_user_id if rl_user_id is not None else (message.from_user.id if message and message.from_user else None)
+    if rl_user_id is not None:
+        user_id = rl_user_id
+    else:
+        user_id = message.from_user.id if message and message.from_user else None
     if not isinstance(user_id, int):
         logger.error(f"Invalid user_id provided for rate limiting: {user_id}")
         return
@@ -414,7 +458,13 @@ async def handle_rate_limited_request(bot: Client, message: Message, handler: Ca
             await send_queue_full_message(bot, message, file_identifier)
 
 
-async def _send_notification(bot: Client, message: Message, template: str, file_identifier: Optional[str], **format_kwargs):
+async def _send_notification(
+    bot: Client,
+    message: Message,
+    template: str,
+    file_identifier: str | None,
+    **format_kwargs,
+):
     try:
         if message.from_user:
             user_id = message.from_user.id
@@ -444,7 +494,7 @@ async def _send_notification(bot: Client, message: Message, template: str, file_
     return None
 
 
-async def send_queue_notification(bot: Client, message: Message, is_priority: bool, file_identifier: Optional[str]):
+async def send_queue_notification(bot: Client, message: Message, is_priority: bool, file_identifier: str | None):
     if is_priority:
         template = MSG_RATE_LIMIT_QUEUE_PRIORITY
         params = {}
@@ -462,7 +512,7 @@ async def send_queue_notification(bot: Client, message: Message, is_priority: bo
     return await _send_notification(bot, message, template, file_identifier, **params)
 
 
-async def send_queue_full_message(bot: Client, message: Message, file_identifier: Optional[str]):
+async def send_queue_full_message(bot: Client, message: Message, file_identifier: str | None):
     user_id = message.from_user.id if message.from_user else "channel"
     logger.debug(f"Sending queue full message to user {user_id}")
     await _send_notification(bot, message, MSG_RATE_LIMIT_QUEUE_FULL, file_identifier)

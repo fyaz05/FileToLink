@@ -1,9 +1,17 @@
 """Live Telegram/Mongo checks returning (status, text)."""
 
 import asyncio
-from typing import List, Optional, Sequence, Tuple
+from collections.abc import Sequence
 
 import aiohttp
+from pymongo.errors import (
+    AutoReconnect,
+    ConfigurationError,
+    ConnectionFailure,
+    OperationFailure,
+    ServerSelectionTimeoutError,
+)
+from pyrogram.enums import ChatMemberStatus
 from pyrogram.errors import (
     BadRequest,
     ChatAdminRequired,
@@ -17,16 +25,8 @@ from pyrogram.errors import (
     Unauthorized,
     UserNotParticipant,
 )
-from pyrogram.enums import ChatMemberStatus
-from pymongo.errors import (
-    AutoReconnect,
-    ConfigurationError,
-    ConnectionFailure,
-    OperationFailure,
-    ServerSelectionTimeoutError,
-)
 
-from Thunder.utils.config_values import HEADER, FOOTER
+from Thunder.utils.config_values import FOOTER, HEADER
 from Thunder.utils.flood_wait import flood_wait_seconds
 from Thunder.utils.logger import logger
 from Thunder.utils.messages import (
@@ -67,7 +67,6 @@ from Thunder.utils.messages import (
     MSG_PREFLIGHT_URL_UNREACHABLE,
 )
 
-
 OK = "ok"
 WARN = "warn"
 FAIL = "fail"
@@ -76,7 +75,7 @@ FAIL = "fail"
 # ServerSelectionTimeoutError is raised instead of our bare wait_for timeout.
 CHECK_TIMEOUT_SECONDS = 12
 
-Result = Tuple[str, str]
+Result = tuple[str, str]
 
 
 class InconclusiveProbe(Exception):
@@ -87,11 +86,11 @@ class Report:
     """Ordered results plus the rendering the operator sees."""
 
     def __init__(self):
-        self.results: List[Result] = []
+        self.results: list[Result] = []
         # Cache status buckets for render().
-        self._failures: List[Result] = []
-        self._warnings: List[Result] = []
-        self._passed: List[Result] = []
+        self._failures: list[Result] = []
+        self._warnings: list[Result] = []
+        self._passed: list[Result] = []
 
     def add(self, status: str, text: str) -> None:
         result = (status, text)
@@ -112,15 +111,15 @@ class Report:
             self._passed.append(result)
 
     @property
-    def failures(self) -> List[Result]:
+    def failures(self) -> list[Result]:
         return list(self._failures)
 
     @property
-    def warnings(self) -> List[Result]:
+    def warnings(self) -> list[Result]:
         return list(self._warnings)
 
     @property
-    def passed(self) -> List[Result]:
+    def passed(self) -> list[Result]:
         return list(self._passed)
 
     def render(self, *, verbose: bool = False, corrections: Sequence[str] = (),
@@ -135,13 +134,12 @@ class Report:
         for _status, text in problems:
             problem_lines = text.splitlines()
             if len(problem_lines) > 5:
-                problem_lines = problem_lines[:4] + ["…"]
+                problem_lines = [*problem_lines[:4], "…"]
             lines.append("")
-            for line in problem_lines:
-                lines.append(f"   {line}")
+            lines.extend(f"   {line}" for line in problem_lines)
 
         if verbose:
-            for status, text in self.passed:
+            for _status, text in self.passed:
                 lines.append(f"   ✓ {text}")
 
         lines.append("")
@@ -174,7 +172,7 @@ def _describe(exc: BaseException, subject: str = "the database") -> str:
         return f"Telegram asked this account to wait {flood_wait_seconds(exc)} seconds"
     if isinstance(exc, ServerSelectionTimeoutError):
         return "the database did not answer in time"
-    if isinstance(exc, asyncio.TimeoutError):
+    if isinstance(exc, TimeoutError):
         # wait_for can still win the race if pymongo's own timeout is raised
         # later than ours; describe it the same way, not as a class name.
         return f"{subject} did not answer in time"
@@ -197,7 +195,7 @@ def is_transient(exc: BaseException) -> bool:
     """Whether a failed live check should warn instead of stopping startup."""
     # asyncio.TimeoutError is TimeoutError, a subclass of OSError.
     return isinstance(exc, (Flood, AutoReconnect, ConnectionFailure, InternalServerError,
-                            aiohttp.ClientError, OSError)) or isinstance(exc, ServerSelectionTimeoutError)
+                            aiohttp.ClientError, OSError, ServerSelectionTimeoutError))
 
 
 async def _timed(coro, seconds: int = CHECK_TIMEOUT_SECONDS):
@@ -210,7 +208,7 @@ def token_rejected_message(key: str) -> str:
     return MSG_PREFLIGHT_TOKEN_REJECTED.format(key=key)
 
 
-async def check_bot_token(client) -> List[Result]:
+async def check_bot_token(client) -> list[Result]:
     try:
         me = await _timed(client.get_me())
     except FloodWait as e:
@@ -231,9 +229,9 @@ async def check_bot_token(client) -> List[Result]:
     return [(OK, f"BOT_TOKEN verified with Telegram as {name}")]
 
 
-async def check_storage_channel(client, channel_id: int, sample_message_id: Optional[int] = None) -> List[Result]:
+async def check_storage_channel(client, channel_id: int, sample_message_id: int | None = None) -> list[Result]:
     """Membership, posting right and read access, in dependency order."""
-    results: List[Result] = []
+    results: list[Result] = []
     try:
         member = await _timed(client.get_chat_member(channel_id, "me"))
     except UserNotParticipant:
@@ -290,7 +288,7 @@ async def check_storage_channel(client, channel_id: int, sample_message_id: Opti
     return results
 
 
-async def check_owner(client, owner_id: int) -> List[Result]:
+async def check_owner(client, owner_id: int) -> list[Result]:
     if not owner_id:
         return [(WARN, MSG_PREFLIGHT_OWNER_UNSET)]
     try:
@@ -305,7 +303,7 @@ async def check_owner(client, owner_id: int) -> List[Result]:
     return [(OK, f"OWNER_ID {owner_id} verified")]
 
 
-async def check_force_channel(client, channel_id: int) -> List[Result]:
+async def check_force_channel(client, channel_id: int) -> list[Result]:
     try:
         await _timed(client.get_chat(channel_id))
     except Exception as e:
@@ -325,7 +323,7 @@ async def check_force_channel(client, channel_id: int) -> List[Result]:
 
 
 async def storage_channel_problem(client, channel_id: int,
-                                 sample_message_id: Optional[int] = None) -> Optional[str]:
+                                 sample_message_id: int | None = None) -> str | None:
     """Return a definite result; raise when the probe is inconclusive."""
     results = await check_storage_channel(client, channel_id, sample_message_id)
     if any(status == FAIL for status, _text in results):
@@ -335,7 +333,7 @@ async def storage_channel_problem(client, channel_id: int,
     raise InconclusiveProbe
 
 
-async def probe_storage_channel(client, database, channel_id: int) -> Optional[str]:
+async def probe_storage_channel(client, database, channel_id: int) -> str | None:
     """Probe channel access with a stored sample message."""
     message_id = await sample_message_id(database)
     return await storage_channel_problem(client, channel_id, message_id)
@@ -419,7 +417,7 @@ async def _is_broadcast_target(client, member, channel_id: int) -> bool:
     return _is_broadcast_chat(chat)
 
 
-def token_bot_id(token: str) -> Optional[int]:
+def token_bot_id(token: str) -> int | None:
     """Read the bot ID prefix to detect mismatched tokens before channel checks."""
     prefix, separator, _secret = (token or "").partition(":")
     if not separator or not prefix.strip().isdigit():
@@ -427,7 +425,7 @@ def token_bot_id(token: str) -> Optional[int]:
     return int(prefix)
 
 
-async def sample_message_id(database) -> Optional[int]:
+async def sample_message_id(database) -> int | None:
     """Return a stored message ID for the read probe, or None."""
     try:
         record = await asyncio.wait_for(
@@ -443,13 +441,13 @@ async def sample_message_id(database) -> Optional[int]:
         return None
 
 
-async def _can_read_history(client, channel_id: int, message_id: Optional[int] = None) -> None:
+async def _can_read_history(client, channel_id: int, message_id: int | None = None) -> None:
     """Read one message; bots cannot use GetHistory."""
     await client.get_messages(channel_id, message_id or 1)
 
 
 async def check_secondary_client(client, key: str, channel_id: int,
-                                 expected_bot_id: Optional[int] = None) -> List[Result]:
+                                 expected_bot_id: int | None = None) -> list[Result]:
     """Check a serving secondary client, including its token-prefix bot ID."""
     try:
         me = await _timed(client.get_me())
@@ -506,7 +504,7 @@ async def check_secondary_client(client, key: str, channel_id: int,
 
 # -- database -------------------------------------------------------------------
 
-async def check_database(database) -> List[Result]:
+async def check_database(database) -> list[Result]:
     try:
         await _timed(database.ping())
     except ServerSelectionTimeoutError as e:
@@ -536,7 +534,7 @@ async def check_database(database) -> List[Result]:
 
 # -- optional features ----------------------------------------------------------
 
-async def check_shortener(enabled: bool, site: str, key: str) -> List[Result]:
+async def check_shortener(enabled: bool, site: str, key: str) -> list[Result]:
     if not enabled:
         return []
     if not (site and key):
@@ -554,7 +552,7 @@ async def check_shortener(enabled: bool, site: str, key: str) -> List[Result]:
     return [(OK, f"URL shortener {site} working")]
 
 
-async def check_public_url(url: str, expected_username: Optional[str] = None) -> List[Result]:
+async def check_public_url(url: str, expected_username: str | None = None) -> list[Result]:
     """Distinguish unreachable, non-JSON, and foreign /status replies."""
     target = url.rstrip("/") + "/status"
     try:

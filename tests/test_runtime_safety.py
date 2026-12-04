@@ -186,13 +186,15 @@ def test_install_requirements_falls_back_from_pip_to_uv(tmp_path, monkeypatch):
     monkeypatch.setattr(module, "srun", fake_run)
     assert module._install_requirements() == (True, True)
     assert len(commands) == 2
-    assert commands[1][0] == "uv" and "--python" in commands[1]
+    assert commands[1][0] == "uv"
+    assert "--python" in commands[1]
 
 
 def _sandbox_skip(module_name="update_helpers"):
     path = REPO / "tests" / f"{module_name}.py"
     spec = importlib.util.spec_from_file_location(f"_sandbox_skip_{module_name}", path)
-    assert spec is not None and spec.loader is not None
+    assert spec is not None
+    assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module.SKIP
@@ -350,7 +352,7 @@ def test_private_fallback_dir_creates_target_and_rejects_file_parent(tmp_path, m
 
     not_a_dir = tmp_path / "file_parent"
     not_a_dir.write_text("x", encoding="utf-8")
-    with pytest.raises(OSError):
+    with pytest.raises(OSError, match="not a directory"):
         bot._private_fallback_dir(not_a_dir / "sessions")
 
 
@@ -441,7 +443,7 @@ def test_docker_entrypoint_forwards_zero_args_flags_and_replacement_commands(tmp
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="thunder.sh requires bash")
-@pytest.mark.parametrize("self_update,has_checkout,expect_update", [
+@pytest.mark.parametrize(("self_update", "has_checkout", "expect_update"), [
     (None, True, True),
     ("1", True, True),
     ("true", True, True),
@@ -548,7 +550,7 @@ async def test_restart_bot_execs_resolved_script_and_preserves_flags(monkeypatch
 
 
 @pytest.mark.parametrize(
-    "args,is_long",
+    ("args", "is_long"),
     [
         (["echo", "<hi>"], False),
         (["<" * 600, "echo"], True),
@@ -556,6 +558,7 @@ async def test_restart_bot_execs_resolved_script_and_preserves_flags(monkeypatch
 )
 async def test_shell_command_large_output_attaches_document_without_keyerror(monkeypatch, args, is_long):
     from pyrogram.enums import ParseMode
+
     from Thunder.bot.plugins import admin
 
     sent = []
@@ -644,7 +647,7 @@ print("SIGTERM_OK")
     assert "SIGTERM_OK" in result.stdout
 
 
-@pytest.mark.parametrize("dyno,expected_budget", [("web.1", 25), (None, 120)])
+@pytest.mark.parametrize(("dyno", "expected_budget"), [("web.1", 25), (None, 120)])
 def test_cleanup_budget_scales_with_host(tmp_path, dyno, expected_budget):
     pytest.importorskip("pyrogram")
     pytest.importorskip("warpcrypto")
@@ -658,11 +661,14 @@ def test_cleanup_budget_scales_with_host(tmp_path, dyno, expected_budget):
     assert result.returncode == 0, result.stderr[-500:]
     budget, drain, web = (int(value) for value in result.stdout.split())
     assert budget == expected_budget
-    assert 0 < drain < budget and 0 < web < budget
+    assert 0 < drain < budget
+    assert 0 < web < budget
     if dyno:
-        assert drain < 25 and web < 25
+        assert drain < 25
+        assert web < 25
     else:
-        assert drain == 25 and web == 25
+        assert drain == 25
+        assert web == 25
 
 
 def test_cleanup_services_respects_global_deadline(tmp_path):
@@ -758,4 +764,130 @@ def test_update_validation_imports_the_startup_chain_even_with_bad_host_env(monk
     env = kwargs.get("env") or {}
     for needed in ("API_ID", "API_HASH", "BOT_TOKEN", "BIN_CHANNEL", "DATABASE_URL"):
         assert env.get(needed)
-    assert "PORT" not in env and "FQDN" not in env
+    assert "PORT" not in env
+    assert "FQDN" not in env
+
+
+async def test_send_logs_reports_missing_empty_and_present_files(tmp_path, monkeypatch):
+    from Thunder.bot.plugins import admin
+    from Thunder.utils.messages import MSG_ERROR_GENERIC, MSG_LOG_FILE_CAPTION, MSG_LOG_FILE_EMPTY, MSG_LOG_FILE_MISSING
+
+    missing = tmp_path / "missing.txt"
+    replies = []
+    documents = []
+
+    async def fake_reply(_message, *, text):
+        replies.append(text)
+
+    class FakeLogMsg:
+        async def reply_document(self, doc, caption=None):
+            documents.append((doc, caption))
+
+    monkeypatch.setattr(admin, "reply", fake_reply)
+    monkeypatch.setattr(admin, "LOG_FILE", str(missing))
+
+    await admin.send_logs(None, FakeLogMsg())
+    assert replies == [MSG_LOG_FILE_MISSING]
+    assert documents == []
+
+    log_dir = tmp_path / "dir.txt"
+    log_dir.mkdir()
+    monkeypatch.setattr(admin, "LOG_FILE", str(log_dir))
+    await admin.send_logs(None, FakeLogMsg())
+    assert replies == [MSG_LOG_FILE_MISSING, MSG_LOG_FILE_MISSING]
+    assert documents == []
+
+    with monkeypatch.context() as m:
+        m.setattr(admin.os, "stat", lambda _path: (_ for _ in ()).throw(PermissionError("denied")))
+        await admin.send_logs(None, FakeLogMsg())
+    assert replies == [MSG_LOG_FILE_MISSING, MSG_LOG_FILE_MISSING, MSG_ERROR_GENERIC]
+    assert documents == []
+
+    empty = tmp_path / "empty.txt"
+    empty.write_text("", encoding="utf-8")
+    monkeypatch.setattr(admin, "LOG_FILE", str(empty))
+    await admin.send_logs(None, FakeLogMsg())
+    assert replies[-1] == MSG_LOG_FILE_EMPTY
+    assert documents == []
+
+    nonempty = tmp_path / "bot.txt"
+    nonempty.write_text("line\n", encoding="utf-8")
+    monkeypatch.setattr(admin, "LOG_FILE", str(nonempty))
+    await admin.send_logs(None, FakeLogMsg())
+    assert documents == [(str(nonempty), MSG_LOG_FILE_CAPTION)]
+
+
+async def test_restart_bot_skips_listener_restart_when_already_running(monkeypatch):
+    from Thunder.bot.plugins import admin
+    from Thunder.utils.messages import MSG_ERROR_GENERIC
+
+    replies = []
+    start_calls = []
+
+    async def fake_reply(_message, *, text):
+        replies.append(text)
+        return SimpleNamespace(id=1)
+
+    async def fake_add_restart(_msg_id, _chat_id):
+        return None
+
+    class RunningListener:
+        _thread = object()
+
+        def start(self):
+            start_calls.append(1)
+
+    monkeypatch.setattr(admin, "reply", fake_reply)
+    monkeypatch.setattr(admin.db, "add_restart_message", fake_add_restart)
+    monkeypatch.setattr(admin, "listener", RunningListener())
+    monkeypatch.setattr(admin, "_exec_restart", lambda: (_ for _ in ()).throw(OSError("chdir failed")))
+
+    await admin.restart_bot(None, SimpleNamespace(chat=SimpleNamespace(id=999)))
+    assert start_calls == []
+    assert replies[-1] == MSG_ERROR_GENERIC
+
+
+async def test_show_stats_batches_psutil_in_one_thread_call(monkeypatch):
+    from Thunder.bot.plugins import admin
+
+    thread_calls = []
+    replies = []
+
+    async def spy_to_thread(func, *args, **kwargs):
+        thread_calls.append(func.__name__)
+        return func(*args, **kwargs)
+
+    async def fake_reply(_message, *, text, **_kwargs):
+        replies.append(text)
+
+    monkeypatch.setattr(admin.asyncio, "to_thread", spy_to_thread)
+    monkeypatch.setattr(admin, "reply", fake_reply)
+    monkeypatch.setattr(admin.psutil, "boot_time", lambda: 100.0)
+    monkeypatch.setattr(admin.psutil, "net_io_counters", lambda: SimpleNamespace(bytes_sent=10, bytes_recv=20))
+    monkeypatch.setattr(admin.psutil, "cpu_percent", lambda interval=None: 12.5)
+    monkeypatch.setattr(admin.psutil, "cpu_count", lambda logical=True: 4)
+    monkeypatch.setattr(admin.psutil, "cpu_freq", lambda: SimpleNamespace(current=2400.0))
+    monkeypatch.setattr(admin.psutil, "virtual_memory", lambda: SimpleNamespace(total=100, used=40, free=60))
+    monkeypatch.setattr(
+        admin.psutil,
+        "disk_usage",
+        lambda _path: SimpleNamespace(percent=50.0, total=200, used=100, free=100),
+    )
+
+    await admin.show_stats(None, object())
+    assert thread_calls == ["_collect_system_stats"]
+    assert len(replies) == 1
+
+
+def test_exec_restart_restores_cwd_when_execv_raises(monkeypatch):
+    from Thunder.bot.plugins import admin
+
+    chdirs = []
+    monkeypatch.setattr(admin, "_flush_for_exec", lambda: None)
+    monkeypatch.setattr(admin.os, "getcwd", lambda: "/original/cwd")
+    monkeypatch.setattr(admin.os, "chdir", lambda path: chdirs.append(str(path)))
+    monkeypatch.setattr(admin.os, "execv", lambda _exe, _argv: (_ for _ in ()).throw(OSError("exec failed")))
+
+    with pytest.raises(OSError, match="exec failed"):
+        admin._exec_restart()
+    assert chdirs[-1] == "/original/cwd"

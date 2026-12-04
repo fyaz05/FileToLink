@@ -4,20 +4,22 @@ Issues, validates and expires access tokens, and tracks the separate list of
 permanently authorized users.
 """
 
-import secrets
-from datetime import datetime, timedelta, timezone
-from typing import Optional, Dict, Any, List
 import asyncio
 import random
+import secrets
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
 import pyrogram.errors
+
 from Thunder.utils.database import db
-from Thunder.vars import Var
 from Thunder.utils.logger import logger
+from Thunder.vars import Var
 
 
 def _utcnow() -> datetime:
     """Naive UTC timestamp, matching the values already stored in MongoDB."""
-    return datetime.now(timezone.utc).replace(tzinfo=None)
+    return datetime.now(UTC).replace(tzinfo=None)
 
 async def check(user_id: int) -> bool:
     try:
@@ -81,10 +83,17 @@ async def generate(user_id: int) -> str:
             except Exception as e:
                 if attempt < max_retries - 1:
                     delay = base_delay * (2 ** attempt) + random.uniform(0, 0.1)
-                    logger.warning(f"Database error (attempt {attempt+1}/{max_retries}) while saving new token: {e}. Retrying in {delay:.2f} seconds.", exc_info=True)
+                    logger.warning(
+                        f"Database error (attempt {attempt + 1}/{max_retries}) "
+                        f"while saving new token: {e}. Retrying in {delay:.2f} seconds.",
+                        exc_info=True,
+                    )
                     await asyncio.sleep(delay)
                 else:
-                    logger.error(f"Failed to generate and save new token for user {user_id} after {max_retries} attempts: {e}", exc_info=True)
+                    logger.error(
+                        f"Failed to generate and save new token for user {user_id} after {max_retries} attempts: {e}",
+                        exc_info=True,
+                    )
                     raise
         return ""
     except Exception as e:
@@ -127,14 +136,14 @@ async def deauthorize(user_id: int) -> bool:
         logger.error(f"Error in deauthorize for user {user_id}: {e}", exc_info=True)
         raise
 
-async def get_user(user_id: int) -> Optional[Dict[str, Any]]:
+async def get_user(user_id: int) -> dict[str, Any] | None:
     try:
         return await db.token_col.find_one({"user_id": user_id})
     except Exception as e:
         logger.error(f"Error in get_user for user {user_id}: {e}", exc_info=True)
         return None
 
-async def list_allowed() -> List[Dict[str, Any]]:
+async def list_allowed() -> list[dict[str, Any]]:
     try:
         cursor = db.authorized_users_col.find(
             {},
@@ -145,7 +154,7 @@ async def list_allowed() -> List[Dict[str, Any]]:
         logger.error(f"Error in list_allowed: {e}", exc_info=True)
         return []
 
-async def list_tokens() -> List[Dict[str, Any]]:
+async def list_tokens() -> list[dict[str, Any]]:
     try:
         current_time = _utcnow()
         cursor = db.token_col.find(

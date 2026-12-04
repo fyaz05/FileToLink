@@ -4,10 +4,13 @@ import asyncio
 import html
 import os
 import shutil
+import stat
 import sys
 import time
+from functools import partial
 from io import BytesIO
 from pathlib import Path
+from typing import Any
 
 import psutil
 from pyrogram import filters
@@ -25,25 +28,56 @@ from Thunder.utils.flood_wait import with_flood_retry
 from Thunder.utils.human_readable import humanbytes
 from Thunder.utils.logger import LOG_FILE, listener, logger
 from Thunder.utils.messages import (
-    MSG_ADMIN_AUTH_LIST_HEADER, MSG_ADMIN_NO_BAN_REASON,
-    MSG_ADMIN_USER_BANNED, MSG_ADMIN_USER_UNBANNED, MSG_AUTHORIZE_FAILED,
-    MSG_AUTHORIZE_SUCCESS, MSG_AUTHORIZE_USAGE, MSG_AUTH_USER_INFO,
-    MSG_BAN_REASON_SUFFIX, MSG_BAN_USAGE, MSG_BROADCAST_USAGE,
-    MSG_BUTTON_CLOSE, MSG_CANNOT_BAN_OWNER, MSG_CHANNEL_BANNED,
-    MSG_CHANNEL_BANNED_REASON_SUFFIX, MSG_CHANNEL_NOT_BANNED,
-    MSG_CHANNEL_UNBANNED, MSG_DB_ERROR, MSG_DB_STATS,
-    MSG_DEAUTHORIZE_FAILED, MSG_DEAUTHORIZE_SUCCESS,
-    MSG_DEAUTHORIZE_USAGE, MSG_DOCTOR_FAILED, MSG_DOCTOR_RUNNING,
-    MSG_ERROR_GENERIC, MSG_INVALID_BROADCAST_CMD,
-    MSG_INVALID_USER_ID, MSG_LOG_FILE_CAPTION, MSG_LOG_FILE_EMPTY,
-    MSG_LOG_FILE_MISSING, MSG_NO_AUTH_USERS, MSG_RESTARTING, MSG_SHELL_ERROR,
-    MSG_SHELL_EXECUTING, MSG_SHELL_NO_OUTPUT, MSG_SHELL_OUTPUT,
-    MSG_SHELL_OUTPUT_STDERR, MSG_SHELL_OUTPUT_STDOUT, MSG_SHELL_USAGE,
-    MSG_SPEEDTEST_ERROR, MSG_SPEEDTEST_INIT, MSG_SPEEDTEST_RESULT,
-    MSG_STATUS_ERROR, MSG_SYSTEM_STATS, MSG_SYSTEM_STATUS,
-    MSG_UNBAN_USAGE, MSG_USER_BANNED_NOTIFICATION,
-    MSG_USER_NOT_IN_BAN_LIST, MSG_USER_UNBANNED_NOTIFICATION,
-    MSG_WORKLOAD_ITEM
+    MSG_ADMIN_AUTH_LIST_HEADER,
+    MSG_ADMIN_NO_BAN_REASON,
+    MSG_ADMIN_USER_BANNED,
+    MSG_ADMIN_USER_UNBANNED,
+    MSG_AUTH_USER_INFO,
+    MSG_AUTHORIZE_FAILED,
+    MSG_AUTHORIZE_SUCCESS,
+    MSG_AUTHORIZE_USAGE,
+    MSG_BAN_REASON_SUFFIX,
+    MSG_BAN_USAGE,
+    MSG_BROADCAST_USAGE,
+    MSG_BUTTON_CLOSE,
+    MSG_CANNOT_BAN_OWNER,
+    MSG_CHANNEL_BANNED,
+    MSG_CHANNEL_BANNED_REASON_SUFFIX,
+    MSG_CHANNEL_NOT_BANNED,
+    MSG_CHANNEL_UNBANNED,
+    MSG_DB_ERROR,
+    MSG_DB_STATS,
+    MSG_DEAUTHORIZE_FAILED,
+    MSG_DEAUTHORIZE_SUCCESS,
+    MSG_DEAUTHORIZE_USAGE,
+    MSG_DOCTOR_FAILED,
+    MSG_DOCTOR_RUNNING,
+    MSG_ERROR_GENERIC,
+    MSG_INVALID_BROADCAST_CMD,
+    MSG_INVALID_USER_ID,
+    MSG_LOG_FILE_CAPTION,
+    MSG_LOG_FILE_EMPTY,
+    MSG_LOG_FILE_MISSING,
+    MSG_NO_AUTH_USERS,
+    MSG_RESTARTING,
+    MSG_SHELL_ERROR,
+    MSG_SHELL_EXECUTING,
+    MSG_SHELL_NO_OUTPUT,
+    MSG_SHELL_OUTPUT,
+    MSG_SHELL_OUTPUT_STDERR,
+    MSG_SHELL_OUTPUT_STDOUT,
+    MSG_SHELL_USAGE,
+    MSG_SPEEDTEST_ERROR,
+    MSG_SPEEDTEST_INIT,
+    MSG_SPEEDTEST_RESULT,
+    MSG_STATUS_ERROR,
+    MSG_SYSTEM_STATS,
+    MSG_SYSTEM_STATUS,
+    MSG_UNBAN_USAGE,
+    MSG_USER_BANNED_NOTIFICATION,
+    MSG_USER_NOT_IN_BAN_LIST,
+    MSG_USER_UNBANNED_NOTIFICATION,
+    MSG_WORKLOAD_ITEM,
 )
 from Thunder.utils.time_format import get_readable_time
 from Thunder.utils.tokens import authorize, deauthorize, list_allowed
@@ -129,15 +163,10 @@ async def _deliver_doctor_report(status_msg, message, rendered: str) -> None:
     """Deliver every chunk, falling back to a reply if the status edit fails."""
     for index, chunk in enumerate(_chunk_telegram_text(rendered)):
         text = f"<pre>{html.escape(chunk)}</pre>"
-
-        async def send():
-            if index == 0:
-                await status_msg.edit_text(text, parse_mode=ParseMode.HTML)
-            else:
-                await message.reply_text(text, parse_mode=ParseMode.HTML)
+        sender = status_msg.edit_text if index == 0 else message.reply_text
 
         try:
-            await _send_with_flood_retry(send)
+            await _send_with_flood_retry(partial(sender, text, parse_mode=ParseMode.HTML))
         except MessageNotModified:
             pass
         except Exception as exc:
@@ -145,7 +174,7 @@ async def _deliver_doctor_report(status_msg, message, rendered: str) -> None:
             if index == 0:
                 try:
                     await _send_with_flood_retry(
-                        lambda: message.reply_text(text, parse_mode=ParseMode.HTML)
+                        partial(message.reply_text, text, parse_mode=ParseMode.HTML)
                     )
                 except Exception:
                     pass
@@ -219,23 +248,36 @@ async def show_status(client: Client, message: Message):
         await reply(message, text=MSG_STATUS_ERROR)
 
 
+def _collect_system_stats() -> tuple[float, Any, float, int | None, Any, Any, Any]:
+    return (
+        psutil.boot_time(),
+        psutil.net_io_counters(),
+        psutil.cpu_percent(interval=0.5),
+        psutil.cpu_count(logical=False),
+        psutil.cpu_freq(),
+        psutil.virtual_memory(),
+        psutil.disk_usage("."),
+    )
+
+
 @StreamBot.on_message(filters.command("stats") & owner_filter)
 async def show_stats(client: Client, message: Message):
     try:
-        sys_uptime = await asyncio.to_thread(psutil.boot_time)
+        (
+            sys_uptime,
+            net_io_counters,
+            cpu_percent,
+            cpu_cores,
+            cpu_freq,
+            ram_info,
+            disk,
+        ) = await asyncio.to_thread(_collect_system_stats)
         sys_uptime_str = get_readable_time(int(time.time() - sys_uptime))
         bot_uptime_str = get_readable_time(int(time.time() - StartTime))
-        net_io_counters = await asyncio.to_thread(psutil.net_io_counters)
-        cpu_percent = await asyncio.to_thread(psutil.cpu_percent, interval=0.5)
-        cpu_cores = await asyncio.to_thread(psutil.cpu_count, logical=False)
-        cpu_freq = await asyncio.to_thread(psutil.cpu_freq)
         cpu_freq_ghz = f"{cpu_freq.current / 1000:.2f}" if cpu_freq else "N/A"
-        ram_info = await asyncio.to_thread(psutil.virtual_memory)
         ram_total = humanbytes(ram_info.total)
         ram_used = humanbytes(ram_info.used)
         ram_free = humanbytes(ram_info.free)
-
-        disk = await asyncio.to_thread(psutil.disk_usage, ".")
 
         stats_text_val = MSG_SYSTEM_STATS.format(
             sys_uptime=sys_uptime_str,
@@ -250,8 +292,8 @@ async def show_stats(client: Client, message: Message):
             total=humanbytes(disk.total),
             used=humanbytes(disk.used),
             free=humanbytes(disk.free),
-            upload=humanbytes(net_io_counters.bytes_sent),
-            download=humanbytes(net_io_counters.bytes_recv)
+            upload=humanbytes(net_io_counters.bytes_sent if net_io_counters else 0),
+            download=humanbytes(net_io_counters.bytes_recv if net_io_counters else 0)
         )
 
         await reply(message,
@@ -279,6 +321,46 @@ def _flush_for_exec() -> None:
                 pass
 
 
+def _exec_restart() -> None:
+    """Replace the running process via thunder.sh when available, else Python directly."""
+    # Prefer thunder.sh for updates; otherwise restart Python directly.
+    repo_dir = Path(__file__).resolve().parents[3]
+    script = repo_dir / "thunder.sh"
+    bash = shutil.which("bash")
+    extra_args = sys.argv[1:]
+    try:
+        previous_cwd: str | None = os.getcwd()
+    except OSError:
+        previous_cwd = None
+    os.chdir(repo_dir)
+    try:
+        # Flush only once exec is imminent: a failed exec must leave logging on.
+        if os.name != "nt" and bash and script.is_file():
+            _flush_for_exec()
+            os.execv(bash, ["bash", str(script), *extra_args])
+        _flush_for_exec()
+        os.execv(sys.executable, [sys.executable, "-m", "Thunder", *extra_args])
+    except OSError:
+        if previous_cwd is not None:
+            try:
+                os.chdir(previous_cwd)
+            except OSError:
+                pass
+        raise
+
+
+def _log_file_state() -> str | None:
+    try:
+        st = os.stat(LOG_FILE)
+    except (FileNotFoundError, NotADirectoryError):
+        return MSG_LOG_FILE_MISSING
+    if not stat.S_ISREG(st.st_mode):
+        return MSG_LOG_FILE_MISSING
+    if st.st_size == 0:
+        return MSG_LOG_FILE_EMPTY
+    return None
+
+
 @StreamBot.on_message(filters.command("restart") & owner_filter)
 async def restart_bot(client: Client, message: Message):
     chat = message.chat
@@ -288,35 +370,23 @@ async def restart_bot(client: Client, message: Message):
     msg = await reply(message, text=MSG_RESTARTING)
     await db.add_restart_message(msg.id, chat.id)
 
-    # Prefer thunder.sh for updates; otherwise restart Python directly.
-    repo_dir = Path(__file__).resolve().parents[3]
-    script = repo_dir / "thunder.sh"
-    bash = shutil.which("bash")
-    extra_args = sys.argv[1:]
-    os.chdir(repo_dir)
     try:
-        # Flush only once exec is imminent: a failed exec must leave logging on.
-        if os.name != "nt" and bash and script.is_file():
-            _flush_for_exec()
-            os.execv(bash, ["bash", str(script), *extra_args])
-        _flush_for_exec()
-        os.execv(sys.executable, [sys.executable, "-m", "Thunder", *extra_args])
+        _exec_restart()
     except OSError as e:
-        listener.start()
+        if getattr(listener, "_thread", None) is None:
+            listener.start()
         logger.error(f"Could not restart the bot: {e}", exc_info=True)
         await reply(message, text=MSG_ERROR_GENERIC)
 
 
 @StreamBot.on_message(filters.command("log") & owner_filter)
 async def send_logs(client: Client, message: Message):
-    if not os.path.exists(LOG_FILE):
-        await reply(message, text=MSG_LOG_FILE_MISSING)
-        return
-    if os.path.getsize(LOG_FILE) == 0:
-        await reply(message, text=MSG_LOG_FILE_EMPTY)
-        return
-
     try:
+        problem = await asyncio.to_thread(_log_file_state)
+        if problem is not None:
+            await reply(message, text=problem)
+            return
+
         await _send_with_flood_retry(
             lambda: message.reply_document(LOG_FILE, caption=MSG_LOG_FILE_CAPTION)
         )
