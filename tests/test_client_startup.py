@@ -92,7 +92,8 @@ async def test_a_transient_start_error_stays_a_warning(monkeypatch):
     report = install(monkeypatch, ThrottledClient, {1: ("MULTI_TOKEN1", "123456:ok")})
     await clients_module.initialize_clients(report)
     assert not report.failures
-    assert any(status == WARN for status, _text in report.warnings)
+    assert any(status == WARN and "OSError: network unreachable" in text
+               for status, text in report.warnings)
 
 
 async def test_a_started_secondary_is_kept(monkeypatch):

@@ -224,7 +224,8 @@ async def initialize_clients(report=None):
                 if isinstance(error, Unauthorized):
                     report.add(FAIL, token_rejected_message(key))
                 else:
-                    report.add(WARN, MSG_SECONDARY_CLIENT_START_FAILED.format(key=key))
+                    reason = f"{type(error).__name__}: {error}".splitlines()[0]
+                    report.add(WARN, MSG_SECONDARY_CLIENT_START_FAILED.format(key=key, reason=reason))
                 continue
             to_check.append((client_id, key, token, clients_by_id[client_id]))
 
