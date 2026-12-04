@@ -174,22 +174,8 @@ async def initialize_clients(report=None):
     pending = [(client_id, token) for client_id, (_key, token) in tokens.items() if token]
     started: list[tuple[int, Client | None, Exception | None]] = []
     if pending:
-        concurrency = min(Var.CLIENT_START_CONCURRENCY, len(pending))
-        semaphore = asyncio.Semaphore(concurrency)
-        remaining = len(pending)
-
-        async def start_limited(client_id: int, token: str):
-            nonlocal remaining
-            async with semaphore:
-                remaining -= 1
-                result = await start_client(client_id, token)
-                # Pace only while unstarted clients remain queued.
-                if remaining > 0:
-                    await asyncio.sleep(1)
-                return result
-
         start_outcomes = await asyncio.gather(
-            *(start_limited(client_id, token) for client_id, token in pending),
+            *(start_client(client_id, token) for client_id, token in pending),
             return_exceptions=True,
         )
         cancelled_start: BaseException | None = None

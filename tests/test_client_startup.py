@@ -363,7 +363,7 @@ async def test_primary_workload_is_preserved_during_secondary_init(monkeypatch):
     assert clients_module.work_loads[1] == 0
 
 
-async def test_secondary_starts_run_concurrently_up_to_the_configured_limit(monkeypatch):
+async def test_secondary_starts_run_concurrently(monkeypatch):
     real_sleep = asyncio.sleep
     state = {"active": 0, "peak": 0}
     sleeps = []
@@ -383,18 +383,10 @@ async def test_secondary_starts_run_concurrently_up_to_the_configured_limit(monk
     install(monkeypatch, CountingClient, tokens)
     monkeypatch.setattr(asyncio, "sleep", yielding_sleep)
 
-    monkeypatch.setattr(clients_module.Var, "CLIENT_START_CONCURRENCY", 1)
     await clients_module.initialize_clients(preflight.Report())
-    assert state["peak"] == 1, "the default must keep starts serialized"
-    assert len(sleeps) == 5, "no trailing sleep after the last client"
-
-    state.update(active=0, peak=0)
-    sleeps.clear()
-    monkeypatch.setattr(clients_module.Var, "CLIENT_START_CONCURRENCY", 3)
-    await clients_module.initialize_clients(preflight.Report())
-    assert state["peak"] == 3, state["peak"]
+    assert state["peak"] == len(tokens), "all secondary starts must overlap"
+    assert sleeps == [], "concurrent starts need no pacing sleeps"
     assert sorted(clients_module.multi_clients) == [0, 1, 2, 3, 4, 5, 6]
-    assert len(sleeps) <= 3, "final concurrent wave must not sleep once no clients remain"
 
 
 async def test_cancelled_and_failed_secondary_start_closes_open_storage(monkeypatch):

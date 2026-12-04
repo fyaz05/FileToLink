@@ -133,7 +133,6 @@ base64-encoded `config.env` via `CONFIG_ENV_B64` (direct env vars still win).
 | Variable | Description | Default |
 | :--- | :--- | :--- |
 | `MULTI_TOKEN1` | Additional bot token 1 (use MULTI_TOKEN1, MULTI_TOKEN2, etc.) | *(empty)* |
-| `CLIENT_START_CONCURRENCY` | Secondary clients started at once (1 = one at a time, safest for flood limits) | `1` |
 | `FORCE_CHANNEL_ID` | Required channel join | *(empty)* |
 | `MAX_BATCH_FILES` | Maximum files in batch processing | `50` |
 | `CHANNEL` | Allow processing messages from channels | `False` |
