@@ -1,10 +1,13 @@
 """The live checks, against fake clients built from real ``pyrogram.types``."""
 import asyncio
+from typing import cast
 
 import pytest
 from pyrogram.enums import ChatMemberStatus
 from pyrogram.errors import ChatAdminRequired, FloodWait, PeerIdInvalid, UserNotParticipant
-from pyrogram.types import ChatMember, ChatPrivileges, User
+from pyrogram.types import Chat, ChatMember, ChatPrivileges, User
+from pymongo import WriteConcern
+from pymongo.asynchronous.database import AsyncDatabase
 from pymongo.errors import OperationFailure, ServerSelectionTimeoutError
 
 from Thunder.utils import preflight
@@ -24,7 +27,7 @@ def chat_member(status, *, type_name=None, can_post=True, can_delete=True):
             can_post_messages=can_post, can_delete_messages=can_delete)
     return ChatMember(
         status=status,
-        chat=FakeChat(type_name) if type_name else None,
+        chat=cast(Chat, FakeChat(type_name)) if type_name else None,
         privileges=privileges,
     )
 
@@ -372,8 +375,10 @@ async def test_writability_probe_overrides_unacknowledged_write_concern():
     from Thunder.utils.database import Database
 
     class Collection:
+        write_concern: WriteConcern
+
         def __init__(self):
-            self.write_concern = None
+            self.write_concern = WriteConcern(w=0)
 
         def with_options(self, *, write_concern):
             self.write_concern = write_concern
@@ -394,7 +399,7 @@ async def test_writability_probe_overrides_unacknowledged_write_concern():
 
     database = Database.__new__(Database)
     collection = Collection()
-    database.db = FakeDB(collection)
+    database.db = cast(AsyncDatabase, FakeDB(collection))
     await database.verify_writable()
     assert collection.write_concern.acknowledged
 
@@ -701,8 +706,9 @@ async def test_an_unreachable_host_is_a_warning_not_a_failure(monkeypatch):
 
 def aiohttp_connect_error():
     import aiohttp
+    from aiohttp.client_reqrep import ConnectionKey
     return aiohttp.ClientConnectorDNSError(
-        connection_key=aiohttp.client_reqrep.ConnectionKey(
+        connection_key=ConnectionKey(
             host="bot.example.com", port=443, is_ssl=True, ssl=True,
             proxy=None, proxy_auth=None, proxy_headers_hash=None),
         os_error=OSError("Name or service not known"),
@@ -712,9 +718,15 @@ def aiohttp_connect_error():
 async def test_a_non_json_reply_is_not_described_as_unreachable(monkeypatch):
     """A proxy login page is not a connection failure."""
     import aiohttp
+    from aiohttp.client_reqrep import RequestInfo
+    from multidict import CIMultiDict, CIMultiDictProxy
+    from yarl import URL
     install_http(monkeypatch, FakeResponse(
         error=aiohttp.ContentTypeError(
-            request_info=None, history=(), headers=None)))
+            request_info=RequestInfo(
+                url=URL("https://bot.example.com"), method="GET",
+                headers=CIMultiDictProxy(CIMultiDict())),
+            history=(), headers=None)))
     results = await preflight.check_public_url("https://bot.example.com")
     status, text = results[0]
     assert status == preflight.WARN

@@ -1,6 +1,5 @@
 """Stream Telegram file ranges without buffering whole files."""
 
-import asyncio
 from typing import Any, AsyncGenerator, Dict
 
 from pyrogram import Client
@@ -8,7 +7,8 @@ from pyrogram.errors import FloodWait
 from pyrogram.types import Message
 
 from Thunder.server.exceptions import FileNotFound
-from Thunder.utils.file_properties import get_media
+from Thunder.utils.file_properties import first_message, get_media
+from Thunder.utils.flood_wait import sleep_flood_wait
 from Thunder.utils.logger import logger
 from Thunder.vars import Var
 
@@ -23,11 +23,11 @@ class ByteStreamer:
     async def get_message(self, message_id: int) -> Message:
         while True:
             try:
-                message = await self.client.get_messages(self.chat_id, message_id)
+                message = first_message(await self.client.get_messages(self.chat_id, message_id))
                 break
             except FloodWait as e:
                 logger.debug(f"FloodWait: get_message, sleep {e.value}s")
-                await asyncio.sleep(e.value)
+                await sleep_flood_wait(e)
             except Exception as e:
                 logger.debug(f"Error fetching message {message_id}: {e}", exc_info=True)
                 raise FileNotFound(f"Message {message_id} not found") from e
@@ -60,7 +60,7 @@ class ByteStreamer:
                 return
             except FloodWait as e:
                 logger.debug(f"FloodWait: stream_file, sleep {e.value}s")
-                await asyncio.sleep(e.value)
+                await sleep_flood_wait(e)
             except Exception as e:
                 last_error = e
                 logger.debug(f"Error streaming media: {e}", exc_info=True)

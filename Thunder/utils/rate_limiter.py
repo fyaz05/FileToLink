@@ -12,6 +12,7 @@ from typing import Callable, Dict, Optional, Tuple
 from pyrogram import Client
 from pyrogram.types import Message
 from pyrogram.errors import FloodWait, RPCError
+from Thunder.utils.flood_wait import sleep_flood_wait, with_flood_retry
 from Thunder.utils.logger import logger
 from Thunder.utils.database import db
 from Thunder.utils.messages import (
@@ -231,7 +232,7 @@ class RateLimiter:
                 except FloodWait as e:
                     if not self._shutdown:
                         logger.warning(f"FloodWait for user {user_id}, waiting {e.value}s before re-queuing.")
-                        await asyncio.sleep(e.value)
+                        await sleep_flood_wait(e)
                         if not self._shutdown:
                             await self._requeue_request(request_data, queue_type)
                 except Exception as e:
@@ -417,24 +418,21 @@ async def _send_notification(bot: Client, message: Message, template: str, file_
     try:
         if message.from_user:
             user_id = message.from_user.id
+            chat = message.chat
+            if chat is None or chat.id is None:
+                logger.error(f"Cannot notify user {user_id} for message {message.id}: no chat ID.")
+                return None
+            chat_id = chat.id
             wait_seconds = await rate_limiter.estimate_wait_time(user_id, file_identifier)
             wait_estimate = max(1, math.ceil(wait_seconds / 60))
 
             text = template.format(wait_estimate=wait_estimate, s="s" if wait_estimate > 1 else "", **format_kwargs)
 
-            try:
-                return await bot.send_message(
-                    chat_id=message.chat.id,
-                    text=text,
-                    reply_to_message_id=message.id
-                )
-            except FloodWait as e:
-                await asyncio.sleep(e.value)
-                return await bot.send_message(
-                    chat_id=message.chat.id,
-                    text=text,
-                    reply_to_message_id=message.id
-                )
+            return await with_flood_retry(lambda: bot.send_message(
+                chat_id=chat_id,
+                text=text,
+                reply_to_message_id=message.id
+            ))
         else:
             logger.debug("Skipping notification for channel message (no from_user)")
             return None

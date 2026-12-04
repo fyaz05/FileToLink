@@ -1,5 +1,7 @@
 """CI publishing, smoke-test, and dependency invariants."""
 import re
+import shlex
+import tomllib
 from pathlib import Path
 
 import yaml
@@ -241,9 +243,12 @@ def test_every_advertised_command_has_a_handler():
     commands_src = (REPO / "Thunder" / "utils" / "commands.py").read_text(encoding="utf-8")
     advertised = set()
     for node in ast.walk(ast.parse(commands_src)):
-        if isinstance(node, ast.Assign) and any(
-                getattr(t, "id", "") == "command_descriptions" for t in node.targets):
-            advertised = {k.value for k in node.value.keys}
+        if (isinstance(node, ast.Assign) and isinstance(node.value, ast.Dict) and any(
+                getattr(t, "id", "") == "command_descriptions" for t in node.targets)):
+            advertised = {
+                k.value for k in node.value.keys
+                if isinstance(k, ast.Constant) and isinstance(k.value, str)
+            }
     assert advertised, "the command table could not be read"
 
     plugins = (REPO / "Thunder" / "bot" / "plugins").glob("*.py")
@@ -254,6 +259,86 @@ def test_every_advertised_command_has_a_handler():
 
     assert advertised <= registered, \
         f"advertised to Telegram but never registered: {sorted(advertised - registered)}"
+
+
+def test_the_type_check_is_a_blocking_gate():
+    doc = workflow()
+    job = doc["jobs"]["typecheck"]
+    assert job.get("continue-on-error") in (None, False), "the type check cannot be advisory"
+
+    checks = [str(step.get("run", "")).strip() for step in job["steps"]
+              if re.search(r"\bty\s+check\b", str(step.get("run", "")))]
+    assert checks, "the typecheck job no longer runs ty"
+    disallowed = {
+        "--exit-zero", "--exit-zero-on-warning", "--ignore", "--warn",
+        "--exclude", "--baseline", "--add-ignore", "-c", "--config",
+        "--config-file", "--no-respect-ignore-files", "--no-force-exclude",
+        "--python-version", "--python-platform",
+    }
+    for run in checks:
+        assert not any(op in run for op in ("||", "&&", ";")), (
+            f"{run!r} must not chain or fall back"
+        )
+        tokens = shlex.split(run)
+        assert tokens[:4] == ["python", "-m", "ty", "check"], (
+            f"{run!r} must invoke `python -m ty check`"
+        )
+        bad_flags = [tok for tok in tokens[4:] if tok.split("=", 1)[0] in disallowed]
+        assert not bad_flags, f"{run!r} uses disallowed flag(s): {bad_flags}"
+    for step in job["steps"]:
+        assert step.get("continue-on-error") in (None, False), \
+            f"typecheck step {step.get('name')!r} cannot be allowed to fail"
+
+    needs = doc["jobs"]["build"].get("needs") or []
+    needs = [needs] if isinstance(needs, str) else needs
+    assert "typecheck" in needs, "the image must not build unless the type check passed"
+
+
+def test_ty_checks_the_python_the_project_ships_on_every_platform():
+    ty_config = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["ty"]
+    assert ty_config["environment"]["python-version"] == PRIMARY_PYTHON
+    assert ty_config["environment"]["python-platform"] == "all", (
+        "update.py uses fcntl and msvcrt, so one gate has to see both platforms"
+    )
+    setup_steps = uses_of(workflow(), "typecheck", "actions/setup-python@")
+    assert setup_steps, "typecheck job must configure Python"
+    for step in setup_steps:
+        assert str(step.get("with", {}).get("python-version")) == PRIMARY_PYTHON
+
+
+def test_ty_floats_and_has_no_escape_hatch():
+    reqs = (REPO / "requirements-dev.txt").read_text(encoding="utf-8")
+    entries = [line.strip() for line in reqs.splitlines()
+               if line.strip() and not line.lstrip().startswith("#")]
+    ty_entries = [entry for entry in entries
+                  if re.split(r"[<>=!~;\[ (]", entry, maxsplit=1)[0].lower() == "ty"]
+    assert ty_entries == ["ty"], f"ty must float unpinned, once: {ty_entries}"
+
+    ignored_dirs = {"__pycache__", ".git", ".venv", "venv", "node_modules"}
+    ty_tomls = [
+        p.relative_to(REPO) for p in sorted(REPO.rglob("ty.toml"))
+        if not (ignored_dirs & set(p.parts))
+    ]
+    assert ty_tomls == [], f"ty.toml overrides pyproject.toml and can silence findings: {ty_tomls}"
+    ty_config = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["ty"]
+    assert set(ty_config) == {"environment"}, (
+        f"unexpected [tool.ty] keys can silence findings: {sorted(set(ty_config) - {'environment'})}"
+    )
+    assert set(ty_config["environment"]) == {"python-version", "python-platform"}, (
+        "unexpected [tool.ty.environment] keys: "
+        f"{sorted(set(ty_config['environment']) - {'python-version', 'python-platform'})}"
+    )
+
+    # The patterns do not match their own source text.
+    ignore = re.compile(r"#\s*(?:ty|type)\s*:\s*ignore|\bno_" + r"type_check\b")
+    offenders = []
+    for path in sorted(REPO.rglob("*.py")):
+        if ignored_dirs & set(path.parts):
+            continue
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if ignore.search(line):
+                offenders.append(f"{path.relative_to(REPO)}:{number}")
+    assert offenders == [], f"suppressions are not allowed: {offenders}"
 
 
 def test_dependabot_only_tracks_actions():

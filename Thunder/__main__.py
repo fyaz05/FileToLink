@@ -33,13 +33,14 @@ from Thunder import __version__
 from Thunder.utils.config_values import ConfigError, render_config_error, resolve_config_file
 
 try:
-    from Thunder.bot import StreamBot
-    from Thunder.bot.clients import cleanup_clients, initialize_clients
+    from Thunder.bot import StreamBot, multi_clients, work_loads
+    from Thunder.bot.clients import cleanup_clients, close_client_storage, initialize_clients
     from Thunder.server import web_server
     from Thunder.utils import preflight
     from Thunder.utils.commands import set_commands
     from Thunder.utils.database import db
     from Thunder.utils.channel_watch import watch_channel
+    from Thunder.utils.flood_wait import sleep_flood_wait, with_flood_retry
     from Thunder.utils.keepalive import ping_server
     from Thunder.utils.canonical_files import drain_background_touch_tasks
     from Thunder.utils.logger import logger
@@ -87,7 +88,7 @@ def print_banner():
     print(banner)
 
 
-def schedule_index_ensure() -> None:
+def schedule_index_ensure() -> asyncio.Task[bool]:
     task = asyncio.create_task(
         db.ensure_indexes(raise_on_error=False),
         name="ensure_database_indexes"
@@ -163,7 +164,7 @@ async def notify_owner(message: str) -> None:
             return
         except FloodWait as e:
             logger.debug(f"FloodWait in owner alert, sleeping for {e.value}s")
-            await asyncio.sleep(e.value)
+            await sleep_flood_wait(e)
 
 
 async def _cleanup_services(resources: dict) -> None:
@@ -264,12 +265,8 @@ async def _cleanup_services(resources: dict) -> None:
             last_error = None
             for _attempt in range(2):
                 try:
-                    try:
-                        await StreamBot.stop()
-                    except FloodWait as e:
-                        await asyncio.sleep(e.value)
-                        await StreamBot.stop()
-                except asyncio.CancelledError:
+                    await with_flood_retry(lambda: StreamBot.stop())
+                except (asyncio.CancelledError, FloodWait):
                     raise
                 except (KeyboardInterrupt, Exception) as exc:
                     last_error = exc
@@ -283,6 +280,10 @@ async def _cleanup_services(resources: dict) -> None:
             raise RuntimeError("primary client remained connected after stop retries")
 
         await step("primary client cleanup", stop_primary)
+
+    # Failed load_session() or connect() calls can leave SQLiteStorage's thread open.
+    if getattr(getattr(StreamBot, "storage", None), "conn", None) is not None:
+        await step("primary storage cleanup", lambda: close_client_storage(StreamBot), reserve_db=True)
 
     await step("canonical touch task cleanup", drain_background_touch_tasks)
     await step("database cleanup", close_database, reserve_db=True)
@@ -317,21 +318,28 @@ async def cleanup_services(resources: dict) -> None:
 
 async def _connect_primary():
     """Connect the primary client, retrying one Telegram rate limit per call."""
-    try:
-        await StreamBot.start()
-    except FloodWait as e:
-        logger.debug(f"FloodWait in bot start, sleeping for {e.value}s")
-        await asyncio.sleep(e.value)
-        await StreamBot.start()
+    await with_flood_retry(lambda: StreamBot.start())
 
-    try:
-        bot_info = await StreamBot.get_me()
-    except FloodWait as e:
-        logger.debug(f"FloodWait in get_me, sleeping for {e.value}s")
-        await asyncio.sleep(e.value)
-        bot_info = await StreamBot.get_me()
-    StreamBot.username = bot_info.username
+    bot_info = await with_flood_retry(lambda: StreamBot.get_me())
+    StreamBot.me = bot_info
     return bot_info
+
+
+async def start_secondary_clients(base_report: preflight.Report, summary: dict) -> None:
+    """Start secondary clients after the port is bound; the primary serves meanwhile."""
+    secondary_report = preflight.Report()
+    try:
+        await initialize_clients(secondary_report)
+    except Exception as e:
+        # A broken secondary must not take the already-serving bot down.
+        logger.error(f"   ✖ Secondary client initialization failed: {e}", exc_info=True)
+        secondary_report.add("fail", "✖ Secondary client initialization could not finish; see the log.")
+    if secondary_report.results:
+        base_report.extend(secondary_report.results)
+        refresh_configuration_summary(summary, base_report)
+        if VERBOSE or secondary_report.warnings or secondary_report.failures:
+            # The bot is already serving, so failures need a fix and a restart, not a crash.
+            logger.info(secondary_report.render(verbose=VERBOSE, corrections=(), diagnostic=True))
 
 
 async def check_configuration_only():
@@ -413,17 +421,38 @@ async def _start_services(resources: dict):
         logger.info(report.render(verbose=VERBOSE, corrections=CORRECTIONS))
         raise SystemExit(1)
 
+    # Make the primary client routable before binding so requests never hit 503.
+    multi_clients[0] = StreamBot
+    work_loads.setdefault(0, 0)
+
+    # Heroku kills a web dyno that has not bound $PORT within 60 seconds (R10), and
+    # every in-memory secondary client pays for a fresh Telegram handshake: bind
+    # first, then start the secondaries in the background while the primary serves.
+    print("   ▶ Starting Web Server initialization...")
     try:
-        await initialize_clients(report)
+        app = await web_server()
+        # Set before the runner starts: changing app state afterwards is deprecated.
+        app[CONFIGURATION_STATUS_KEY] = configuration_summary(report)
+        # shutdown_timeout belongs on AppRunner, not TCPSite, where the kwarg is deprecated.
+        app_runner = web.AppRunner(
+            app,
+            handler_cancellation=True,
+            shutdown_timeout=WEB_SHUTDOWN_TIMEOUT,
+        )
+        resources["app_runner"] = app_runner
+        await app_runner.setup()
+        bind_address = Var.BIND_ADDRESS
+        site = web.TCPSite(app_runner, bind_address, Var.PORT)
+        await site.start()
     except Exception as e:
-        logger.error(f"   ✖ Secondary client initialization failed: {e}", exc_info=True)
-        report.add("fail", "✖ Secondary client initialization could not finish; see the log.")
+        logger.error(f"   ✖ Failed to start Web Server: {e}", exc_info=True)
         logger.info(report.render(verbose=VERBOSE, corrections=CORRECTIONS))
         raise SystemExit(1)
 
-    if report.failures:
-        logger.info(report.render(verbose=VERBOSE, corrections=CORRECTIONS))
-        raise SystemExit(1)
+    resources["background_tasks"].append(asyncio.create_task(
+        start_secondary_clients(report, app[CONFIGURATION_STATUS_KEY]),
+        name="secondary_clients_task",
+    ))
 
     try:
         await set_commands()
@@ -434,19 +463,11 @@ async def _start_services(resources: dict):
         if restart_message_data:
             try:
                 try:
-                    await StreamBot.edit_message_text(
+                    await with_flood_retry(lambda: StreamBot.edit_message_text(
                         chat_id=restart_message_data["chat_id"],
                         message_id=restart_message_data["message_id"],
                         text=MSG_ADMIN_RESTART_DONE,
-                    )
-                except FloodWait as e:
-                    logger.debug(f"FloodWait in restart message edit, sleeping for {e.value}s")
-                    await asyncio.sleep(e.value)
-                    await StreamBot.edit_message_text(
-                        chat_id=restart_message_data["chat_id"],
-                        message_id=restart_message_data["message_id"],
-                        text=MSG_ADMIN_RESTART_DONE,
-                    )
+                    ))
                 except MessageNotModified:
                     pass
                 await db.delete_restart_message(
@@ -478,23 +499,7 @@ async def _start_services(resources: dict):
         )
         raise SystemExit(1)
 
-    print("   ▶ Starting Web Server initialization...")
     try:
-        app = await web_server()
-        # Set before the runner starts: changing app state afterwards is deprecated.
-        app[CONFIGURATION_STATUS_KEY] = configuration_summary(report)
-        # shutdown_timeout belongs on AppRunner, not TCPSite, where the kwarg is deprecated.
-        app_runner = web.AppRunner(
-            app,
-            handler_cancellation=True,
-            shutdown_timeout=WEB_SHUTDOWN_TIMEOUT,
-        )
-        resources["app_runner"] = app_runner
-        await app_runner.setup()
-        bind_address = Var.BIND_ADDRESS
-        site = web.TCPSite(app_runner, bind_address, Var.PORT)
-        await site.start()
-
         keepalive_task = asyncio.create_task(
             ping_server(), name="keepalive_task"
         )
@@ -517,7 +522,7 @@ async def _start_services(resources: dict):
             )
             resources["background_tasks"].append(channel_watch_task)
 
-        url_results = await preflight.check_public_url(Var.URL, StreamBot.username)
+        url_results = await preflight.check_public_url(Var.URL, bot_info.username)
         report.extend(url_results)
         refresh_configuration_summary(app[CONFIGURATION_STATUS_KEY], report)
         logger.info(report.render(verbose=VERBOSE, corrections=CORRECTIONS))
@@ -528,7 +533,7 @@ async def _start_services(resources: dict):
                 print(f"   ✓ {text}")
 
     except Exception as e:
-        logger.error(f"   ✖ Failed to start Web Server: {e}", exc_info=True)
+        logger.error(f"   ✖ Failed to start background services: {e}", exc_info=True)
         logger.info(report.render(verbose=VERBOSE, corrections=CORRECTIONS))
         raise SystemExit(1)
 

@@ -16,6 +16,7 @@ from pyrogram.types import (InlineKeyboardButton, InlineKeyboardMarkup,
                             Message)
 
 from Thunder.utils.database import db
+from Thunder.utils.flood_wait import with_flood_retry
 from Thunder.utils.logger import logger
 from Thunder.utils.messages import (
     MSG_INVALID_BROADCAST_CMD,
@@ -29,12 +30,10 @@ from Thunder.utils.time_format import get_readable_time
 broadcast_ids = {}
 
 async def broadcast_message(client: Client, message: Message, mode: str = "all"):
-    if not message.reply_to_message:
+    reply_to_message = message.reply_to_message
+    if not reply_to_message:
         try:
-            await message.reply_text(MSG_INVALID_BROADCAST_CMD)
-        except FloodWait as e:
-            await asyncio.sleep(e.value)
-            await message.reply_text(MSG_INVALID_BROADCAST_CMD)
+            await with_flood_retry(lambda: message.reply_text(MSG_INVALID_BROADCAST_CMD))
         except Exception as e:
             logger.error(f"Error sending invalid broadcast message: {e}", exc_info=True)
         return
@@ -44,20 +43,12 @@ async def broadcast_message(client: Client, message: Message, mode: str = "all")
     broadcast_ids[broadcast_id] = stats
 
     try:
-        status_msg = await message.reply_text(
+        status_msg = await with_flood_retry(lambda: message.reply_text(
             MSG_BROADCAST_START,
             reply_markup=InlineKeyboardMarkup([[
                 InlineKeyboardButton(MSG_BUTTON_CANCEL_BROADCAST, callback_data=f"cancel_{broadcast_id}")
             ]])
-        )
-    except FloodWait as e:
-        await asyncio.sleep(e.value)
-        status_msg = await message.reply_text(
-            MSG_BROADCAST_START,
-            reply_markup=InlineKeyboardMarkup([[
-                InlineKeyboardButton(MSG_BUTTON_CANCEL_BROADCAST, callback_data=f"cancel_{broadcast_id}")
-            ]])
-        )
+        ))
     except Exception as e:
         logger.error(f"Error starting broadcast: {e}", exc_info=True)
         del broadcast_ids[broadcast_id]
@@ -103,18 +94,11 @@ async def broadcast_message(client: Client, message: Message, mode: str = "all")
                 continue
 
             try:
-                for attempt in range(3):
-                    try:
-                        await message.reply_to_message.copy(user_id)
-                        stats["success"] += 1
-                        break
-                    except FloodWait as e:
-                        if attempt < 2:
-                            await asyncio.sleep(e.value)
-                        else:
-                            logger.warning(f"FloodWait persisted for user {user_id} after 3 attempts, last wait: {e.value}s")
-                            stats["failed"] += 1
-                            break
+                await with_flood_retry(lambda: reply_to_message.copy(user_id), attempts=3)
+                stats["success"] += 1
+            except FloodWait as e:
+                logger.warning(f"FloodWait persisted for user {user_id} after 3 attempts, last wait: {e.value}s")
+                stats["failed"] += 1
 
             except (UserDeactivated, UserIsBlocked, PeerIdInvalid, ChatWriteForbidden, ChannelInvalid, InputUserDeactivated) as e:
                 if isinstance(e, ChannelInvalid):
@@ -153,13 +137,7 @@ async def broadcast_message(client: Client, message: Message, mode: str = "all")
                 stats["failed"] += 1
 
         try:
-            await status_msg.delete()
-        except FloodWait as e:
-            await asyncio.sleep(e.value)
-            try:
-                await status_msg.delete()
-            except Exception:
-                pass
+            await with_flood_retry(lambda: status_msg.delete())
         except Exception as e:
             logger.debug(f"Could not delete status message: {e}")
 
@@ -175,13 +153,7 @@ async def broadcast_message(client: Client, message: Message, mode: str = "all")
             completion_msg = "🛑 **Broadcast Cancelled**\n\n" + completion_msg
         
         try:
-            await message.reply_text(completion_msg, parse_mode=ParseMode.MARKDOWN)
-        except FloodWait as e:
-            await asyncio.sleep(e.value)
-            try:
-                await message.reply_text(completion_msg, parse_mode=ParseMode.MARKDOWN)
-            except Exception as e:
-                logger.error(f"Failed to send completion message after FloodWait: {e}", exc_info=True)
+            await with_flood_retry(lambda: message.reply_text(completion_msg, parse_mode=ParseMode.MARKDOWN))
         except Exception as e:
             logger.error(f"Failed to send broadcast completion message: {e}", exc_info=True)
 

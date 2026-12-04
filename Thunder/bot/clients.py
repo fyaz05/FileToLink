@@ -1,6 +1,7 @@
 """Start MULTI_TOKEN clients and distribute workload."""
 
 import asyncio
+import inspect
 
 from pyrogram import Client
 from pyrogram.errors import FloodWait, Unauthorized
@@ -9,6 +10,7 @@ from Thunder.bot import (
     StreamBot, cleanup_registry, client_bot_ids, client_keys, multi_clients, work_loads,
 )
 from Thunder.utils.config_parser import TokenParser
+from Thunder.utils.flood_wait import with_flood_retry
 from Thunder.utils.logger import logger
 from Thunder.utils.messages import MSG_SECONDARY_CLIENT_START_FAILED
 from Thunder.utils.preflight import (
@@ -21,54 +23,99 @@ def _client_active(client) -> bool:
     return bool(getattr(client, "is_initialized", False) or getattr(client, "is_connected", False))
 
 
+def _client_has_open_storage(client) -> bool:
+    storage = getattr(client, "storage", None)
+    return getattr(storage, "conn", None) is not None
+
+
+async def close_client_storage(client) -> None:
+    storage = getattr(client, "storage", None)
+    close_storage = getattr(storage, "close", None) if storage is not None else None
+    if getattr(storage, "conn", None) is not None and callable(close_storage):
+        result = close_storage()
+        if inspect.isawaitable(result):
+            await result
+
+
 def _remove_routing(client_id: int) -> None:
     multi_clients.pop(client_id, None)
     work_loads.pop(client_id, None)
 
 
 def _retain_for_cleanup(client_id: int, client) -> None:
-    if _client_active(client):
+    if _client_active(client) or _client_has_open_storage(client):
         cleanup_registry[client_id] = client
+    else:
+        cleanup_registry.pop(client_id, None)
+
+
+async def _stop_client_storage(client_id: int, client) -> None:
+    if not _client_has_open_storage(client):
+        return
+    try:
+        await close_client_storage(client)
+    except asyncio.CancelledError:
+        task = asyncio.current_task()
+        if task is not None and task.cancelling():
+            raise
+        logger.warning("Client storage cleanup was interrupted; continuing")
+    except Exception as e:
+        logger.error(f"Error closing storage for client {client_id}: {e}", exc_info=True)
+
+
+async def _close_failed_client(client_id: int, client) -> None:
+    for guard, action, label in (
+        (_client_active, lambda: with_flood_retry(lambda: client.stop()), "stopping"),
+        (_client_has_open_storage, lambda: close_client_storage(client), "closing storage for"),
+    ):
+        if not guard(client):
+            continue
+        try:
+            await action()
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            _remove_routing(client_id)
+            _retain_for_cleanup(client_id, client)
+            raise
+        except Exception as exc:
+            logger.error(f"Error {label} failed client {client_id}: {exc}", exc_info=True)
 
 
 async def cleanup_clients():
     clients = {**cleanup_registry, **multi_clients}
     for client_id, client in clients.items():
-        # Cancelled starts may leave connected but uninitialized clients.
+        # Cancelled starts may leave connected clients or open in-memory SQLite threads.
+        if _client_active(client):
+            for _attempt in range(2):
+                try:
+                    await with_flood_retry(lambda: client.stop())
+                except asyncio.CancelledError:
+                    task = asyncio.current_task()
+                    if task is not None and task.cancelling():
+                        raise
+                    logger.warning("Client cleanup was interrupted; continuing")
+                    break
+                except FloodWait as e:
+                    logger.error(f"Error stopping client {client_id}: {e}", exc_info=True)
+                    break
+                except KeyboardInterrupt:
+                    logger.warning("Client cleanup was interrupted; retrying if still connected")
+                except Exception as e:
+                    logger.error(f"Error stopping client {client_id}: {e}", exc_info=True)
+                if not _client_active(client):
+                    break
+            else:
+                if _client_active(client):
+                    logger.error(f"Client {client_id} remained active after stop retries")
+        await _stop_client_storage(client_id, client)
         if not _client_active(client):
             _remove_routing(client_id)
-            cleanup_registry.pop(client_id, None)
-            continue
-        for _attempt in range(2):
-            try:
-                try:
-                    await client.stop()
-                except FloodWait as e:
-                    await asyncio.sleep(e.value)
-                    await client.stop()
-            except asyncio.CancelledError:
-                task = asyncio.current_task()
-                if task is not None and task.cancelling():
-                    raise
-                logger.warning("Client cleanup was interrupted; continuing")
-                break
-            except KeyboardInterrupt:
-                logger.warning("Client cleanup was interrupted; retrying if still connected")
-            except Exception as e:
-                logger.error(f"Error stopping client {client_id}: {e}", exc_info=True)
-            if not _client_active(client):
-                _remove_routing(client_id)
-                cleanup_registry.pop(client_id, None)
-                break
-        else:
-            if _client_active(client):
-                logger.error(f"Client {client_id} remained active after stop retries")
+            _retain_for_cleanup(client_id, client)
 
 
 async def initialize_clients(report=None):
     print("╠══════════════════ INITIALIZING CLIENTS ═══════════════════╣")
     multi_clients[0] = StreamBot
-    work_loads[0] = 0
+    work_loads.setdefault(0, 0)
     Var.MULTI_CLIENT = False
     print("   ✓ Primary client initialized")
 
@@ -104,14 +151,9 @@ async def initialize_clients(report=None):
                 max_concurrent_transmissions=1000,
                 sleep_threshold=Var.SLEEP_THRESHOLD
             )
-            # Register before start() so cancellation cannot hide the client.
-            multi_clients[client_id] = client
-            work_loads[client_id] = 0
-            try:
-                await client.start()
-            except FloodWait as e:
-                await asyncio.sleep(e.value)
-                await client.start()
+            # Keep unverified starts out of routing and /doctor until checks pass.
+            cleanup_registry[client_id] = client
+            await with_flood_retry(lambda: client.start())
             print(f"   ◎ Client ID {client_id} started")
             return client_id, client, None
         except (asyncio.CancelledError, KeyboardInterrupt):
@@ -120,16 +162,8 @@ async def initialize_clients(report=None):
                 _retain_for_cleanup(client_id, client)
             raise
         except Exception as e:
-            if client is not None and _client_active(client):
-                try:
-                    await client.stop()
-                except (asyncio.CancelledError, KeyboardInterrupt):
-                    _remove_routing(client_id)
-                    _retain_for_cleanup(client_id, client)
-                    raise
-                except Exception as stop_error:
-                    logger.error(f"Error stopping failed client {client_id}: {stop_error}", exc_info=True)
             if client is not None:
+                await _close_failed_client(client_id, client)
                 _remove_routing(client_id)
                 _retain_for_cleanup(client_id, client)
             if client is not None and _client_active(client):
@@ -137,14 +171,29 @@ async def initialize_clients(report=None):
             logger.error(f"   ✖ Failed to start Client ID {client_id}. Error: {e}", exc_info=True)
             return client_id, None, e
 
-    # Serialize starts to avoid Telegram flood limits.
-    started = []
-    for client_id, (_key, token) in tokens.items():
-        if not token:
-            continue
-        if started:
-            await asyncio.sleep(1)
-        started.append(await start_client(client_id, token))
+    pending = [(client_id, token) for client_id, (_key, token) in tokens.items() if token]
+    started: list[tuple[int, Client | None, Exception | None]] = []
+    if pending:
+        start_outcomes = await asyncio.gather(
+            *(start_client(client_id, token) for client_id, token in pending),
+            return_exceptions=True,
+        )
+        cancelled_start: BaseException | None = None
+        first_start_error: BaseException | None = None
+        for start_outcome in start_outcomes:
+            if isinstance(start_outcome, asyncio.CancelledError):
+                if cancelled_start is None:
+                    cancelled_start = start_outcome
+            elif isinstance(start_outcome, BaseException):
+                if first_start_error is None:
+                    first_start_error = start_outcome
+            else:
+                started.append(start_outcome)
+        if cancelled_start is not None:
+            raise cancelled_start
+        if first_start_error is not None:
+            raise first_start_error
+
     clients = [(client_id, client) for client_id, client, _error in started if client]
     clients_by_id = dict(clients)
     errors = {client_id: error for client_id, _client, error in started if error is not None}
@@ -161,7 +210,8 @@ async def initialize_clients(report=None):
                 if isinstance(error, Unauthorized):
                     report.add(FAIL, token_rejected_message(key))
                 else:
-                    report.add(WARN, MSG_SECONDARY_CLIENT_START_FAILED.format(key=key))
+                    reason = f"{type(error).__name__}: {error}".splitlines()[0]
+                    report.add(WARN, MSG_SECONDARY_CLIENT_START_FAILED.format(key=key, reason=reason))
                 continue
             to_check.append((client_id, key, token, clients_by_id[client_id]))
 
@@ -218,7 +268,10 @@ async def initialize_clients(report=None):
             client_keys[client_id] = key
             client_bot_ids[client_id] = token_bot_id(token)
 
-    multi_clients.update(dict(clients))
+    for client_id, client in clients:
+        multi_clients[client_id] = client
+        work_loads[client_id] = 0
+        cleanup_registry.pop(client_id, None)
 
     Var.MULTI_CLIENT = len(multi_clients) > 1
     if Var.MULTI_CLIENT:

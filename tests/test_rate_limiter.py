@@ -5,8 +5,11 @@ directly with an enabled instance rather than through the bot.
 """
 import asyncio
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
+from pyrogram.client import Client
+from pyrogram.types import Message
 
 from Thunder.utils.rate_limiter import QueueFullError, RateLimiter, handle_rate_limited_request
 from Thunder.vars import Var
@@ -221,7 +224,7 @@ class TestQueueing:
         )
         monkeypatch.setattr(module, "rate_limiter", limiter)
         await limiter.shutdown()
-        await handle_rate_limited_request(object(), message, work)
+        await handle_rate_limited_request(cast(Client, object()), cast(Message, message), work)
         assert called == []
 
     async def test_shutdown_during_queue_notification_does_not_send_queue_full(
@@ -259,7 +262,8 @@ class TestQueueing:
         monkeypatch.setattr(limiter, "get_user_priority", priority)
         monkeypatch.setattr(module, "send_queue_notification", notify)
         monkeypatch.setattr(module, "send_queue_full_message", queue_full)
-        task = asyncio.create_task(handle_rate_limited_request(object(), message, work))
+        task = asyncio.create_task(
+            handle_rate_limited_request(cast(Client, object()), cast(Message, message), work))
         await notification_started.wait()
         await limiter.shutdown()
         release_notification.set()

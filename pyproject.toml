@@ -10,6 +10,12 @@ target-version = "py315"
 # which Pyrogram requires, so its E402 findings are all intentional.
 select = ["E7", "E9", "F"]
 
+[tool.ty.environment]
+# Must match .python-version and the Dockerfile minor (asserted in tests).
+python-version = "3.15"
+# update.py uses both fcntl and msvcrt; one gate must see both platforms.
+python-platform = "all"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"

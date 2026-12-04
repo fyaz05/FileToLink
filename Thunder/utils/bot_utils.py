@@ -10,12 +10,12 @@ from urllib.parse import quote
 
 from pyrogram import Client
 from pyrogram.enums import ChatMemberStatus
-from pyrogram.errors import FloodWait
 from pyrogram.types import (InlineKeyboardButton, InlineKeyboardMarkup,
                             Message, User)
 
 from Thunder.utils.database import db
 from Thunder.utils.file_properties import get_fname, get_fsize, get_hash
+from Thunder.utils.flood_wait import with_flood_retry
 from Thunder.utils.human_readable import humanbytes
 from Thunder.utils.logger import logger
 from Thunder.utils.messages import (MSG_BUTTON_GET_HELP, MSG_DC_UNKNOWN,
@@ -43,11 +43,11 @@ async def _build_links(
     if shortener and getattr(Var, "SHORTEN_MEDIA_LINKS", False):
         try:
             s_results = await asyncio.gather(shorten(slink), shorten(olink), return_exceptions=True)
-            if not isinstance(s_results[0], Exception):
+            if isinstance(s_results[0], str) and s_results[0]:
                 slink = s_results[0]
             else:
                 logger.warning(f"Failed to shorten stream_link: {s_results[0]}")
-            if not isinstance(s_results[1], Exception):
+            if isinstance(s_results[1], str) and s_results[1]:
                 olink = s_results[1]
             else:
                 logger.warning(f"Failed to shorten online_link: {s_results[1]}")
@@ -81,11 +81,7 @@ async def notify_own(cli: Client, txt: str):
     o_ids = Var.OWNER_ID if isinstance(Var.OWNER_ID, (list, tuple, set)) else [Var.OWNER_ID]
     
     async def send_with_flood_wait(chat_id: int):
-        try:
-            await cli.send_message(chat_id=chat_id, text=txt)
-        except FloodWait as e:
-            await asyncio.sleep(e.value)
-            await cli.send_message(chat_id=chat_id, text=txt)
+        await with_flood_retry(lambda: cli.send_message(chat_id=chat_id, text=txt))
     
     tasks = [send_with_flood_wait(oid) for oid in o_ids]
     if hasattr(Var, 'BIN_CHANNEL') and isinstance(Var.BIN_CHANNEL, int) and Var.BIN_CHANNEL != 0:
@@ -94,32 +90,22 @@ async def notify_own(cli: Client, txt: str):
 
 
 async def reply_user_err(msg: Message, err_txt: str):
-    try:
-        await msg.reply_text(
-            text=err_txt,
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(MSG_BUTTON_GET_HELP, callback_data="help_command")]]),
-            disable_web_page_preview=True
-        )
-    except FloodWait as e:
-        await asyncio.sleep(e.value)
-        await msg.reply_text(
-            text=err_txt,
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(MSG_BUTTON_GET_HELP, callback_data="help_command")]]),
-            disable_web_page_preview=True
-        )
+    await with_flood_retry(lambda: msg.reply_text(
+        text=err_txt,
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(MSG_BUTTON_GET_HELP, callback_data="help_command")]]),
+        disable_web_page_preview=True
+    ))
 
 
-async def log_newusr(cli: Client, uid: int, fname: str):
+async def log_newusr(cli: Client, uid: int, fname: str | None):
     try:
         is_new = await db.add_user(uid)
         if not is_new:
             return
         if hasattr(Var, 'BIN_CHANNEL') and isinstance(Var.BIN_CHANNEL, int) and Var.BIN_CHANNEL != 0:
-            try:
-                await cli.send_message(chat_id=Var.BIN_CHANNEL, text=MSG_NEW_USER.format(first_name=fname, user_id=uid))
-            except FloodWait as e:
-                await asyncio.sleep(e.value)
-                await cli.send_message(chat_id=Var.BIN_CHANNEL, text=MSG_NEW_USER.format(first_name=fname, user_id=uid))
+            await with_flood_retry(lambda: cli.send_message(
+                chat_id=Var.BIN_CHANNEL,
+                text=MSG_NEW_USER.format(first_name=fname or "Unknown", user_id=uid)))
     except Exception as e:
         logger.error(f"Database error in log_newusr for user {uid}: {e}")
 
@@ -146,37 +132,26 @@ async def gen_dc_txt(usr: User) -> str:
 
 
 async def get_user(cli: Client, qry: Any) -> Optional[User]:
+    target: int | str | None = None
     if isinstance(qry, str):
         if qry.startswith('@'):
-            try:
-                return await cli.get_users(qry)
-            except FloodWait as e:
-                await asyncio.sleep(e.value)
-                return await cli.get_users(qry)
+            target = qry
         elif qry.isdigit():
-            try:
-                return await cli.get_users(int(qry))
-            except FloodWait as e:
-                await asyncio.sleep(e.value)
-                return await cli.get_users(int(qry))
-    elif isinstance(qry, int):
-        try:
-            return await cli.get_users(qry)
-        except FloodWait as e:
-            await asyncio.sleep(e.value)
-            return await cli.get_users(qry)
-    return None
+            target = int(qry)
+    elif isinstance(qry, int) and not isinstance(qry, bool):
+        target = qry
+    if target is None:
+        return None
+    result = await with_flood_retry(lambda: cli.get_users(target))
+    return result if isinstance(result, User) else None
 
 
 async def is_admin(cli: Client, chat_id_val: int) -> bool:
+    me = cli.me
+    if me is None:
+        return False
     try:
-        member = await cli.get_chat_member(chat_id_val, cli.me.id)
-    except FloodWait as e:
-        await asyncio.sleep(e.value)
-        try:
-            member = await cli.get_chat_member(chat_id_val, cli.me.id)
-        except Exception:
-            return False
+        member = await with_flood_retry(lambda: cli.get_chat_member(chat_id_val, me.id))
     except Exception:
         return False
     if member is None:
@@ -185,8 +160,4 @@ async def is_admin(cli: Client, chat_id_val: int) -> bool:
 
 
 async def reply(msg: Message, **kwargs):
-    try:
-        return await msg.reply_text(**kwargs, quote=True, disable_web_page_preview=True)
-    except FloodWait as e:
-        await asyncio.sleep(e.value)
-        return await msg.reply_text(**kwargs, quote=True, disable_web_page_preview=True)
+    return await with_flood_retry(lambda: msg.reply_text(**kwargs, quote=True, disable_web_page_preview=True))

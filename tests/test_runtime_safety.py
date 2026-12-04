@@ -98,10 +98,8 @@ def test_status_reports_null_username_before_startup():
     from Thunder.server import stream_routes as sr
 
     async def run():
-        had = hasattr(StreamBot, "username")
-        previous = getattr(StreamBot, "username", None)
-        if had:
-            del StreamBot.username
+        previous = StreamBot.me
+        StreamBot.me = None
         try:
             app = web.Application()
             app.add_routes(sr.routes)
@@ -109,7 +107,7 @@ def test_status_reports_null_username_before_startup():
             await runner.setup()
             site = web.TCPSite(runner, "127.0.0.1", 0)
             await site.start()
-            port = site._server.sockets[0].getsockname()[1]
+            port = site.port
             try:
                 async with aiohttp.ClientSession() as session:
                     async with session.get(f"http://127.0.0.1:{port}/status") as r:
@@ -119,8 +117,7 @@ def test_status_reports_null_username_before_startup():
             finally:
                 await runner.cleanup()
         finally:
-            if had:
-                StreamBot.username = previous
+            StreamBot.me = previous
 
     asyncio.run(run())
 
@@ -150,7 +147,7 @@ def test_status_exposes_the_startup_check_counts():
         await runner.setup()
         site = web.TCPSite(runner, "127.0.0.1", 0)
         await site.start()
-        port = site._server.sockets[0].getsockname()[1]
+        port = site.port
         try:
             async with aiohttp.ClientSession() as session:
                 async with session.get(f"http://127.0.0.1:{port}/status") as r:
@@ -312,7 +309,8 @@ def test_logger_and_bot_honor_config_env_b64(tmp_path):
 
 @pytest.mark.skipif(os.name == "nt", reason="chmod does not block directory writes on Windows")
 @pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root bypasses chmod 0o500")
-def test_logger_and_session_dir_fall_back_when_unwritable(tmp_path):
+@pytest.mark.parametrize("umask", [None, 0o002])
+def test_logger_and_session_dir_fall_back_when_unwritable(tmp_path, umask):
     locked = tmp_path / "locked"
     locked.mkdir()
     locked.chmod(0o500)
@@ -324,11 +322,13 @@ def test_logger_and_session_dir_fall_back_when_unwritable(tmp_path):
             SESSION_DIR=str(locked / "sessions"),
             TMPDIR=str(temp_root), TEMP=str(temp_root), TMP=str(temp_root),
         )
+        prefix = f"import os; os.umask({umask:#o}); " if umask is not None else ""
         code = (
-            "from Thunder.utils.logger import LOG_DIR, listener; "
-            "from Thunder.bot import SESSION_DIR; "
-            "listener.stop(); "
-            "print(f'LOG={LOG_DIR}'); print(f'SES={SESSION_DIR}')"
+            prefix
+            + "from Thunder.utils.logger import LOG_DIR, listener; "
+            + "from Thunder.bot import SESSION_DIR; "
+            + "listener.stop(); "
+            + "print(f'LOG={LOG_DIR}'); print(f'SES={SESSION_DIR}')"
         )
         result = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=env,
                                 capture_output=True, text=True, timeout=30)
@@ -708,20 +708,22 @@ print(f"CLOSED={','.join(closed)}")
 
 
 async def test_send_with_flood_retry_stops_after_three_attempts(monkeypatch):
-    admin = pytest.importorskip("Thunder.bot.plugins.admin")
+    from pyrogram.errors import FloodWait
 
-    class FakeFloodWait(Exception):
-        def __init__(self, value):
-            self.value = value
+    admin = pytest.importorskip("Thunder.bot.plugins.admin")
+    flood_wait = pytest.importorskip("Thunder.utils.flood_wait")
+
+    async def no_sleep(_delay):
+        pass
 
     attempts = []
 
     async def operation():
         attempts.append(1)
-        raise FakeFloodWait(0)
+        raise FloodWait(value=0)
 
-    monkeypatch.setattr(admin, "FloodWait", FakeFloodWait)
-    with pytest.raises(FakeFloodWait):
+    monkeypatch.setattr(flood_wait.asyncio, "sleep", no_sleep)
+    with pytest.raises(FloodWait):
         await asyncio.wait_for(admin._send_with_flood_retry(operation), timeout=2)
     assert len(attempts) == 3
 

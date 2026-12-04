@@ -442,8 +442,8 @@ MSG_PREFLIGHT_CHECK_CRASHED = "⚠ A configuration check failed. See the log."
 
 # Secondary clients
 MSG_SECONDARY_CLIENT_START_FAILED = (
-    "⚠ {key}: could not be started.\n"
-    "  See the log for the reason. Unset {key} in the environment, CONFIG_ENV_B64, config.env, or CONFIG_FILE."
+    "⚠ {key}: could not be started ({reason}).\n"
+    "  See the log for the traceback. Unset {key} in the environment, CONFIG_ENV_B64, config.env, or CONFIG_FILE."
 )
 MSG_PREFLIGHT_SECONDARY_THROTTLED = (
     "⚠ {key}: {reason}. Wait before restarting; unset {key} in the environment, "

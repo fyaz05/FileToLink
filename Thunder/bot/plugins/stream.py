@@ -9,7 +9,7 @@ import secrets
 from typing import Any, Dict, Optional
 
 from pyrogram import Client, enums, filters
-from pyrogram.errors import FloodWait, MessageNotModified, MessageDeleteForbidden, MessageIdInvalid
+from pyrogram.errors import MessageNotModified, MessageDeleteForbidden, MessageIdInvalid
 from pyrogram.types import (InlineKeyboardButton, InlineKeyboardMarkup,
                             Message)
 
@@ -20,6 +20,8 @@ from Thunder.utils.canonical_files import get_or_create_canonical_file
 from Thunder.utils.database import db
 from Thunder.utils.decorators import (check_banned, get_shortener_status,
                                       require_token)
+from Thunder.utils.file_properties import as_messages
+from Thunder.utils.flood_wait import with_flood_retry
 from Thunder.utils.force_channel import force_channel_check
 from Thunder.utils.logger import logger
 from Thunder.utils.messages import (
@@ -43,19 +45,11 @@ MESSAGE_DELAY = 0.5
 
 async def fwd_media(m_msg: Message) -> Optional[Message]:
     try:
-        try:
-            return await m_msg.copy(chat_id=Var.BIN_CHANNEL)
-        except FloodWait as e:
-            await asyncio.sleep(e.value)
-            return await m_msg.copy(chat_id=Var.BIN_CHANNEL)
+        return await with_flood_retry(lambda: m_msg.copy(chat_id=Var.BIN_CHANNEL))
     except Exception as e:
         if "MEDIA_CAPTION_TOO_LONG" in str(e):
             logger.debug(f"MEDIA_CAPTION_TOO_LONG error, retrying without caption: {e}")
-            try:
-                return await m_msg.copy(chat_id=Var.BIN_CHANNEL, caption=None)
-            except FloodWait as e:
-                await asyncio.sleep(e.value)
-                return await m_msg.copy(chat_id=Var.BIN_CHANNEL, caption=None)
+            return await with_flood_retry(lambda: m_msg.copy(chat_id=Var.BIN_CHANNEL, caption=None))
         logger.error(f"Error fwd_media copy: {e}", exc_info=True)
         return None
 
@@ -84,56 +78,30 @@ async def send_channel_links(
     target_msg: Optional[Message] = None,
     reply_to_message_id: Optional[int] = None
 ):
-    try:
-        text = MSG_NEW_FILE_REQUEST.format(
-            source_info=source_info,
-            id_=source_id,
-            online_link=links['online_link'],
-            stream_link=links['stream_link']
-        )
-        if target_msg:
-            await target_msg.reply_text(
-                text,
-                disable_web_page_preview=True,
-                quote=True
-            )
-        else:
-            await StreamBot.send_message(
-                chat_id=Var.BIN_CHANNEL,
-                text=text,
-                disable_web_page_preview=True,
-                reply_to_message_id=reply_to_message_id
-            )
-    except FloodWait as e:
-        await asyncio.sleep(e.value)
-        text = MSG_NEW_FILE_REQUEST.format(
-            source_info=source_info,
-            id_=source_id,
-            online_link=links['online_link'],
-            stream_link=links['stream_link']
-        )
-        if target_msg:
-            await target_msg.reply_text(
-                text,
-                disable_web_page_preview=True,
-                quote=True
-            )
-        else:
-            await StreamBot.send_message(
-                chat_id=Var.BIN_CHANNEL,
-                text=text,
-                disable_web_page_preview=True,
-                reply_to_message_id=reply_to_message_id
-            )
+    text = MSG_NEW_FILE_REQUEST.format(
+        source_info=source_info,
+        id_=source_id,
+        online_link=links['online_link'],
+        stream_link=links['stream_link']
+    )
+    if target_msg:
+        await with_flood_retry(lambda: target_msg.reply_text(
+            text,
+            disable_web_page_preview=True,
+            quote=True
+        ))
+    else:
+        await with_flood_retry(lambda: StreamBot.send_message(
+            chat_id=Var.BIN_CHANNEL,
+            text=text,
+            disable_web_page_preview=True,
+            reply_to_message_id=reply_to_message_id
+        ))
 
 
 async def safe_edit_message(message: Message, text: str, **kwargs):
     try:
-        try:
-            return await message.edit_text(text, **kwargs)
-        except FloodWait as e:
-            await asyncio.sleep(e.value)
-            return await message.edit_text(text, **kwargs)
+        return await with_flood_retry(lambda: message.edit_text(text, **kwargs))
     except MessageNotModified:
         pass
     except MessageDeleteForbidden:
@@ -144,11 +112,7 @@ async def safe_edit_message(message: Message, text: str, **kwargs):
 
 async def safe_delete_message(message: Message):
     try:
-        try:
-            await message.delete()
-        except FloodWait as e:
-            await asyncio.sleep(e.value)
-            await message.delete()
+        await with_flood_retry(lambda: message.delete())
     except MessageDeleteForbidden:
         logger.debug(f"Failed to delete message {message.id} due to permissions.")
     except Exception as e:
@@ -164,86 +128,60 @@ async def send_dm_links(bot: Client, user_id: int, links: Dict[str, Any], chat_t
                       download_link=links['online_link'],
                       stream_link=links['stream_link']
                   )
-        try:
-            await bot.send_message(
-                chat_id=user_id,
-                text=dm_text,
-                disable_web_page_preview=True,
-                parse_mode=enums.ParseMode.MARKDOWN,
-                reply_markup=get_link_buttons(links)
-            )
-        except FloodWait as e:
-            await asyncio.sleep(e.value)
-            await bot.send_message(
-                chat_id=user_id,
-                text=dm_text,
-                disable_web_page_preview=True,
-                parse_mode=enums.ParseMode.MARKDOWN,
-                reply_markup=get_link_buttons(links)
-            )
+        await with_flood_retry(lambda: bot.send_message(
+            chat_id=user_id,
+            text=dm_text,
+            disable_web_page_preview=True,
+            parse_mode=enums.ParseMode.MARKDOWN,
+            reply_markup=get_link_buttons(links)
+        ))
     except Exception as e:
         logger.error(f"Error sending DM to user {user_id}: {e}", exc_info=True)
 
 
 async def send_link(msg: Message, links: Dict[str, Any]):
-    try:
-        await msg.reply_text(
-            MSG_LINKS.format(
-                file_name=links['media_name'],
-                file_size=links['media_size'],
-                download_link=links['online_link'],
-                stream_link=links['stream_link']
-            ),
-            quote=True,
-            parse_mode=enums.ParseMode.MARKDOWN,
-            disable_web_page_preview=True,
-            reply_markup=get_link_buttons(links)
-        )
-    except FloodWait as e:
-        await asyncio.sleep(e.value)
-        await msg.reply_text(
-            MSG_LINKS.format(
-                file_name=links['media_name'],
-                file_size=links['media_size'],
-                download_link=links['online_link'],
-                stream_link=links['stream_link']
-            ),
-            quote=True,
-            parse_mode=enums.ParseMode.MARKDOWN,
-            disable_web_page_preview=True,
-            reply_markup=get_link_buttons(links)
-        )
+    await with_flood_retry(lambda: msg.reply_text(
+        MSG_LINKS.format(
+            file_name=links['media_name'],
+            file_size=links['media_size'],
+            download_link=links['online_link'],
+            stream_link=links['stream_link']
+        ),
+        quote=True,
+        parse_mode=enums.ParseMode.MARKDOWN,
+        disable_web_page_preview=True,
+        reply_markup=get_link_buttons(links)
+    ))
 
 
 @StreamBot.on_message(filters.command("link") & ~filters.private)
 async def link_handler(bot: Client, msg: Message, **kwargs):
     async def _actual_link_handler(client: Client, message: Message, **handler_kwargs):
+        chat = message.chat
+        if chat is None or chat.id is None:
+            logger.error(f"Message {message.id} has no chat ID. Ignoring.")
+            return
+        chat_id = chat.id
         shortener_val = await validate_request_common(client, message)
         if shortener_val is None:
             return
         if message.from_user and not await db.is_user_exist(message.from_user.id):
-            invite_link = f"https://t.me/{client.me.username}?start=start"
-            try:
-                await message.reply_text(
-                    MSG_ERROR_START_BOT.format(invite_link=invite_link),
-                    disable_web_page_preview=True,
-                    parse_mode=enums.ParseMode.MARKDOWN,
-                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(MSG_BUTTON_START_CHAT, url=invite_link)]]),
-                    quote=True
-                )
-            except FloodWait as e:
-                await asyncio.sleep(e.value)
-                await message.reply_text(
-                    MSG_ERROR_START_BOT.format(invite_link=invite_link),
-                    disable_web_page_preview=True,
-                    parse_mode=enums.ParseMode.MARKDOWN,
-                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(MSG_BUTTON_START_CHAT, url=invite_link)]]),
-                    quote=True
-                )
+            me = client.me
+            if me is None or not me.username:
+                logger.error("Bot username unavailable; cannot build start link.")
+                return
+            invite_link = f"https://t.me/{me.username}?start=start"
+            await with_flood_retry(lambda: message.reply_text(
+                MSG_ERROR_START_BOT.format(invite_link=invite_link),
+                disable_web_page_preview=True,
+                parse_mode=enums.ParseMode.MARKDOWN,
+                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(MSG_BUTTON_START_CHAT, url=invite_link)]]),
+                quote=True
+            ))
             return
 
-        if (message.chat.type in [enums.ChatType.GROUP, enums.ChatType.SUPERGROUP]
-                and not await is_admin(client, message.chat.id)):
+        if (chat.type in [enums.ChatType.GROUP, enums.ChatType.SUPERGROUP]
+                and not await is_admin(client, chat_id)):
             await reply_user_err(message, MSG_ERROR_NOT_ADMIN)
             return
 
@@ -255,7 +193,7 @@ async def link_handler(bot: Client, msg: Message, **kwargs):
 
         notification_msg = handler_kwargs.get('notification_msg')
 
-        parts = message.text.split()
+        parts = (message.text or "").split()
         num_files = 1
         if len(parts) > 1:
             try:
@@ -269,11 +207,7 @@ async def link_handler(bot: Client, msg: Message, **kwargs):
                 await reply_user_err(message, MSG_ERROR_INVALID_NUMBER)
                 return
 
-        try:
-            status_msg = await message.reply_text(MSG_PROCESSING_REQUEST, quote=True)
-        except FloodWait as e:
-            await asyncio.sleep(e.value)
-            status_msg = await message.reply_text(MSG_PROCESSING_REQUEST, quote=True)
+        status_msg = await with_flood_retry(lambda: message.reply_text(MSG_PROCESSING_REQUEST, quote=True))
         shortener_val = handler_kwargs.get('shortener', shortener_val)
         if num_files == 1:
             await process_single(client, message, message.reply_to_message, status_msg, shortener_val, notification_msg=notification_msg)
@@ -301,11 +235,7 @@ async def private_receive_handler(bot: Client, msg: Message, **kwargs):
         notification_msg = handler_kwargs.get('notification_msg')
 
         await log_newusr(client, message.from_user.id, message.from_user.first_name or "")
-        try:
-            status_msg = await message.reply_text(MSG_PROCESSING_FILE, quote=True)
-        except FloodWait as e:
-            await asyncio.sleep(e.value)
-            status_msg = await message.reply_text(MSG_PROCESSING_FILE, quote=True)
+        status_msg = await with_flood_retry(lambda: message.reply_text(MSG_PROCESSING_FILE, quote=True))
         await process_single(client, message, message, status_msg, shortener_val, notification_msg=notification_msg)
 
     await handle_rate_limited_request(bot, msg, _actual_private_receive_handler, **kwargs)
@@ -322,25 +252,26 @@ async def channel_receive_handler(bot: Client, msg: Message):
     async def _actual_channel_receive_handler(client: Client, message: Message, **handler_kwargs):
         if not Var.CHANNEL:
             return
+        chat = message.chat
+        if chat is None or chat.id is None:
+            logger.error(f"Message {message.id} has no chat ID. Ignoring.")
+            return
+        chat_id = chat.id
         notification_msg = handler_kwargs.get('notification_msg')
 
-        is_banned_statically = hasattr(Var, 'BANNED_CHANNELS') and message.chat.id in Var.BANNED_CHANNELS
-        is_banned_dynamically = await db.is_channel_banned(message.chat.id) is not None
+        is_banned_statically = hasattr(Var, 'BANNED_CHANNELS') and chat_id in Var.BANNED_CHANNELS
+        is_banned_dynamically = await db.is_channel_banned(chat_id) is not None
 
         if is_banned_statically or is_banned_dynamically:
             try:
-                try:
-                    await client.leave_chat(message.chat.id)
-                except FloodWait as e:
-                    await asyncio.sleep(e.value)
-                    await client.leave_chat(message.chat.id)
+                await with_flood_retry(lambda: client.leave_chat(chat_id))
             except Exception as e:
-                logger.error(f"Error leaving banned channel {message.chat.id}: {e}")
+                logger.error(f"Error leaving banned channel {chat_id}: {e}")
             return
-        if not await is_admin(client, message.chat.id):
+        if not await is_admin(client, chat_id):
             logger.debug(
-                f"Bot is not admin in channel {message.chat.id} "
-                f"({message.chat.title or 'Unknown'}). Ignoring message.")
+                f"Bot is not admin in channel {chat_id} "
+                f"({chat.title or 'Unknown'}). Ignoring message.")
             return
 
         try:
@@ -362,44 +293,32 @@ async def channel_receive_handler(bot: Client, msg: Message):
                     stored_msg = await fwd_media(message)
                     if not stored_msg:
                         logger.error(
-                            f"Failed to forward media from channel {message.chat.id}. Ignoring.")
+                            f"Failed to forward media from channel {chat_id}. Ignoring.")
                         return
                 links = await gen_links(stored_msg, shortener=shortener_val)
                 reply_to_message_id = stored_msg.id
-            source_info = message.chat.title or "Unknown Channel"
+            source_info = chat.title or "Unknown Channel"
             # When we reused an existing canonical BIN copy, stored_msg is intentionally
             # None so send_channel_links falls back to StreamBot.send_message(...,
             # reply_to_message_id=...) and keeps the log threaded to the canonical message.
 
             if notification_msg:
                 try:
-                    try:
-                        await notification_msg.edit_text(
-                            MSG_NEW_FILE_REQUEST.format(
-                                source_info=source_info,
-                                id_=message.chat.id,
-                                online_link=links['online_link'],
-                                stream_link=links['stream_link']
-                            ),
-                            disable_web_page_preview=True
-                        )
-                    except FloodWait as e:
-                        await asyncio.sleep(e.value)
-                        await notification_msg.edit_text(
-                            MSG_NEW_FILE_REQUEST.format(
-                                source_info=source_info,
-                                id_=message.chat.id,
-                                online_link=links['online_link'],
-                                stream_link=links['stream_link']
-                            ),
-                            disable_web_page_preview=True
-                        )
+                    await with_flood_retry(lambda: notification_msg.edit_text(
+                        MSG_NEW_FILE_REQUEST.format(
+                            source_info=source_info,
+                            id_=chat_id,
+                            online_link=links['online_link'],
+                            stream_link=links['stream_link']
+                        ),
+                        disable_web_page_preview=True
+                    ))
                 except Exception as e:
                     logger.error(f"Error editing notification message with links: {e}", exc_info=True)
                     await send_channel_links(
                         links,
                         source_info,
-                        message.chat.id,
+                        chat_id,
                         target_msg=stored_msg,
                         reply_to_message_id=reply_to_message_id
                     )
@@ -407,17 +326,13 @@ async def channel_receive_handler(bot: Client, msg: Message):
                 await send_channel_links(
                     links,
                     source_info,
-                    message.chat.id,
+                    chat_id,
                     target_msg=stored_msg,
                     reply_to_message_id=reply_to_message_id
                 )
 
             try:
-                try:
-                    await message.edit_reply_markup(reply_markup=get_link_buttons(links))
-                except FloodWait as e:
-                    await asyncio.sleep(e.value)
-                    await message.edit_reply_markup(reply_markup=get_link_buttons(links))
+                await with_flood_retry(lambda: message.edit_reply_markup(reply_markup=get_link_buttons(links)))
             except (MessageNotModified, MessageDeleteForbidden, MessageIdInvalid):
                 logger.debug(f"Failed to edit reply markup for message {message.id} due to not modified, permissions or invalid ID. Sending new link instead.")
                 await send_link(message, links)
@@ -445,12 +360,18 @@ async def process_single(
     bot: Client,
     msg: Message,
     file_msg: Message,
-    status_msg: Message,
+    status_msg: Optional[Message],
     shortener_val: bool,
     original_request_msg: Optional[Message] = None,
     notification_msg: Optional[Message] = None
 ):
     try:
+        chat = msg.chat
+        if chat is None:
+            logger.error(f"Message {msg.id} has no chat. Skipping.")
+            if status_msg:
+                await safe_delete_message(status_msg)
+            return None
         canonical_record, stored_msg, reused_existing = await get_or_create_canonical_file(file_msg, fwd_media)
         if reused_existing and stored_msg:
             await safe_delete_message(stored_msg)
@@ -488,9 +409,10 @@ async def process_single(
                 await send_link(msg, links)
         elif not original_request_msg:
             await send_link(msg, links)
-        if msg.chat.type != enums.ChatType.PRIVATE and msg.from_user and not original_request_msg:
-            await send_dm_links(bot, msg.from_user.id, links, msg.chat.title or "the chat")
+        if chat.type != enums.ChatType.PRIVATE and msg.from_user and not original_request_msg:
+            await send_dm_links(bot, msg.from_user.id, links, chat.title or "the chat")
         source_msg = original_request_msg if original_request_msg else msg
+        source_chat = source_msg.chat
         source_info = ""
         source_id = 0
         if source_msg.from_user:
@@ -498,27 +420,17 @@ async def process_single(
             if not source_info:
                 source_info = f"@{source_msg.from_user.username}" if source_msg.from_user.username else "Unknown User"
             source_id = source_msg.from_user.id
-        elif source_msg.chat.type == enums.ChatType.CHANNEL:
-            source_info = source_msg.chat.title or "Unknown Channel"
-            source_id = source_msg.chat.id
+        elif source_chat is not None and source_chat.type == enums.ChatType.CHANNEL and source_chat.id is not None:
+            source_info = source_chat.title or "Unknown Channel"
+            source_id = source_chat.id
         if source_info and source_id:
-            try:
-                await send_channel_links(
-                    links,
-                    source_info,
-                    source_id,
-                    target_msg=stored_msg,
-                    reply_to_message_id=canonical_reply_id
-                )
-            except FloodWait as e:
-                await asyncio.sleep(e.value)
-                await send_channel_links(
-                    links,
-                    source_info,
-                    source_id,
-                    target_msg=stored_msg,
-                    reply_to_message_id=canonical_reply_id
-                )
+            await send_channel_links(
+                links,
+                source_info,
+                source_id,
+                target_msg=stored_msg,
+                reply_to_message_id=canonical_reply_id
+            )
         if status_msg:
             await safe_delete_message(status_msg)
         return links
@@ -543,6 +455,13 @@ async def process_batch(
     shortener_val: bool,
     notification_msg: Optional[Message] = None
 ):
+    chat = msg.chat
+    if chat is None or chat.id is None:
+        logger.error(f"Message {msg.id} has no chat ID. Skipping.")
+        if status_msg:
+            await safe_delete_message(status_msg)
+        return
+    chat_id = chat.id
     processed = 0
     failed = 0
     links_list = []
@@ -550,38 +469,22 @@ async def process_batch(
         batch_size = min(BATCH_SIZE, count - batch_start)
         batch_ids = list(range(start_id + batch_start, start_id + batch_start + batch_size))
         try:
-            try:
-                await status_msg.edit_text(
-                    MSG_PROCESSING_BATCH.format(
-                        batch_number=(batch_start // BATCH_SIZE) + 1,
-                        total_batches=(count + BATCH_SIZE - 1) // BATCH_SIZE,
-                        file_count=batch_size
-                    )
+            await with_flood_retry(lambda: status_msg.edit_text(
+                MSG_PROCESSING_BATCH.format(
+                    batch_number=(batch_start // BATCH_SIZE) + 1,
+                    total_batches=(count + BATCH_SIZE - 1) // BATCH_SIZE,
+                    file_count=batch_size
                 )
-            except FloodWait as e:
-                await asyncio.sleep(e.value)
-                await status_msg.edit_text(
-                    MSG_PROCESSING_BATCH.format(
-                        batch_number=(batch_start // BATCH_SIZE) + 1,
-                        total_batches=(count + BATCH_SIZE - 1) // BATCH_SIZE,
-                        file_count=batch_size
-                    )
-                )
+            ))
         except MessageNotModified:
             pass
         try:
-            try:
-                messages = await bot.get_messages(msg.chat.id, batch_ids)
-            except FloodWait as e:
-                await asyncio.sleep(e.value)
-                messages = await bot.get_messages(msg.chat.id, batch_ids)
-            if messages is None:
-                messages = []
+            messages = as_messages(await with_flood_retry(lambda: bot.get_messages(chat_id, batch_ids)))
         except Exception as e:
             logger.error(f"Error getting messages in batch: {e}", exc_info=True)
             messages = []
         for m in messages:
-            if m and m.media:
+            if m.media:
                 links = await process_single(bot, msg, m, None, shortener_val, original_request_msg=msg)
                 if links:
                     links_list.append(links['online_link'])
@@ -592,81 +495,44 @@ async def process_batch(
                 failed += 1
         if (processed + failed) % BATCH_UPDATE_INTERVAL == 0 or (processed + failed) == count:
             try:
-                try:
-                    await status_msg.edit_text(
-                        MSG_PROCESSING_STATUS.format(
-                            processed=processed,
-                            total=count,
-                            failed=failed
-                        )
+                await with_flood_retry(lambda: status_msg.edit_text(
+                    MSG_PROCESSING_STATUS.format(
+                        processed=processed,
+                        total=count,
+                        failed=failed
                     )
-                except FloodWait as e:
-                    await asyncio.sleep(e.value)
-                    await status_msg.edit_text(
-                        MSG_PROCESSING_STATUS.format(
-                            processed=processed,
-                            total=count,
-                            failed=failed
-                        )
-                    )
+                ))
             except MessageNotModified:
                 pass
     for i in range(0, len(links_list), LINK_CHUNK_SIZE):
         chunk = links_list[i:i+LINK_CHUNK_SIZE]
         chunk_text = MSG_BATCH_LINKS_READY.format(count=len(chunk)) + f"\n\n<code>{chr(10).join(chunk)}</code>"
-        try:
-            await msg.reply_text(
-                chunk_text,
-                quote=True,
-                disable_web_page_preview=True,
-                parse_mode=enums.ParseMode.HTML
-            )
-        except FloodWait as e:
-            await asyncio.sleep(e.value)
-            await msg.reply_text(
-                chunk_text,
-                quote=True,
-                disable_web_page_preview=True,
-                parse_mode=enums.ParseMode.HTML
-            )
-        if msg.chat.type != enums.ChatType.PRIVATE and msg.from_user:
+        await with_flood_retry(lambda: msg.reply_text(
+            chunk_text,
+            quote=True,
+            disable_web_page_preview=True,
+            parse_mode=enums.ParseMode.HTML
+        ))
+        if chat.type != enums.ChatType.PRIVATE and msg.from_user:
+            user_id = msg.from_user.id
             try:
-                try:
-                    await bot.send_message(
-                        chat_id=msg.from_user.id,
-                        text=MSG_DM_BATCH_PREFIX.format(chat_title=msg.chat.title or "the chat") + "\n" + chunk_text,
-                        disable_web_page_preview=True,
-                        parse_mode=enums.ParseMode.HTML
-                    )
-                except FloodWait as e:
-                    await asyncio.sleep(e.value)
-                    await bot.send_message(
-                        chat_id=msg.from_user.id,
-                        text=MSG_DM_BATCH_PREFIX.format(chat_title=msg.chat.title or "the chat") + "\n" + chunk_text,
-                        disable_web_page_preview=True,
-                        parse_mode=enums.ParseMode.HTML
-                    )
+                await with_flood_retry(lambda: bot.send_message(
+                    chat_id=user_id,
+                    text=MSG_DM_BATCH_PREFIX.format(chat_title=chat.title or "the chat") + "\n" + chunk_text,
+                    disable_web_page_preview=True,
+                    parse_mode=enums.ParseMode.HTML
+                ))
             except Exception as e:
                 logger.error(f"Error sending DM in batch: {e}", exc_info=True)
                 await reply_user_err(msg, MSG_ERROR_DM_FAILED)
         if i + LINK_CHUNK_SIZE < len(links_list):
             await asyncio.sleep(MESSAGE_DELAY)
-    try:
-        await status_msg.edit_text(
-            MSG_PROCESSING_RESULT.format(
-                processed=processed,
-                total=count,
-                failed=failed
-            )
+    await with_flood_retry(lambda: status_msg.edit_text(
+        MSG_PROCESSING_RESULT.format(
+            processed=processed,
+            total=count,
+            failed=failed
         )
-    except FloodWait as e:
-        await asyncio.sleep(e.value)
-        await status_msg.edit_text(
-            MSG_PROCESSING_RESULT.format(
-                processed=processed,
-                total=count,
-                failed=failed
-            )
-        )
+    ))
     if notification_msg:
         await safe_delete_message(notification_msg)

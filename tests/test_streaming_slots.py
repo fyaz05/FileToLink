@@ -44,7 +44,7 @@ class FakeStreamer:
 @pytest.fixture
 async def server(monkeypatch):
     """Localhost app serving the real routes with a controllable streamer."""
-    monkeypatch.setattr(sr, "parse_media_request", lambda path, query: (1, "abcdef"))
+    monkeypatch.setattr(sr, "parse_media_request", lambda path: (1, "abcdef"))
     holder = {"streamer": FakeStreamer()}
     monkeypatch.setattr(sr, "get_streamer", lambda client_id: holder["streamer"])
 
@@ -58,7 +58,7 @@ async def server(monkeypatch):
     await runner.setup()
     site = web.TCPSite(runner, "127.0.0.1", 0)
     await site.start()
-    port = site._server.sockets[0].getsockname()[1]
+    port = site.port
 
     yield f"http://127.0.0.1:{port}/1234567890abcdef", holder
 

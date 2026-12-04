@@ -9,6 +9,7 @@ import cloudscraper
 from abc import ABC, abstractmethod
 from base64 import b64encode
 from random import random, choice
+from typing import Any
 from urllib.parse import quote
 from Thunder.vars import Var
 from Thunder.utils.logger import logger
@@ -18,6 +19,10 @@ REQUEST_TIMEOUT_SECONDS = 10
 
 
 class ShortenerPlugin(ABC):
+    # Injected by ShortenerSystem.initialize(); part of every plugin's contract.
+    session: Any
+    domain: str
+
     @classmethod
     @abstractmethod
     def matches(cls, domain: str) -> bool:
@@ -111,11 +116,11 @@ class GenericShortenerPlugin(ShortenerPlugin):
 class ShortenerSystem:
     def __init__(self):
         self.session = None
-        self.plugin = None
+        self.plugin: ShortenerPlugin | None = None
         self.ready = False
         self._lock = asyncio.Lock()
 
-    def _get_plugin_class(self, domain: str):
+    def _get_plugin_class(self, domain: str) -> type[ShortenerPlugin]:
         for plugin_class in ShortenerPlugin.__subclasses__():
             if plugin_class.matches(domain):
                 return plugin_class
@@ -159,7 +164,7 @@ class ShortenerSystem:
             return False
 
     async def short_url(self, url: str) -> str:
-        if not self.ready:
+        if not self.ready or self.plugin is None:
             return url
 
         async with self._lock:

@@ -27,6 +27,7 @@ from pymongo.errors import (
 )
 
 from Thunder.utils.config_values import HEADER, FOOTER
+from Thunder.utils.flood_wait import flood_wait_seconds
 from Thunder.utils.logger import logger
 from Thunder.utils.messages import (
     MSG_PREFLIGHT_API_REJECTED,
@@ -170,7 +171,7 @@ class Report:
 def _describe(exc: BaseException, subject: str = "the database") -> str:
     """A short, operator-readable reason. Never leaks a secret."""
     if isinstance(exc, FloodWait):
-        return f"Telegram asked this account to wait {int(exc.value)} seconds"
+        return f"Telegram asked this account to wait {flood_wait_seconds(exc)} seconds"
     if isinstance(exc, ServerSelectionTimeoutError):
         return "the database did not answer in time"
     if isinstance(exc, asyncio.TimeoutError):

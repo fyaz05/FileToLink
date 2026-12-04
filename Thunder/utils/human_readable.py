@@ -4,7 +4,7 @@ from Thunder.utils.logger import logger
 
 _UNITS = ('', 'K', 'M', 'G', 'T', 'P', 'E', 'Z', 'Y')
 
-def humanbytes(size: int, decimal_places: int = 2) -> str:
+def humanbytes(size: float, decimal_places: int = 2) -> str:
     try:
         if not size:
             return "0 B"

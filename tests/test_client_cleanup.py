@@ -2,9 +2,11 @@
 import asyncio
 
 import pytest
+from pyrogram.errors import FloodWait
 
 from Thunder.bot import cleanup_registry, multi_clients
 from Thunder.bot.clients import cleanup_clients
+from Thunder.utils import flood_wait
 
 
 class FakeClient:
@@ -149,3 +151,50 @@ async def test_cleanup_clients_propagates_timeout_cancellation():
     with pytest.raises(asyncio.TimeoutError):
         await asyncio.wait_for(cleanup_clients(), timeout=0.05)
     assert calls == 1
+
+
+async def test_cleanup_clients_does_not_nest_flood_wait_retries(monkeypatch):
+    class AlwaysFlood(FakeClient):
+        async def stop(self, block=True):
+            self.stop_calls += 1
+            raise FloodWait(value=0)
+
+    async def no_sleep(_delay):
+        pass
+
+    monkeypatch.setattr(flood_wait.asyncio, "sleep", no_sleep)
+    flooding = AlwaysFlood(initialized=True)
+    good = FakeClient(initialized=True)
+    multi_clients[0] = flooding
+    multi_clients[1] = good
+
+    await cleanup_clients()
+
+    assert flooding.stop_calls == 2
+    assert good.stop_calls == 1
+
+
+async def test_closes_unconnected_client_storage():
+    class Storage:
+        def __init__(self):
+            self.conn = object()
+            self.close_calls = 0
+
+        async def close(self):
+            self.close_calls += 1
+            self.conn = None
+
+    class StoredClient(FakeClient):
+        def __init__(self):
+            super().__init__(initialized=False, connected=False)
+            self.storage = Storage()
+
+    client = StoredClient()
+    cleanup_registry[1] = client
+
+    await cleanup_clients()
+
+    assert client.stop_calls == 0
+    assert client.storage.close_calls == 1
+    assert client.storage.conn is None
+    assert 1 not in cleanup_registry
