@@ -50,15 +50,23 @@ class ByteStreamer:
         last_error: Exception | None = None
         started_stream = False
         while True:
+            yielded_chunks = 0
             try:
                 target = await self.get_message(media_ref) if isinstance(media_ref, int) else media_ref
                 async for chunk in self.client.stream_media(
                     target, offset=chunk_offset, limit=chunk_limit
                 ):
                     started_stream = True
+                    yielded_chunks += 1
                     yield chunk
                 return
             except FloodWait as e:
+                if yielded_chunks:
+                    chunk_offset += yielded_chunks
+                    if chunk_limit > 0:
+                        chunk_limit = max(chunk_limit - yielded_chunks, 0)
+                        if chunk_limit == 0:
+                            return
                 logger.debug(f"FloodWait: stream_file, sleep {e.value}s")
                 await sleep_flood_wait(e)
             except Exception as e:
