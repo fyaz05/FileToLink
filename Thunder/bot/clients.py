@@ -65,7 +65,7 @@ async def _stop_client_storage(client_id: int, client) -> None:
 
 async def _close_failed_client(client_id: int, client) -> None:
     for guard, action, label in (
-        (_client_active, lambda: client.stop(), "stopping"),
+        (_client_active, lambda: with_flood_retry(lambda: client.stop()), "stopping"),
         (_client_has_open_storage, lambda: close_client_storage(client), "closing storage for"),
     ):
         if not guard(client):

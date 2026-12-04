@@ -3,7 +3,7 @@ import asyncio
 
 import pytest
 from pyrogram.enums import ChatMemberStatus
-from pyrogram.errors import Unauthorized
+from pyrogram.errors import FloodWait, Unauthorized
 from pyrogram.types import ChatMember, ChatPrivileges, User
 
 from Thunder.bot import clients as clients_module
@@ -185,6 +185,35 @@ async def test_a_failed_start_that_cannot_stop_aborts_and_remains_cleanable(monk
     assert client.stop_calls == 2
     assert not client.is_connected
     assert 1 not in clients_module.cleanup_registry
+
+
+async def test_a_failed_start_retries_flood_wait_while_stopping(monkeypatch):
+    class FloodStopClient:
+        is_initialized = False
+        is_connected = True
+        instances = []
+
+        def __init__(self, **kwargs):
+            self.stop_calls = 0
+            self.instances.append(self)
+
+        async def start(self):
+            raise OSError("network unreachable")
+
+        async def stop(self, block=True):
+            self.stop_calls += 1
+            if self.stop_calls == 1:
+                raise FloodWait(value=0)
+            self.is_connected = False
+
+    install(monkeypatch, FloodStopClient, {1: ("MULTI_TOKEN1", "123456:ok")})
+    report = preflight.Report()
+    await clients_module.initialize_clients(report)
+    client = FloodStopClient.instances[0]
+    assert client.stop_calls == 2
+    assert not client.is_connected
+    assert 1 not in clients_module.cleanup_registry
+    assert any(status == WARN for status, _text in report.warnings)
 
 
 async def test_a_cancelled_failed_client_stop_keeps_it_available_for_cleanup(monkeypatch):
