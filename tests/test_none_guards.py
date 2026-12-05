@@ -513,24 +513,26 @@ async def test_force_channel_check_sleeps_out_a_premium_wait(monkeypatch):
     """Regression: only FloodWait was caught, so a premium flood failed the
     membership check instead of being waited out."""
     calls = []
+    slept = []
 
     class PremiumOnceClient:
         async def get_chat_member(self, channel_id, user_id):
             calls.append((channel_id, user_id))
             if len(calls) == 1:
-                raise FloodPremiumWait(value=0)
+                raise FloodPremiumWait(value=3)
             return object()
 
-    async def no_sleep(_e):
-        pass
+    async def fake_sleep(delay):
+        slept.append(delay)
 
     monkeypatch.setattr(Var, "FORCE_CHANNEL_ID", -1001234567890)
-    monkeypatch.setattr(force_channel, "sleep_flood_wait", no_sleep)
+    monkeypatch.setattr(flood_wait.asyncio, "sleep", fake_sleep)
     msg = FakeMessage(from_user=User(id=5, first_name="Ada"))
     result = await force_channel.force_channel_check(
         as_client(PremiumOnceClient()), as_message(msg))
     assert result is True
     assert len(calls) == 2
+    assert slept == [3]
 
 
 async def test_broadcast_cleans_up_state_when_status_retry_fails(monkeypatch):

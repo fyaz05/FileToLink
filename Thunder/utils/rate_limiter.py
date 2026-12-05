@@ -11,11 +11,11 @@ from collections import deque
 from collections.abc import Callable
 
 from pyrogram import Client
-from pyrogram.errors import Flood, RPCError
+from pyrogram.errors import RPCError
 from pyrogram.types import Message
 
 from Thunder.utils.database import db
-from Thunder.utils.flood_wait import flood_wait_seconds, sleep_flood_wait, with_flood_retry
+from Thunder.utils.flood_wait import FLOOD_WAIT_ERRORS, flood_wait_seconds, sleep_flood_wait, with_flood_retry
 from Thunder.utils.logger import logger
 from Thunder.utils.messages import (
     MSG_RATE_LIMIT_QUEUE_FULL,
@@ -229,7 +229,7 @@ class RateLimiter:
                     request_data = queue.popleft()
 
                 user_id = request_data['user_id']
-                processed = False
+                requeued = False
                 if not self.is_owner(user_id) and not await self.check_limits(user_id, record=True):
                     if not self._shutdown:
                         await self._requeue_request(request_data, queue_type)
@@ -250,9 +250,7 @@ class RateLimiter:
                         file_times = self.file_processing_times.setdefault(file_identifier, deque(maxlen=100))
                         file_times.append(processing_time)
 
-                    processed = True
-
-                except Flood as e:
+                except FLOOD_WAIT_ERRORS as e:
                     if not self._shutdown:
                         logger.warning(
                             f"{type(e).__name__} for user {user_id}, waiting "
@@ -260,15 +258,16 @@ class RateLimiter:
                         await sleep_flood_wait(e)
                         if not self._shutdown:
                             await self._requeue_request(request_data, queue_type)
+                            requeued = True
                 except Exception as e:
                     logger.error(f"Error processing queued request for user {user_id}: {e}", exc_info=True)
-                    processed = True
                 finally:
-                    async with self.request_lock:
-                        if processed and user_id in self.user_queue_counts:
-                            self.user_queue_counts[user_id] -= 1
-                            if self.user_queue_counts[user_id] <= 0:
-                                self.user_queue_counts.pop(user_id, None)
+                    if not requeued:
+                        async with self.request_lock:
+                            if user_id in self.user_queue_counts:
+                                self.user_queue_counts[user_id] -= 1
+                                if self.user_queue_counts[user_id] <= 0:
+                                    self.user_queue_counts.pop(user_id, None)
 
             except asyncio.CancelledError:
                 logger.debug("Request executor cancelled, shutting down.")
@@ -488,7 +487,7 @@ async def _send_notification(
         else:
             logger.debug("Skipping notification for channel message (no from_user)")
             return None
-    except (Flood, RPCError) as e:
+    except RPCError as e:
         user_id = message.from_user.id if message.from_user else "channel"
         logger.warning(f"Error sending notification to user {user_id}: {e}")
     except Exception as e:

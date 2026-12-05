@@ -9,7 +9,6 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from pymongo.errors import DuplicateKeyError
-from pyrogram.errors import Flood
 from pyrogram.types import Message
 
 from Thunder.bot import StreamBot
@@ -421,8 +420,6 @@ async def get_or_create_canonical_file(
                                 f"Failed to delete stored message {stored_message.id} in BIN_CHANNEL: {e}",
                                 exc_info=True,
                             )
-                    raise
-                except Flood:
                     raise
                 except Exception as e:
                     logger.error(f"Error creating canonical file for {file_unique_id}: {e}", exc_info=True)

@@ -3,12 +3,12 @@ import asyncio
 import math
 from collections.abc import Awaitable, Callable
 
-from pyrogram.errors import Flood
+from pyrogram.errors import Flood, FloodPremiumWait, FloodWait
 
 from Thunder.utils.logger import logger
 
-# Every flood kind (FLOOD_WAIT_X, FLOOD_PREMIUM_WAIT_X, ...) shares Flood's code and .value.
-FLOOD_WAIT_ERRORS = (Flood,)
+# Rate-limit wait errors that carry a retry delay (unlike 2FA/takeout/slowmode Flood errors).
+FLOOD_WAIT_ERRORS = (FloodWait, FloodPremiumWait)
 UNKNOWN_WAIT = 60
 
 
@@ -27,7 +27,7 @@ def flood_wait_seconds(e: Flood) -> int | float:
     return value if value >= 0 else 0
 
 
-async def sleep_flood_wait(e: Flood) -> None:
+async def sleep_flood_wait(e: FloodWait | FloodPremiumWait) -> None:
     """Sleep out a flood error without retrying."""
     await asyncio.sleep(flood_wait_seconds(e))
 

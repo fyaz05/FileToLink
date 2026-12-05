@@ -390,25 +390,27 @@ async def test_executor_requeues_after_a_premium_flood(limiter, monkeypatch):
     """Regression: the executor only caught FloodWait, so a premium flood
     fell into the generic handler and silently dropped the request."""
     attempts = []
-    completed = []
+    slept = []
+    done = asyncio.Event()
 
     async def flaky():
         attempts.append(1)
         if len(attempts) == 1:
-            raise FloodPremiumWait(value=0)
-        completed.append(True)
+            raise FloodPremiumWait(value=2)
+        done.set()
 
-    async def no_sleep(_e):
-        pass
+    real_sleep = asyncio.sleep
 
-    monkeypatch.setattr("Thunder.utils.rate_limiter.sleep_flood_wait", no_sleep)
+    async def fake_sleep(delay):
+        slept.append(delay)
+
+    monkeypatch.setattr("Thunder.utils.flood_wait.asyncio.sleep", fake_sleep)
     await limiter.add_to_queue(flaky, Var.OWNER_ID)
     task = asyncio.create_task(limiter.request_executor())
     try:
-        for _ in range(100):
-            if completed:
-                break
-            await asyncio.sleep(0.02)
+        await asyncio.wait_for(done.wait(), timeout=2.0)
+        # Allow the finally block to decrement user_queue_counts.
+        await real_sleep(0)
     finally:
         task.cancel()
         try:
@@ -416,5 +418,6 @@ async def test_executor_requeues_after_a_premium_flood(limiter, monkeypatch):
         except asyncio.CancelledError:
             pass
 
-    assert completed == [True]
     assert len(attempts) == 2
+    assert slept == [2]
+    assert limiter.user_queue_counts == {}

@@ -5,10 +5,10 @@ Answers with a join button and a re-check callback when membership is missing.
 
 
 from pyrogram import Client
-from pyrogram.errors import Flood, UserNotParticipant
+from pyrogram.errors import UserNotParticipant
 from pyrogram.types import Chat, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
-from Thunder.utils.flood_wait import flood_wait_seconds, sleep_flood_wait, with_flood_retry
+from Thunder.utils.flood_wait import FLOOD_WAIT_ERRORS, flood_wait_seconds, sleep_flood_wait, with_flood_retry
 from Thunder.utils.logger import logger
 from Thunder.utils.messages import MSG_COMMUNITY_CHANNEL
 from Thunder.vars import Var
@@ -55,7 +55,7 @@ async def force_channel_check(client: Client, message: Message):
                     )
                     return False
                 return True
-            except Flood as e:
+            except FLOOD_WAIT_ERRORS as e:
                 logger.debug(f"{type(e).__name__} in force_channel_check, sleeping for {flood_wait_seconds(e)}s")
                 await sleep_flood_wait(e)
     except UserNotParticipant:

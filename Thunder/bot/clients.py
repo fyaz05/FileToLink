@@ -5,7 +5,7 @@ import inspect
 from functools import partial
 
 from pyrogram import Client
-from pyrogram.errors import Flood, Unauthorized
+from pyrogram.errors import Unauthorized
 
 from Thunder.bot import (
     StreamBot,
@@ -16,7 +16,7 @@ from Thunder.bot import (
     work_loads,
 )
 from Thunder.utils.config_parser import TokenParser
-from Thunder.utils.flood_wait import with_flood_retry
+from Thunder.utils.flood_wait import FLOOD_WAIT_ERRORS, with_flood_retry
 from Thunder.utils.logger import logger
 from Thunder.utils.messages import MSG_SECONDARY_CLIENT_START_FAILED
 from Thunder.utils.preflight import (
@@ -104,7 +104,7 @@ async def cleanup_clients():
                         raise
                     logger.warning("Client cleanup was interrupted; continuing")
                     break
-                except Flood as e:
+                except FLOOD_WAIT_ERRORS as e:
                     logger.error(f"Error stopping client {client_id}: {e}", exc_info=True)
                     break
                 except KeyboardInterrupt:

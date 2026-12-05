@@ -31,14 +31,19 @@ class FloodingClient:
         self,
         total_chunks,
         floods_after=(),
+        flood_after_limit=False,
         *,
         error_factory=None,
+        fetch_errors=(),
         stream_errors=(),
     ):
         self.total_chunks = total_chunks
         self.floods_after = list(floods_after)
+        self.flood_after_limit = flood_after_limit
         self.error_factory = error_factory or (lambda: FloodWait(value=FLOOD_SECONDS))
+        self.fetch_errors = list(fetch_errors)
         self.stream_errors = list(stream_errors)
+        self.limit_flooded = False
         self.closed = False
         self.calls = []
         self.get_message_calls = []
@@ -48,6 +53,10 @@ class FloodingClient:
     async def get_messages(self, chat_id, message_id):
         self.get_message_calls.append((chat_id, message_id))
         self.fetch_count += 1
+        if self.fetch_errors:
+            err = self.fetch_errors.pop(0)
+            if err is not None:
+                raise err
         return make_media_message(message_id, file_ref=f"ref-{self.fetch_count}")
 
     async def stream_media(self, target, offset=0, limit=0):
@@ -71,6 +80,9 @@ class FloodingClient:
                 raise self.error_factory()
             delivered += 1
             yield f"chunk-{index}"
+        if self.flood_after_limit and not self.limit_flooded:
+            self.limit_flooded = True
+            raise self.error_factory()
 
 
 @pytest.fixture
@@ -161,7 +173,7 @@ async def test_limited_range_computes_exact_chunk_limit(offset, limit, expected_
 
 
 async def test_flood_after_the_limit_is_exhausted_returns_without_resuming(sleeps):
-    client = FloodingClient(8, floods_after=[2])
+    client = FloodingClient(8, flood_after_limit=True)
 
     got = [
         chunk
@@ -173,8 +185,7 @@ async def test_flood_after_the_limit_is_exhausted_returns_without_resuming(sleep
     assert sleeps == []
 
 
-async def test_flood_retries_stop_after_cap(sleeps, monkeypatch):
-    monkeypatch.setattr(custom_dl, "FloodBudget", lambda: FloodBudget(max_retries=3, max_seconds=300))
+async def test_flood_retries_stop_after_cap(sleeps):
     client = FloodingClient(4, floods_after=[0] * 4)
 
     with pytest.raises(StreamThrottled):
@@ -214,69 +225,63 @@ async def test_file_reference_expired_refreshes_message_and_resumes(sleeps):
     assert client.stream_targets[1].document.file_id == "ref-2"
 
 
-class TwoFloodsThenExpiry(FloodingClient):
-    """Two floods spend the budget, then a stale reference sends the stream back to fetch."""
-
-    WAIT = 150
-
-    async def get_messages(self, chat_id, message_id):
-        self.get_message_calls.append((chat_id, message_id))
-        self.fetch_count += 1
-        if self.fetch_count > 1:
-            raise FloodWait(value=self.WAIT)
-        return make_media_message(message_id, file_ref="ref-1")
-
-    async def stream_media(self, target, offset=0, limit=0):
-        self.calls.append((offset, limit))
-        self.stream_targets.append(target)
-        if len(self.calls) <= 2:
-            raise FloodWait(value=self.WAIT)
-        yield f"chunk-{offset}"
-        if len(self.calls) == 3:
-            raise FileReferenceExpired()
-
-
 async def test_a_refresh_cannot_multiply_the_flood_budget(sleeps):
     """Regression: a per-fetch budget let the refresh sleep past the per-operation cap."""
-    client = TwoFloodsThenExpiry(4)
-
-    with pytest.raises(StreamThrottled):
-        async for _ in streamer_for(client).stream_file(42):
-            pass
-
-    assert len(client.get_message_calls) == 2, "the refresh fetch is the third flood"
-    assert sleeps == [client.WAIT, client.WAIT]
-    assert sum(sleeps) <= 300, f"one stream_file may sleep at most its budget, slept {sum(sleeps)}"
-
-
-class FloodingInitialFetch(FloodingClient):
-    """The very first get_messages floods once (200s), then succeeds."""
-
-    WAIT = 200
-
-    async def get_messages(self, chat_id, message_id):
-        self.get_message_calls.append((chat_id, message_id))
-        self.fetch_count += 1
-        if self.fetch_count == 1:
-            raise FloodWait(value=self.WAIT)
-        return make_media_message(message_id, file_ref=f"ref-{self.fetch_count}")
-
-
-async def test_the_initial_fetch_shares_the_stream_flood_budget(sleeps):
-    """Regression: the initial fetch had its own budget, so one stream could sleep 600s."""
-    client = FloodingInitialFetch(
+    client = FloodingClient(
         4,
-        floods_after=[0],
-        error_factory=lambda: FloodWait(value=FloodingInitialFetch.WAIT),
+        floods_after=[0, 0],
+        error_factory=lambda: FloodWait(value=150),
+        fetch_errors=[None, FloodWait(value=150)],
+        stream_errors=[(1, FileReferenceExpired())],
     )
 
     with pytest.raises(StreamThrottled):
         async for _ in streamer_for(client).stream_file(42):
             pass
 
-    assert sleeps == [FloodingInitialFetch.WAIT], "only the initial fetch may sleep"
+    assert len(client.get_message_calls) == 2, "the refresh fetch is the third flood"
+    assert sleeps == [150, 150]
+    assert sum(sleeps) <= 300, f"one stream_file may sleep at most its budget, slept {sum(sleeps)}"
+
+
+async def test_the_initial_fetch_shares_the_stream_flood_budget(sleeps):
+    """Regression: the initial fetch had its own budget, so one stream could sleep 600s."""
+    client = FloodingClient(
+        4,
+        floods_after=[0],
+        error_factory=lambda: FloodWait(value=200),
+        fetch_errors=[FloodWait(value=200)],
+    )
+
+    with pytest.raises(StreamThrottled):
+        async for _ in streamer_for(client).stream_file(42):
+            pass
+
+    assert sleeps == [200], "only the initial fetch may sleep"
     assert len(client.calls) == 1, "the stream flood is refused, not slept"
     assert sum(sleeps) <= 300
+
+
+async def test_caller_resolved_message_shares_budget_and_refreshes_by_id(sleeps):
+    """Routes resolve Message once, pass it with the spent budget, and still refresh on expiry."""
+    budget = FloodBudget()
+    client = FloodingClient(
+        6,
+        fetch_errors=[FloodWait(value=200)],
+        floods_after=[2],
+        error_factory=lambda: FloodWait(value=150),
+        stream_errors=[(2, FileReferenceExpired())],
+    )
+    streamer = streamer_for(client)
+    target = await streamer.get_message(42, budget)
+
+    # Refresh succeeds, then the 150s flood (200 + 150 > 300) is refused by the shared budget.
+    with pytest.raises(StreamThrottled):
+        [chunk async for chunk in streamer.stream_file(target, budget=budget)]
+
+    assert len(client.get_message_calls) == 3, "initial fetch + retry + refresh via target.id"
+    assert sleeps == [200]
+    assert client.stream_targets[1].document.file_id == "ref-3"
 
 
 async def test_file_reference_exhaustion_is_retryable_not_missing(sleeps):

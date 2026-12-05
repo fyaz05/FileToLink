@@ -9,7 +9,7 @@ from contextlib import aclosing
 from typing import Any
 
 from pyrogram import Client
-from pyrogram.errors import FileReferenceExpired, Flood
+from pyrogram.errors import FileReferenceExpired, FloodPremiumWait, FloodWait
 from pyrogram.types import Message
 
 from Thunder.server.exceptions import FileNotFound, StreamRetryable, StreamThrottled
@@ -44,7 +44,7 @@ def _advance_window(chunk_offset: int, chunk_limit: int, yielded_chunks: int) ->
     return chunk_offset, chunk_limit, done
 
 
-async def _wait_for_flood(e: Flood, budget: FloodBudget, context: str) -> None:
+async def _wait_for_flood(e: FloodWait | FloodPremiumWait, budget: FloodBudget, context: str) -> None:
     """Sleep out `e` after charging it to `budget`; raise StreamThrottled when the budget is spent."""
     wait = flood_wait_seconds(e)
     if not budget.claim(wait):
@@ -162,7 +162,7 @@ class ByteStreamer:
         try:
             message = await self.get_message(message_id)
             return self.get_file_info_sync(message)
-        except StreamThrottled:
+        except StreamRetryable:
             raise  # an error dict here would be read downstream as a missing file
         except Exception as e:
             logger.debug(f"Error getting file info for {message_id}: {e}", exc_info=True)
