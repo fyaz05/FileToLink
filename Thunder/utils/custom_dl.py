@@ -12,7 +12,7 @@ from pyrogram import Client
 from pyrogram.errors import FileReferenceExpired, Flood
 from pyrogram.types import Message
 
-from Thunder.server.exceptions import FileNotFound, StreamThrottled
+from Thunder.server.exceptions import FileNotFound, StreamRetryable, StreamThrottled
 from Thunder.utils.file_properties import (
     extension_from_media_name,
     first_message,
@@ -82,18 +82,21 @@ class ByteStreamer:
         media_ref: int | Message,
         offset: int = 0,
         limit: int = 0,
+        budget: FloodBudget | None = None,
     ) -> AsyncGenerator[bytes]:
         chunk_offset = offset // CHUNK_SIZE
         chunk_limit = 0
         if limit > 0:
             chunk_limit = ((offset % CHUNK_SIZE) + limit + CHUNK_SIZE - 1) // CHUNK_SIZE
 
-        target = await self.get_message(media_ref) if isinstance(media_ref, int) else media_ref
+        # One budget for the whole operation, initial fetch included; a caller
+        # that resolved the target itself passes the budget it already spent from.
+        budget = budget or FloodBudget()
+        target = await self.get_message(media_ref, budget) if isinstance(media_ref, int) else media_ref
         refresh_id = media_ref if isinstance(media_ref, int) else getattr(target, "id", None)
 
         last_error: Exception | None = None
         started_stream = False
-        budget = FloodBudget()
         file_ref_retries = 0
 
         while True:
@@ -126,6 +129,9 @@ class ByteStreamer:
                         logger.debug(f"FileReferenceExpired: refreshing message {refresh_id}")
                         target = await self.get_message(refresh_id, budget)
                         continue
+                    # Still expired after fresh references: the file exists, so
+                    # a 404 would be a lie; ask the caller to retry instead.
+                    raise StreamRetryable(2, "Telegram file reference kept expiring") from e
                 last_error = e
                 logger.debug(f"Error streaming media: {e}", exc_info=True)
                 if started_stream:

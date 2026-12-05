@@ -37,7 +37,12 @@ class FakeStreamer:
             "file_unique_id": "abcdef123456",
         }
 
-    async def stream_file(self, media_ref, offset=0, limit=None,
+    async def get_message(self, message_id, budget=None):
+        if self.mode == "throttled_fetch":
+            raise StreamThrottled(240)
+        return object()
+
+    async def stream_file(self, media_ref, offset=0, limit=None, budget=None,
                           fallback_message_id=None, on_fallback_message=None):
         try:
             chunks = 2 if self.mode == "short" else FILE_SIZE // CHUNK
@@ -126,6 +131,31 @@ async def test_throttled_metadata_is_a_retriable_503_not_a_404(server):
             await response.read()
             assert response.status == 503
             assert response.headers["Retry-After"] == "240"
+    await wait_for_release()
+    assert work_loads[0] == 0
+
+
+async def test_throttled_target_fetch_is_a_retriable_503_before_headers(server):
+    """Regression: the target fetch ran after prepare(), so a throttle could
+    only abort a promised 200 body instead of answering 503."""
+    base, holder = server
+    holder["streamer"] = FakeStreamer("throttled_fetch")
+    async with aiohttp.ClientSession() as session:
+        async with session.get(base) as response:
+            await response.read()
+            assert response.status == 503
+            assert response.headers["Retry-After"] == "240"
+    await wait_for_release()
+    assert work_loads[0] == 0
+
+
+async def test_head_does_not_fetch_the_target(server):
+    """HEAD is headers-only; resolving the target would add a Telegram call."""
+    base, holder = server
+    holder["streamer"] = FakeStreamer("throttled_fetch")
+    async with aiohttp.ClientSession() as session:
+        async with session.head(base) as response:
+            assert response.status == 200
     await wait_for_release()
     assert work_loads[0] == 0
 

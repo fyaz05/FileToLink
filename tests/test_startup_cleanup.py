@@ -417,6 +417,38 @@ print("CLEANUP_OK")
 ''')
 
 
+def test_owner_alerts_sleep_out_a_premium_wait():
+    """Regression: notify_owner only caught FloodWait, so a premium flood
+    escaped the retry loop instead of being slept out."""
+    run_probe(r'''
+from pyrogram.errors import FloodPremiumWait
+import Thunder.__main__ as entry
+
+calls = []
+sleeps = []
+
+class Primary:
+    async def send_message(self, chat_id, text):
+        calls.append((chat_id, text))
+        if len(calls) == 1:
+            raise FloodPremiumWait(value=3)
+
+async def no_sleep(seconds):
+    sleeps.append(seconds)
+
+entry.StreamBot = Primary()
+entry.Var.OWNER_ID = 123
+entry.asyncio.sleep = no_sleep
+entry.LOOP.run_until_complete(entry.notify_owner("alert"))
+assert calls == [(123, "alert"), (123, "alert")], calls
+assert sleeps == [3]
+from Thunder.utils.logger import listener
+listener.stop()
+entry.LOOP.close()
+print("CLEANUP_OK")
+''')
+
+
 def test_check_mode_retries_floodwait_like_normal_startup():
     run_probe(r'''
 import asyncio

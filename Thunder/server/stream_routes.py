@@ -10,16 +10,18 @@ from pathlib import Path
 from urllib.parse import quote, unquote
 
 from aiohttp import web
+from pyrogram.types import Message
 
 from Thunder import StartTime, __version__
 from Thunder.bot import StreamBot, multi_clients, work_loads
-from Thunder.server.exceptions import FileNotFound, InvalidHash, StreamThrottled
+from Thunder.server.exceptions import FileNotFound, InvalidHash, StreamRetryable, StreamThrottled
 from Thunder.utils.bot_utils import quote_media_name
 from Thunder.utils.canonical_files import (
     PUBLIC_HASH_LENGTH,
     get_file_by_hash,
 )
 from Thunder.utils.custom_dl import CHUNK_SIZE, ByteStreamer
+from Thunder.utils.flood_wait import FloodBudget
 from Thunder.utils.logger import logger
 from Thunder.utils.render_template import render_media_page, render_page
 from Thunder.utils.time_format import get_readable_time
@@ -150,12 +152,20 @@ def parse_range_header(range_header: str, file_size: int) -> tuple[int, int]:
     return start, end
 
 
-def _throttled(e: StreamThrottled) -> web.HTTPServiceUnavailable:
-    """Retriable, unlike the 404 a disguised flood error would produce."""
+def _retryable(e: StreamRetryable, text: str) -> web.HTTPServiceUnavailable:
+    """Retriable, unlike the 404 a disguised transient error would produce."""
     return web.HTTPServiceUnavailable(
-        text="Telegram is throttling this file; retry shortly.",
+        text=text,
         headers={**CORS_HEADERS, "Retry-After": str(max(1, round(e.retry_after)))},
     )
+
+
+def _throttled(e: StreamThrottled) -> web.HTTPServiceUnavailable:
+    return _retryable(e, "Telegram is throttling this file; retry shortly.")
+
+
+def _stale(e: StreamRetryable) -> web.HTTPServiceUnavailable:
+    return _retryable(e, "Telegram could not prepare this file; retry shortly.")
 
 
 def _resolve_unique_id(file_info: dict) -> str:
@@ -181,7 +191,7 @@ async def _serve_media_response(
     *,
     file_info: dict,
     streamer: ByteStreamer,
-    media_ref: int,
+    media_ref: int | Message,
 ):
     file_size = int(file_info.get('file_size', 0) or 0)
     if file_size == 0:
@@ -216,6 +226,13 @@ async def _serve_media_response(
     if range_header:
         headers["Content-Range"] = f"bytes {start}-{end}/{file_size}"
 
+    # Resolve the target before prepare() so a throttled fetch can still become
+    # a 503; after prepare() only a dropped connection says the same thing.
+    budget = FloodBudget()
+    target: int | Message = media_ref
+    if request.method != "HEAD" and isinstance(media_ref, int):
+        target = await streamer.get_message(media_ref, budget)
+
     response = web.StreamResponse(
         status=206 if range_header else 200,
         headers=headers,
@@ -233,9 +250,10 @@ async def _serve_media_response(
 
     async with aclosing(
         streamer.stream_file(
-            media_ref,
+            target,
             offset=start,
             limit=content_length,
+            budget=budget,
         )
     ) as stream:
         async for chunk in stream:
@@ -502,7 +520,7 @@ async def canonical_media_delivery(request: web.Request):
                 media_ref=media_ref,
             )
             return response
-        except (FileNotFound, InvalidHash, StreamThrottled):
+        except (FileNotFound, InvalidHash, StreamRetryable):
             raise
         except web.HTTPException as e:
             logger.debug(f"Client HTTP error in canonical stream: {e}")
@@ -525,6 +543,12 @@ async def canonical_media_delivery(request: web.Request):
             raise
         logger.warning(f"Telegram throttle in canonical stream: {e}")
         raise _throttled(e) from e
+    except StreamRetryable as e:
+        if request.get(HEADERS_SENT_KEY):
+            logger.debug(f"Canonical stream unavailable after headers sent: {e}")
+            raise
+        logger.warning(f"Telegram stream unavailable in canonical stream: {e}")
+        raise _stale(e) from e
     except (InvalidHash, FileNotFound) as e:
         if request.get(HEADERS_SENT_KEY):
             logger.debug(
@@ -571,7 +595,7 @@ async def media_delivery(request: web.Request):
                 media_ref=message_id
             )
 
-        except (FileNotFound, InvalidHash, StreamThrottled):
+        except (FileNotFound, InvalidHash, StreamRetryable):
             raise
         except web.HTTPException as e:
             logger.debug(f"Client HTTP error in media stream: {e}")
@@ -596,6 +620,12 @@ async def media_delivery(request: web.Request):
             raise
         logger.warning(f"Telegram throttle in media stream: {e}")
         raise _throttled(e) from e
+    except StreamRetryable as e:
+        if request.get(HEADERS_SENT_KEY):
+            logger.debug(f"Stream unavailable after headers sent: {e}")
+            raise
+        logger.warning(f"Telegram stream unavailable in media stream: {e}")
+        raise _stale(e) from e
     except (InvalidHash, FileNotFound) as e:
         if request.get(HEADERS_SENT_KEY):
             logger.debug(

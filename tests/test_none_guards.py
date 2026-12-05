@@ -5,7 +5,7 @@ from typing import cast
 import pytest
 from pyrogram.client import Client
 from pyrogram.enums import ChatType
-from pyrogram.errors import FloodWait
+from pyrogram.errors import FloodPremiumWait, FloodWait
 from pyrogram.types import Chat, ChatPreview, Message, User
 
 from Thunder.bot.plugins import admin, callbacks, common, stream
@@ -507,6 +507,30 @@ async def test_process_single_retries_channel_links_only_once_on_flood_wait(monk
         None, False, original_request_msg=as_message(msg))
     assert result is None
     assert stored.attempts == 2
+
+
+async def test_force_channel_check_sleeps_out_a_premium_wait(monkeypatch):
+    """Regression: only FloodWait was caught, so a premium flood failed the
+    membership check instead of being waited out."""
+    calls = []
+
+    class PremiumOnceClient:
+        async def get_chat_member(self, channel_id, user_id):
+            calls.append((channel_id, user_id))
+            if len(calls) == 1:
+                raise FloodPremiumWait(value=0)
+            return object()
+
+    async def no_sleep(_e):
+        pass
+
+    monkeypatch.setattr(Var, "FORCE_CHANNEL_ID", -1001234567890)
+    monkeypatch.setattr(force_channel, "sleep_flood_wait", no_sleep)
+    msg = FakeMessage(from_user=User(id=5, first_name="Ada"))
+    result = await force_channel.force_channel_check(
+        as_client(PremiumOnceClient()), as_message(msg))
+    assert result is True
+    assert len(calls) == 2
 
 
 async def test_broadcast_cleans_up_state_when_status_retry_fails(monkeypatch):

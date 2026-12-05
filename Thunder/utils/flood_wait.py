@@ -1,5 +1,6 @@
 """Telegram FloodWait sleep and retry helpers."""
 import asyncio
+import math
 from collections.abc import Awaitable, Callable
 
 from pyrogram.errors import Flood
@@ -19,8 +20,9 @@ def flood_wait_seconds(e: Flood) -> int | float:
             value = int(value)
         except ValueError:
             value = None
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        logger.debug(f"{type(e).__name__}.value is not a duration ({e.value!r}); waiting {UNKNOWN_WAIT}s")
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or (isinstance(value, float) and not math.isfinite(value))):
+        logger.warning(f"{type(e).__name__}.value is not a duration ({e.value!r}); waiting {UNKNOWN_WAIT}s")
         return UNKNOWN_WAIT
     return value if value >= 0 else 0
 

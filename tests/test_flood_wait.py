@@ -140,6 +140,16 @@ def test_a_negative_wait_is_clamped_and_never_slept_as_negative():
     assert flood_wait.flood_wait_seconds(FloodWait(value=-5)) == 0
 
 
+def test_a_non_finite_wait_falls_back_instead_of_poisoning_retry_after():
+    """inf would overflow round() in the route's Retry-After; nan would sleep 0 forever."""
+    infinite = FloodWait(value=0)
+    infinite.value = float("inf")
+    assert flood_wait.flood_wait_seconds(infinite) == flood_wait.UNKNOWN_WAIT
+    nan = FloodWait(value=0)
+    nan.value = float("nan")
+    assert flood_wait.flood_wait_seconds(nan) == flood_wait.UNKNOWN_WAIT
+
+
 def test_the_budget_counts_nothing_until_a_retry_is_taken():
     budget = flood_wait.FloodBudget(max_retries=3, max_seconds=300)
     assert (budget.retries, budget.total_wait) == (0, 0.0)

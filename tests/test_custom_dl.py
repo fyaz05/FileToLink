@@ -7,7 +7,7 @@ from pyrogram.enums import MessageMediaType
 from pyrogram.errors import FileReferenceExpired, FloodPremiumWait, FloodWait
 from pyrogram.types import Document, Message
 
-from Thunder.server.exceptions import StreamThrottled
+from Thunder.server.exceptions import StreamRetryable, StreamThrottled
 from Thunder.utils import custom_dl
 from Thunder.utils.custom_dl import ByteStreamer
 from Thunder.utils.flood_wait import FloodBudget
@@ -247,6 +247,52 @@ async def test_a_refresh_cannot_multiply_the_flood_budget(sleeps):
     assert len(client.get_message_calls) == 2, "the refresh fetch is the third flood"
     assert sleeps == [client.WAIT, client.WAIT]
     assert sum(sleeps) <= 300, f"one stream_file may sleep at most its budget, slept {sum(sleeps)}"
+
+
+class FloodingInitialFetch(FloodingClient):
+    """The very first get_messages floods once (200s), then succeeds."""
+
+    WAIT = 200
+
+    async def get_messages(self, chat_id, message_id):
+        self.get_message_calls.append((chat_id, message_id))
+        self.fetch_count += 1
+        if self.fetch_count == 1:
+            raise FloodWait(value=self.WAIT)
+        return make_media_message(message_id, file_ref=f"ref-{self.fetch_count}")
+
+
+async def test_the_initial_fetch_shares_the_stream_flood_budget(sleeps):
+    """Regression: the initial fetch had its own budget, so one stream could sleep 600s."""
+    client = FloodingInitialFetch(
+        4,
+        floods_after=[0],
+        error_factory=lambda: FloodWait(value=FloodingInitialFetch.WAIT),
+    )
+
+    with pytest.raises(StreamThrottled):
+        async for _ in streamer_for(client).stream_file(42):
+            pass
+
+    assert sleeps == [FloodingInitialFetch.WAIT], "only the initial fetch may sleep"
+    assert len(client.calls) == 1, "the stream flood is refused, not slept"
+    assert sum(sleeps) <= 300
+
+
+async def test_file_reference_exhaustion_is_retryable_not_missing(sleeps):
+    """Regression: a still-expired reference after refreshes was served as a 404."""
+    client = FloodingClient(
+        4,
+        stream_errors=[(0, FileReferenceExpired()) for _ in range(3)],
+    )
+
+    with pytest.raises(StreamRetryable) as caught:
+        async for _ in streamer_for(client).stream_file(42):
+            pass
+
+    assert caught.value.retry_after >= 1
+    assert len(client.get_message_calls) == 3, "the initial fetch plus two refreshes"
+    assert len(client.calls) == 3
 
 
 async def test_exhausted_budget_is_not_reported_as_a_missing_file(sleeps):

@@ -5,7 +5,7 @@ import inspect
 from functools import partial
 
 from pyrogram import Client
-from pyrogram.errors import FloodWait, Unauthorized
+from pyrogram.errors import Flood, Unauthorized
 
 from Thunder.bot import (
     StreamBot,
@@ -104,7 +104,7 @@ async def cleanup_clients():
                         raise
                     logger.warning("Client cleanup was interrupted; continuing")
                     break
-                except FloodWait as e:
+                except Flood as e:
                     logger.error(f"Error stopping client {client_id}: {e}", exc_info=True)
                     break
                 except KeyboardInterrupt:

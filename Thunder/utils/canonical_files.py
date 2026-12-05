@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from pymongo.errors import DuplicateKeyError
-from pyrogram.errors import FloodWait
+from pyrogram.errors import Flood
 from pyrogram.types import Message
 
 from Thunder.bot import StreamBot
@@ -422,7 +422,7 @@ async def get_or_create_canonical_file(
                                 exc_info=True,
                             )
                     raise
-                except FloodWait:
+                except Flood:
                     raise
                 except Exception as e:
                     logger.error(f"Error creating canonical file for {file_unique_id}: {e}", exc_info=True)

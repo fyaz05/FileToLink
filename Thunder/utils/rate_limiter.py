@@ -11,11 +11,11 @@ from collections import deque
 from collections.abc import Callable
 
 from pyrogram import Client
-from pyrogram.errors import FloodWait, RPCError
+from pyrogram.errors import Flood, RPCError
 from pyrogram.types import Message
 
 from Thunder.utils.database import db
-from Thunder.utils.flood_wait import sleep_flood_wait, with_flood_retry
+from Thunder.utils.flood_wait import flood_wait_seconds, sleep_flood_wait, with_flood_retry
 from Thunder.utils.logger import logger
 from Thunder.utils.messages import (
     MSG_RATE_LIMIT_QUEUE_FULL,
@@ -252,9 +252,11 @@ class RateLimiter:
 
                     processed = True
 
-                except FloodWait as e:
+                except Flood as e:
                     if not self._shutdown:
-                        logger.warning(f"FloodWait for user {user_id}, waiting {e.value}s before re-queuing.")
+                        logger.warning(
+                            f"{type(e).__name__} for user {user_id}, waiting "
+                            f"{flood_wait_seconds(e)}s before re-queuing.")
                         await sleep_flood_wait(e)
                         if not self._shutdown:
                             await self._requeue_request(request_data, queue_type)
@@ -486,7 +488,7 @@ async def _send_notification(
         else:
             logger.debug("Skipping notification for channel message (no from_user)")
             return None
-    except (FloodWait, RPCError) as e:
+    except (Flood, RPCError) as e:
         user_id = message.from_user.id if message.from_user else "channel"
         logger.warning(f"Error sending notification to user {user_id}: {e}")
     except Exception as e:

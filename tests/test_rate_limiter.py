@@ -10,6 +10,7 @@ from typing import cast
 
 import pytest
 from pyrogram.client import Client
+from pyrogram.errors import FloodPremiumWait
 from pyrogram.types import Message
 
 from Thunder.utils.rate_limiter import QueueFullError, RateLimiter, handle_rate_limited_request
@@ -383,3 +384,37 @@ def test_wait_calculation_avoids_allocating_and_computes_exact_reset(limiter):
     limiter.global_requests.extend([100.0, 130.0])
     assert limiter._calculate_global_rate_limit_wait(140.0) == pytest.approx(20.0)
     assert limiter._calculate_global_rate_limit_wait(160.0) == 0.0
+
+
+async def test_executor_requeues_after_a_premium_flood(limiter, monkeypatch):
+    """Regression: the executor only caught FloodWait, so a premium flood
+    fell into the generic handler and silently dropped the request."""
+    attempts = []
+    completed = []
+
+    async def flaky():
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise FloodPremiumWait(value=0)
+        completed.append(True)
+
+    async def no_sleep(_e):
+        pass
+
+    monkeypatch.setattr("Thunder.utils.rate_limiter.sleep_flood_wait", no_sleep)
+    await limiter.add_to_queue(flaky, Var.OWNER_ID)
+    task = asyncio.create_task(limiter.request_executor())
+    try:
+        for _ in range(100):
+            if completed:
+                break
+            await asyncio.sleep(0.02)
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    assert completed == [True]
+    assert len(attempts) == 2
