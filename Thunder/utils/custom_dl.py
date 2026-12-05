@@ -1,6 +1,7 @@
 """Stream Telegram file ranges without buffering whole files."""
 
-from typing import Any, AsyncGenerator, Dict
+from collections.abc import AsyncGenerator
+from typing import Any
 
 from pyrogram import Client
 from pyrogram.errors import FloodWait
@@ -41,7 +42,7 @@ class ByteStreamer:
         media_ref: int | Message,
         offset: int = 0,
         limit: int = 0,
-    ) -> AsyncGenerator[bytes, None]:
+    ) -> AsyncGenerator[bytes]:
         chunk_offset = offset // (1024 * 1024)
         chunk_limit = 0
         if limit > 0:
@@ -78,7 +79,7 @@ class ByteStreamer:
 
         raise FileNotFound(f"Unable to stream file: {last_error}")
 
-    def get_file_info_sync(self, message: Message) -> Dict[str, Any]:
+    def get_file_info_sync(self, message: Message) -> dict[str, Any]:
         media = get_media(message)
         if not media:
             return {"message_id": message.id, "error": "No media"}
@@ -117,7 +118,7 @@ class ByteStreamer:
             "media_type": media_type
         }
 
-    async def get_file_info(self, message_id: int) -> Dict[str, Any]:
+    async def get_file_info(self, message_id: int) -> dict[str, Any]:
         try:
             message = await self.get_message(message_id)
             return self.get_file_info_sync(message)
