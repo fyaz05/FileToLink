@@ -22,6 +22,7 @@ class FakeStreamer:
 
     def __init__(self, mode="ok"):
         self.mode = mode
+        self.closed = False
 
     async def get_file_info(self, message_id):
         if self.mode == "fail_info":
@@ -34,11 +35,14 @@ class FakeStreamer:
 
     async def stream_file(self, media_ref, offset=0, limit=None,
                           fallback_message_id=None, on_fallback_message=None):
-        chunks = 2 if self.mode == "short" else FILE_SIZE // CHUNK
-        for index in range(chunks):
-            if self.mode == "fail_mid" and index == 2:
-                raise RuntimeError("transport failed mid-stream")
-            yield b"x" * CHUNK
+        try:
+            chunks = 2 if self.mode == "short" else FILE_SIZE // CHUNK
+            for index in range(chunks):
+                if self.mode == "fail_mid" and index == 2:
+                    raise RuntimeError("transport failed mid-stream")
+                yield b"x" * CHUNK
+        finally:
+            self.closed = True
 
 
 @pytest.fixture
@@ -95,7 +99,7 @@ async def test_head_releases_slot(server):
 
 
 async def test_range_request_releases_slot(server):
-    base, _ = server
+    base, holder = server
     async with aiohttp.ClientSession() as session:
         async with session.get(base, headers={"Range": "bytes=100-199"}) as response:
             body = await response.read()
@@ -103,6 +107,7 @@ async def test_range_request_releases_slot(server):
             assert response.headers["Content-Range"] == f"bytes 100-199/{FILE_SIZE}"
     assert len(body) == 100
     await wait_for_release()
+    assert holder["streamer"].closed is True
     assert work_loads[0] == 0
 
 

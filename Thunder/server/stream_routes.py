@@ -5,6 +5,7 @@ import re
 import secrets
 import time
 from collections.abc import Mapping
+from contextlib import aclosing
 from pathlib import Path
 from urllib.parse import quote, unquote
 
@@ -223,28 +224,31 @@ async def _serve_media_response(
     bytes_sent = 0
     bytes_to_skip = start % CHUNK_SIZE
 
-    async for chunk in streamer.stream_file(
-        media_ref,
-        offset=start,
-        limit=content_length,
-    ):
-        if bytes_to_skip > 0:
-            if len(chunk) <= bytes_to_skip:
-                bytes_to_skip -= len(chunk)
-                continue
-            chunk = chunk[bytes_to_skip:]
-            bytes_to_skip = 0
+    async with aclosing(
+        streamer.stream_file(
+            media_ref,
+            offset=start,
+            limit=content_length,
+        )
+    ) as stream:
+        async for chunk in stream:
+            if bytes_to_skip > 0:
+                if len(chunk) <= bytes_to_skip:
+                    bytes_to_skip -= len(chunk)
+                    continue
+                chunk = chunk[bytes_to_skip:]
+                bytes_to_skip = 0
 
-        remaining = content_length - bytes_sent
-        if len(chunk) > remaining:
-            chunk = chunk[:remaining]
+            remaining = content_length - bytes_sent
+            if len(chunk) > remaining:
+                chunk = chunk[:remaining]
 
-        if chunk:
-            await response.write(chunk)
-            bytes_sent += len(chunk)
+            if chunk:
+                await response.write(chunk)
+                bytes_sent += len(chunk)
 
-        if bytes_sent >= content_length:
-            break
+            if bytes_sent >= content_length:
+                break
 
     if bytes_sent < content_length:
         logger.warning(

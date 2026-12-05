@@ -1,10 +1,11 @@
 """Stream Telegram file ranges without buffering whole files."""
 
 from collections.abc import AsyncGenerator
+from contextlib import aclosing
 from typing import Any
 
 from pyrogram import Client
-from pyrogram.errors import FloodWait
+from pyrogram.errors import FileReferenceExpired, FloodPremiumWait, FloodWait
 from pyrogram.types import Message
 
 from Thunder.server.exceptions import FileNotFound
@@ -14,9 +15,44 @@ from Thunder.utils.file_properties import (
     get_media,
     optional_mime_from_media,
 )
-from Thunder.utils.flood_wait import sleep_flood_wait
+from Thunder.utils.flood_wait import (
+    FLOOD_WAIT_ERRORS,
+    flood_wait_seconds,
+    sleep_flood_wait,
+)
 from Thunder.utils.logger import logger
 from Thunder.vars import Var
+
+CHUNK_SIZE = 1024 * 1024
+MAX_FLOOD_RETRIES = 3
+MAX_FLOOD_WAIT_SECONDS = 300
+MAX_FILE_REF_RETRIES = 2
+
+
+def _advance_window(chunk_offset: int, chunk_limit: int, yielded_chunks: int) -> tuple[int, int, bool]:
+    """Advance chunk cursor; returns (offset, limit, done) when a bounded range finishes."""
+    done = False
+    if yielded_chunks:
+        chunk_offset += yielded_chunks
+        if chunk_limit > 0:
+            chunk_limit = max(chunk_limit - yielded_chunks, 0)
+            done = chunk_limit == 0
+    return chunk_offset, chunk_limit, done
+
+
+async def _wait_for_flood(
+    e: FloodWait | FloodPremiumWait,
+    *,
+    retries: int,
+    total_wait: float,
+    context: str,
+) -> tuple[int, float]:
+    wait = flood_wait_seconds(e)
+    if retries >= MAX_FLOOD_RETRIES or total_wait + wait > MAX_FLOOD_WAIT_SECONDS:
+        raise e
+    logger.debug(f"{type(e).__name__}: {context}, sleep {wait}s")
+    await sleep_flood_wait(e)
+    return retries + 1, total_wait + wait
 
 
 class ByteStreamer:
@@ -27,13 +63,16 @@ class ByteStreamer:
         self.chat_id = int(Var.BIN_CHANNEL)
 
     async def get_message(self, message_id: int) -> Message:
+        flood_retries = 0
+        total_flood_wait = 0.0
         while True:
             try:
                 message = first_message(await self.client.get_messages(self.chat_id, message_id))
                 break
-            except FloodWait as e:
-                logger.debug(f"FloodWait: get_message, sleep {e.value}s")
-                await sleep_flood_wait(e)
+            except FLOOD_WAIT_ERRORS as e:
+                flood_retries, total_flood_wait = await _wait_for_flood(
+                    e, retries=flood_retries, total_wait=total_flood_wait, context="get_message"
+                )
             except Exception as e:
                 logger.debug(f"Error fetching message {message_id}: {e}", exc_info=True)
                 raise FileNotFound(f"Message {message_id} not found") from e
@@ -48,41 +87,59 @@ class ByteStreamer:
         offset: int = 0,
         limit: int = 0,
     ) -> AsyncGenerator[bytes]:
-        chunk_offset = offset // (1024 * 1024)
+        chunk_offset = offset // CHUNK_SIZE
         chunk_limit = 0
         if limit > 0:
-            chunk_limit = ((limit + (1024 * 1024) - 1) // (1024 * 1024)) + 1
+            chunk_limit = ((offset % CHUNK_SIZE) + limit + CHUNK_SIZE - 1) // CHUNK_SIZE
+
+        target = await self.get_message(media_ref) if isinstance(media_ref, int) else media_ref
+        refresh_id = media_ref if isinstance(media_ref, int) else getattr(target, "id", None)
 
         last_error: Exception | None = None
         started_stream = False
+        flood_retries = 0
+        total_flood_wait = 0.0
+        file_ref_retries = 0
+
         while True:
             yielded_chunks = 0
             try:
-                target = await self.get_message(media_ref) if isinstance(media_ref, int) else media_ref
-                async for chunk in self.client.stream_media(
-                    target, offset=chunk_offset, limit=chunk_limit
-                ):
-                    started_stream = True
-                    yielded_chunks += 1
-                    yield chunk
+                async with aclosing(
+                    self.client.stream_media(target, offset=chunk_offset, limit=chunk_limit)
+                ) as stream:
+                    async for chunk in stream:
+                        started_stream = True
+                        yielded_chunks += 1
+                        yield chunk
                 return
-            except FloodWait as e:
-                if yielded_chunks:
-                    chunk_offset += yielded_chunks
-                    if chunk_limit > 0:
-                        chunk_limit = max(chunk_limit - yielded_chunks, 0)
-                        if chunk_limit == 0:
-                            return
-                logger.debug(f"FloodWait: stream_file, sleep {e.value}s")
-                await sleep_flood_wait(e)
+            except FLOOD_WAIT_ERRORS as e:
+                chunk_offset, chunk_limit, done = _advance_window(
+                    chunk_offset, chunk_limit, yielded_chunks
+                )
+                if done:
+                    return
+                flood_retries, total_flood_wait = await _wait_for_flood(
+                    e, retries=flood_retries, total_wait=total_flood_wait, context="stream_file"
+                )
             except Exception as e:
+                if isinstance(e, FileReferenceExpired):
+                    chunk_offset, chunk_limit, done = _advance_window(
+                        chunk_offset, chunk_limit, yielded_chunks
+                    )
+                    if done:
+                        return
+                    if isinstance(refresh_id, int) and file_ref_retries < MAX_FILE_REF_RETRIES:
+                        file_ref_retries += 1
+                        logger.debug(f"FileReferenceExpired: refreshing message {refresh_id}")
+                        target = await self.get_message(refresh_id)
+                        continue
                 last_error = e
                 logger.debug(f"Error streaming media: {e}", exc_info=True)
                 if started_stream:
                     raise
                 break
 
-        raise FileNotFound(f"Unable to stream file: {last_error}")
+        raise FileNotFound(f"Unable to stream file: {last_error}") from last_error
 
     def get_file_info_sync(self, message: Message) -> dict[str, Any]:
         media = get_media(message)
