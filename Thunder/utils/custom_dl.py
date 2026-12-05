@@ -1,20 +1,26 @@
 """Stream Telegram file ranges without buffering whole files."""
 
-from typing import Any, AsyncGenerator, Dict
+from collections.abc import AsyncGenerator
+from typing import Any
 
 from pyrogram import Client
 from pyrogram.errors import FloodWait
 from pyrogram.types import Message
 
 from Thunder.server.exceptions import FileNotFound
-from Thunder.utils.file_properties import first_message, get_media
+from Thunder.utils.file_properties import (
+    extension_from_media_name,
+    first_message,
+    get_media,
+    optional_mime_from_media,
+)
 from Thunder.utils.flood_wait import sleep_flood_wait
 from Thunder.utils.logger import logger
 from Thunder.vars import Var
 
 
 class ByteStreamer:
-    __slots__ = ('client', 'chat_id')
+    __slots__ = ('chat_id', 'client')
 
     def __init__(self, client: Client) -> None:
         self.client = client
@@ -41,7 +47,7 @@ class ByteStreamer:
         media_ref: int | Message,
         offset: int = 0,
         limit: int = 0,
-    ) -> AsyncGenerator[bytes, None]:
+    ) -> AsyncGenerator[bytes]:
         chunk_offset = offset // (1024 * 1024)
         chunk_limit = 0
         if limit > 0:
@@ -70,35 +76,14 @@ class ByteStreamer:
 
         raise FileNotFound(f"Unable to stream file: {last_error}")
 
-    def get_file_info_sync(self, message: Message) -> Dict[str, Any]:
+    def get_file_info_sync(self, message: Message) -> dict[str, Any]:
         media = get_media(message)
         if not media:
             return {"message_id": message.id, "error": "No media"}
 
         media_type = type(media).__name__.lower()
-        file_name = getattr(media, 'file_name', None)
-        mime_type = getattr(media, 'mime_type', None)
-
-        if not file_name:
-            ext_map = {
-                "photo": "jpg",
-                "audio": "mp3",
-                "voice": "ogg",
-                "video": "mp4",
-                "animation": "mp4",
-                "videonote": "mp4",
-                "sticker": "webp",
-            }
-            ext = ext_map.get(media_type, "bin")
-            file_name = f"Thunder_{message.id}.{ext}"
-
-        if not mime_type:
-            mime_map = {
-                "photo": "image/jpeg",
-                "voice": "audio/ogg",
-                "videonote": "video/mp4",
-            }
-            mime_type = mime_map.get(media_type)
+        file_name = getattr(media, 'file_name', None) or f"Thunder_{message.id}.{extension_from_media_name(media_type)}"
+        mime_type = optional_mime_from_media(media)
 
         return {
             "message_id": message.id,
@@ -109,7 +94,7 @@ class ByteStreamer:
             "media_type": media_type
         }
 
-    async def get_file_info(self, message_id: int) -> Dict[str, Any]:
+    async def get_file_info(self, message_id: int) -> dict[str, Any]:
         try:
             message = await self.get_message(message_id)
             return self.get_file_info_sync(message)

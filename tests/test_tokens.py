@@ -79,7 +79,8 @@ class TestAuthorization:
 
         monkeypatch.setattr(tokens.db.authorized_users_col, "update_one", update_one)
         assert await tokens.authorize(USER, authorized_by=Var.OWNER_ID) is True
-        assert calls and calls[0][2] is True, "must upsert"
+        assert calls, "must upsert"
+        assert calls[0][2] is True, "must upsert"
 
     async def test_deauthorize_reports_whether_anything_was_removed(
             self, token_enabled, monkeypatch):

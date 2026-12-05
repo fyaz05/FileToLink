@@ -6,9 +6,8 @@ was sent by the bot.
 
 
 from pyrogram import Client, filters
-from pyrogram.errors import MessageNotModified, MessageDeleteForbidden
-from pyrogram.types import (CallbackQuery, InlineKeyboardButton,
-                            InlineKeyboardMarkup, Message)
+from pyrogram.errors import MessageDeleteForbidden, MessageNotModified
+from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from Thunder.bot import StreamBot
 from Thunder.utils.broadcast import broadcast_ids
@@ -17,12 +16,20 @@ from Thunder.utils.flood_wait import with_flood_retry
 from Thunder.utils.force_channel import get_force_info
 from Thunder.utils.logger import logger
 from Thunder.utils.messages import (
-    MSG_ABOUT, MSG_BROADCAST_CANCEL, MSG_BUTTON_ABOUT, MSG_BUTTON_CLOSE,
-    MSG_BUTTON_GET_HELP, MSG_BUTTON_GITHUB, MSG_BUTTON_JOIN_CHANNEL,
-    MSG_ERROR_BROADCAST_INSTRUCTION, MSG_ERROR_BROADCAST_RESTART,
-    MSG_ERROR_CALLBACK_UNSUPPORTED, MSG_HELP
+    MSG_ABOUT,
+    MSG_BROADCAST_CANCEL,
+    MSG_BUTTON_ABOUT,
+    MSG_BUTTON_CLOSE,
+    MSG_BUTTON_GET_HELP,
+    MSG_BUTTON_GITHUB,
+    MSG_BUTTON_JOIN_CHANNEL,
+    MSG_ERROR_BROADCAST_INSTRUCTION,
+    MSG_ERROR_BROADCAST_RESTART,
+    MSG_ERROR_CALLBACK_UNSUPPORTED,
+    MSG_HELP,
 )
 from Thunder.vars import Var
+
 
 def _message(callback_query: CallbackQuery) -> Message:
     """An inline-mode callback carries no message to edit or delete."""

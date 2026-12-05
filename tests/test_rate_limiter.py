@@ -4,6 +4,7 @@ The limiter is disabled by default in production, so these tests drive it
 directly with an enabled instance rather than through the bot.
 """
 import asyncio
+from collections import deque
 from types import SimpleNamespace
 from typing import cast
 
@@ -336,3 +337,49 @@ class TestExecutor:
             pass
 
         assert order == ["priority", "regular"], order
+
+
+async def test_auth_cache_bounds_size_and_evicts_expired_or_oldest(limiter, monkeypatch):
+    queries = []
+
+    async def fake_find_one(query):
+        queries.append(query["user_id"])
+        return {"user_id": query["user_id"]}
+
+    monkeypatch.setattr("Thunder.utils.rate_limiter.db.authorized_users_col.find_one", fake_find_one)
+    limiter.max_auth_cache_size = 3
+    limiter.auth_cache_ttl_seconds = 60
+
+    now = 1000.0
+    monkeypatch.setattr("Thunder.utils.rate_limiter.time.time", lambda: now)
+    assert await limiter.is_authorized_user(1) is True
+    assert await limiter.is_authorized_user(2) is True
+    now = 1050.0
+    assert await limiter.is_authorized_user(3) is True
+    assert await limiter.is_authorized_user(2) is True  # refreshes LRU order for 2
+
+    # Adding 4 when full (1, 3, 2) must evict oldest (1) while keeping recent keys (2, 3, 4).
+    assert await limiter.is_authorized_user(4) is True
+    assert set(limiter.auth_cache) == {2, 3, 4}
+
+    # Advancing time past 1110 expires 3 while 2 & 4 stay fresh; adding 5 evicts expired entries.
+    now = 1115.0
+    assert await limiter.is_authorized_user(5) is True
+    assert 5 in limiter.auth_cache
+    assert len(limiter.auth_cache) <= 3
+    assert queries == [1, 2, 3, 4, 5]
+
+
+def test_wait_calculation_avoids_allocating_and_computes_exact_reset(limiter):
+    limiter.max_requests_per_period = 2
+    limiter.rate_limit_period_seconds = 60
+    limiter.global_rate_limit_enabled = True
+    limiter.max_global_requests_per_minute = 2
+
+    limiter.user_requests[NON_OWNER_ID] = deque([90.0, 110.0, 125.0])
+    assert limiter._calculate_user_rate_limit_wait(NON_OWNER_ID, 155.0) == pytest.approx(15.0)
+    assert limiter._calculate_user_rate_limit_wait(NON_OWNER_ID, 180.0) == 0.0
+
+    limiter.global_requests.extend([100.0, 130.0])
+    assert limiter._calculate_global_rate_limit_wait(140.0) == pytest.approx(20.0)
+    assert limiter._calculate_global_rate_limit_wait(160.0) == 0.0

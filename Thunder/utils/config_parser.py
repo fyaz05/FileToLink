@@ -2,7 +2,7 @@
 
 import os
 import re
-from typing import Dict, List, Tuple
+
 from Thunder.utils.logger import logger
 
 KEY_PATTERN = re.compile(r"^MULTI_TOKEN(\d+)$")
@@ -10,12 +10,12 @@ KEY_PATTERN = re.compile(r"^MULTI_TOKEN(\d+)$")
 
 class TokenParser:
     def __init__(self):
-        self.tokens: Dict[int, Tuple[str, str]] = {}
-        self.warnings: List[str] = []
+        self.tokens: dict[int, tuple[str, str]] = {}
+        self.warnings: list[str] = []
 
-    def parse_from_env(self) -> Dict[int, Tuple[str, str]]:
+    def parse_from_env(self) -> dict[int, tuple[str, str]]:
         try:
-            found: List[Tuple[int, str, str]] = []
+            found: list[tuple[int, str, str]] = []
             for key, value in os.environ.items():
                 if not key.startswith("MULTI_TOKEN"):
                     continue

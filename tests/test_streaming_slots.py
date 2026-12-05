@@ -65,11 +65,13 @@ async def server(monkeypatch):
     await runner.cleanup()
 
 
-async def wait_for_release(timeout=8.0):
+async def wait_for_release():
     async def poll():
-        while work_loads.get(0, 0) != 0:
+        # Handler cleanup mutates work_loads directly without a completion event.
+        while work_loads.get(0, 0) != 0:  # noqa: ASYNC110
             await asyncio.sleep(0.02)
-    await asyncio.wait_for(poll(), timeout)
+
+    await asyncio.wait_for(poll(), 8.0)
 
 
 async def test_completed_download_releases_slot(server):

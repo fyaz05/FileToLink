@@ -246,7 +246,8 @@ async def test_a_cancelled_failed_client_stop_keeps_it_available_for_cleanup(mon
     assert clients_module.cleanup_registry.get(1) is client
     await clients_module.cleanup_clients()
     assert client.stop_calls == 2
-    assert not client.is_initialized and not client.is_connected
+    assert not client.is_initialized
+    assert not client.is_connected
     assert 1 not in clients_module.cleanup_registry
 
 

@@ -58,7 +58,8 @@ SKIP = shutil.ignore_patterns("__pycache__", "logs", "*.session*", "*.env", "*.t
 def load_update():
     """Import update.py so its helpers can be called directly."""
     spec = importlib.util.spec_from_file_location("_update_under_test", REPO / "update.py")
-    assert spec is not None and spec.loader is not None
+    assert spec is not None
+    assert spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module

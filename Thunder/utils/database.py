@@ -2,13 +2,15 @@
 
 import asyncio
 import datetime
-from typing import Any, Dict, Optional
+from typing import Any
+
 from pymongo import AsyncMongoClient, WriteConcern
 from pymongo.asynchronous.collection import AsyncCollection
 from pymongo.errors import ConfigurationError, DuplicateKeyError, InvalidURI
+
 from Thunder.utils.config_values import ConfigError
-from Thunder.vars import Var
 from Thunder.utils.logger import logger
+from Thunder.vars import Var
 
 PREFLIGHT_COLLECTION = "_preflight"
 
@@ -40,9 +42,7 @@ class Database:
             {"$group": {"_id": "$id", "doc_id": {"$first": "$_id"}}},
             {"$project": {"_id": "$doc_id"}}
         ]
-        keep_ids = []
-        async for doc in await self.col.aggregate(pipeline):
-            keep_ids.append(doc["_id"])
+        keep_ids = [doc["_id"] async for doc in await self.col.aggregate(pipeline)]
         if keep_ids:
             result = await self.col.delete_many({"_id": {"$nin": keep_ids}})
             if result.deleted_count > 0:
@@ -98,7 +98,7 @@ class Database:
         try:
             return {
                 'id': user_id,
-                'join_date': datetime.datetime.now(datetime.timezone.utc)
+                'join_date': datetime.datetime.now(datetime.UTC)
             }
         except Exception as e:
             logger.error(f"Error in new_user for user {user_id}: {e}", exc_info=True)
@@ -143,10 +143,13 @@ class Database:
             logger.error(f"Error in get_authorized_users_count: {e}", exc_info=True)
             return 0
 
-    async def get_regular_users_count(self) -> int:
+    async def get_authorized_user_ids(self) -> list[Any]:
+        return await self.authorized_users_col.distinct("user_id")
+
+    async def get_regular_users_count(self, *, auth_ids: list[Any] | None = None) -> int:
         try:
-            auth_ids = await self.authorized_users_col.distinct("user_id")
-            return await self.col.count_documents({"id": {"$nin": auth_ids}})
+            excluded = await self.get_authorized_user_ids() if auth_ids is None else auth_ids
+            return await self.col.count_documents({"id": {"$nin": excluded}})
         except Exception as e:
             logger.error(f"Error in get_regular_users_count: {e}", exc_info=True)
             return 0
@@ -165,10 +168,10 @@ class Database:
             logger.error(f"Error in get_authorized_users_cursor: {e}", exc_info=True)
             return self.authorized_users_col.find({"_id": {"$exists": False}})
 
-    async def get_regular_users_cursor(self):
+    async def get_regular_users_cursor(self, *, auth_ids: list[Any] | None = None):
         try:
-            auth_ids = await self.authorized_users_col.distinct("user_id")
-            return self.col.find({"id": {"$nin": auth_ids}})
+            excluded = await self.get_authorized_user_ids() if auth_ids is None else auth_ids
+            return self.col.find({"id": {"$nin": excluded}})
         except Exception as e:
             logger.error(f"Error in get_regular_users_cursor: {e}", exc_info=True)
             return self.col.find({"_id": {"$exists": False}})
@@ -183,13 +186,13 @@ class Database:
 
 
     async def add_banned_user(
-        self, user_id: int, banned_by: Optional[int] = None,
-        reason: Optional[str] = None
+        self, user_id: int, banned_by: int | None = None,
+        reason: str | None = None
     ):
         try:
             ban_data = {
                 "user_id": user_id,
-                "banned_at": datetime.datetime.now(datetime.timezone.utc),
+                "banned_at": datetime.datetime.now(datetime.UTC),
                 "banned_by": banned_by,
                 "reason": reason
             }
@@ -214,7 +217,7 @@ class Database:
             logger.error(f"Error in remove_banned_user for user {user_id}: {e}", exc_info=True)
             return False
 
-    async def is_user_banned(self, user_id: int) -> Optional[Dict[str, Any]]:
+    async def is_user_banned(self, user_id: int) -> dict[str, Any] | None:
         try:
             return await self.banned_users_col.find_one({"user_id": user_id})
         except Exception as e:
@@ -222,13 +225,13 @@ class Database:
             return None
 
     async def add_banned_channel(
-        self, channel_id: int, banned_by: Optional[int] = None,
-        reason: Optional[str] = None
+        self, channel_id: int, banned_by: int | None = None,
+        reason: str | None = None
     ):
         try:
             ban_data = {
                 "channel_id": channel_id,
-                "banned_at": datetime.datetime.now(datetime.timezone.utc),
+                "banned_at": datetime.datetime.now(datetime.UTC),
                 "banned_by": banned_by,
                 "reason": reason
             }
@@ -253,14 +256,21 @@ class Database:
             logger.error(f"Error in remove_banned_channel for channel {channel_id}: {e}", exc_info=True)
             return False
 
-    async def is_channel_banned(self, channel_id: int) -> Optional[Dict[str, Any]]:
+    async def is_channel_banned(self, channel_id: int) -> dict[str, Any] | None:
         try:
             return await self.banned_channels_col.find_one({"channel_id": channel_id})
         except Exception as e:
             logger.error(f"Error in is_channel_banned for channel {channel_id}: {e}", exc_info=True)
             return None
 
-    async def save_main_token(self, user_id: int, token_value: str, expires_at: datetime.datetime, created_at: datetime.datetime, activated: bool) -> None:
+    async def save_main_token(
+        self,
+        user_id: int,
+        token_value: str,
+        expires_at: datetime.datetime,
+        created_at: datetime.datetime,
+        activated: bool,
+    ) -> None:
         try:
             await self.token_col.update_one(
                 {"user_id": user_id, "token": token_value},
@@ -283,13 +293,13 @@ class Database:
             await self.restart_message_col.insert_one({
                 "message_id": message_id,
                 "chat_id": chat_id,
-                "timestamp": datetime.datetime.now(datetime.timezone.utc)
+                "timestamp": datetime.datetime.now(datetime.UTC)
             })
             logger.debug(f"Added restart message {message_id} for chat {chat_id}.")
         except Exception as e:
             logger.error(f"Error adding restart message {message_id}: {e}", exc_info=True)
 
-    async def get_restart_message(self) -> Optional[Dict[str, Any]]:
+    async def get_restart_message(self) -> dict[str, Any] | None:
         try:
             return await self.restart_message_col.find_one(sort=[("timestamp", -1)])
         except Exception as e:
@@ -311,7 +321,7 @@ class Database:
             logger.error(f"Error in is_user_authorized for user {user_id}: {e}", exc_info=True)
             return False
 
-    async def get_file_by_unique_id(self, file_unique_id: str) -> Optional[Dict[str, Any]]:
+    async def get_file_by_unique_id(self, file_unique_id: str) -> dict[str, Any] | None:
         try:
             return await self.files_col.find_one({"file_unique_id": file_unique_id})
         except Exception as e:
@@ -323,7 +333,7 @@ class Database:
         public_hash: str,
         *,
         raise_on_error: bool = True
-    ) -> Optional[Dict[str, Any]]:
+    ) -> dict[str, Any] | None:
         try:
             return await self.files_col.find_one({"public_hash": public_hash})
         except Exception as e:
@@ -332,7 +342,7 @@ class Database:
                 raise
             return None
 
-    async def get_file_by_message_id(self, canonical_message_id: int) -> Optional[Dict[str, Any]]:
+    async def get_file_by_message_id(self, canonical_message_id: int) -> dict[str, Any] | None:
         try:
             return await self.files_col.find_one({"canonical_message_id": canonical_message_id})
         except Exception as e:
@@ -342,7 +352,7 @@ class Database:
             )
             return None
 
-    async def create_file_record(self, file_record: Dict[str, Any]) -> None:
+    async def create_file_record(self, file_record: dict[str, Any]) -> None:
         try:
             await self.files_col.insert_one(file_record)
         except Exception as e:
@@ -352,7 +362,7 @@ class Database:
             )
             raise
 
-    async def replace_file_record(self, file_record: Dict[str, Any]) -> None:
+    async def replace_file_record(self, file_record: dict[str, Any]) -> None:
         try:
             await self.files_col.replace_one(
                 {"file_unique_id": file_record["file_unique_id"]},
@@ -374,8 +384,8 @@ class Database:
         raise_on_error: bool = False
     ) -> bool:
         try:
-            update_doc: Dict[str, Any] = {
-                "$set": {"last_seen_at": datetime.datetime.now(datetime.timezone.utc)},
+            update_doc: dict[str, Any] = {
+                "$set": {"last_seen_at": datetime.datetime.now(datetime.UTC)},
                 "$inc": {"seen_count": 1}
             }
             if reused:
@@ -394,7 +404,7 @@ class Database:
         *,
         ttl_seconds: int = 60
     ) -> bool:
-        now = datetime.datetime.now(datetime.timezone.utc)
+        now = datetime.datetime.now(datetime.UTC)
         claim_fields = {
             "created_at": now,
             "expires_at": now + datetime.timedelta(seconds=ttl_seconds)
@@ -441,7 +451,7 @@ class Database:
             claim = await self.file_ingest_locks_col.find_one(
                 {
                     "_id": file_unique_id,
-                    "expires_at": {"$gt": datetime.datetime.now(datetime.timezone.utc)}
+                    "expires_at": {"$gt": datetime.datetime.now(datetime.UTC)}
                 },
                 {"_id": 1}
             )

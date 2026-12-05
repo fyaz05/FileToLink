@@ -36,21 +36,23 @@ try:
     from Thunder.bot import StreamBot, multi_clients, work_loads
     from Thunder.bot.clients import cleanup_clients, close_client_storage, initialize_clients
     from Thunder.server import web_server
+    from Thunder.server.stream_routes import (
+        CONFIGURATION_STATUS_KEY,
+        configuration_summary,
+        refresh_configuration_summary,
+    )
     from Thunder.utils import preflight
+    from Thunder.utils.broadcast import drain_broadcast_tasks
+    from Thunder.utils.canonical_files import drain_background_touch_tasks
+    from Thunder.utils.channel_watch import watch_channel
     from Thunder.utils.commands import set_commands
     from Thunder.utils.database import db
-    from Thunder.utils.channel_watch import watch_channel
     from Thunder.utils.flood_wait import sleep_flood_wait, with_flood_retry
     from Thunder.utils.keepalive import ping_server
-    from Thunder.utils.canonical_files import drain_background_touch_tasks
     from Thunder.utils.logger import logger
     from Thunder.utils.messages import MSG_ADMIN_RESTART_DONE
     from Thunder.utils.rate_limiter import rate_limiter, request_executor
     from Thunder.utils.tokens import cleanup_expired_tokens
-    from Thunder.server.stream_routes import (
-        CONFIGURATION_STATUS_KEY, configuration_summary,
-        refresh_configuration_summary,
-    )
     from Thunder.vars import CORRECTIONS, Var
 except ConfigError as config_error:
     _config_path = resolve_config_file()
@@ -256,6 +258,7 @@ async def _cleanup_services(resources: dict) -> None:
         except Exception as e:
             logger.error(f"Error stopping background task {task.get_name()}: {e}", exc_info=True)
 
+    await step("broadcast task cleanup", drain_broadcast_tasks)
     await step("client cleanup", cleanup_clients)
 
     # Early failures happen before the primary is added to multi_clients.
@@ -400,14 +403,14 @@ async def _start_services(resources: dict):
     except Unauthorized:
         report.add("fail", preflight.token_rejected_message("BOT_TOKEN"))
         logger.info(report.render(verbose=VERBOSE, corrections=CORRECTIONS))
-        raise SystemExit(1)
+        raise SystemExit(1) from None
     except Exception as e:
         logger.error(
             f"   ✖ Failed to initialize Telegram Bot: {e}", exc_info=True
         )
         print(f"   ✖ Telegram initialization failed ({type(e).__name__}: {e}).")
         print("     Check BOT_TOKEN, API_ID and API_HASH, then start again.")
-        raise SystemExit(1)
+        raise SystemExit(1) from None
 
     try:
         await preflight.verify_configuration(report)
@@ -415,7 +418,7 @@ async def _start_services(resources: dict):
         logger.error(f"   ✖ Configuration preflight failed: {e}", exc_info=True)
         report.add("fail", "✖ Configuration preflight could not finish; see the log.")
         logger.info(report.render(verbose=VERBOSE, corrections=CORRECTIONS))
-        raise SystemExit(1)
+        raise SystemExit(1) from None
 
     if report.failures:
         logger.info(report.render(verbose=VERBOSE, corrections=CORRECTIONS))
@@ -447,7 +450,7 @@ async def _start_services(resources: dict):
     except Exception as e:
         logger.error(f"   ✖ Failed to start Web Server: {e}", exc_info=True)
         logger.info(report.render(verbose=VERBOSE, corrections=CORRECTIONS))
-        raise SystemExit(1)
+        raise SystemExit(1) from None
 
     resources["background_tasks"].append(asyncio.create_task(
         start_secondary_clients(report, app[CONFIGURATION_STATUS_KEY]),
@@ -482,7 +485,7 @@ async def _start_services(resources: dict):
         logger.error(
             f"   ✖ Failed to initialize Telegram Bot: {e}", exc_info=True
         )
-        raise SystemExit(1)
+        raise SystemExit(1) from None
 
     await import_plugins()
 
@@ -497,7 +500,7 @@ async def _start_services(resources: dict):
         logger.error(
             f"   ✖ Failed to start request executor: {e}", exc_info=True
         )
-        raise SystemExit(1)
+        raise SystemExit(1) from None
 
     try:
         keepalive_task = asyncio.create_task(
@@ -535,7 +538,7 @@ async def _start_services(resources: dict):
     except Exception as e:
         logger.error(f"   ✖ Failed to start background services: {e}", exc_info=True)
         logger.info(report.render(verbose=VERBOSE, corrections=CORRECTIONS))
-        raise SystemExit(1)
+        raise SystemExit(1) from None
 
     elapsed_time = (datetime.now() - start_time).total_seconds()
     print("╠═══════════════════════════════════════════════════════════╣")
@@ -621,7 +624,7 @@ if __name__ == "__main__":
         raise
     except Exception as e:
         logger.error(f"An unexpected error occurred: {e}", exc_info=True)
-        raise SystemExit(1)
+        raise SystemExit(1) from None
     finally:
         if previous_sigterm is not None:
             signal.signal(signal.SIGTERM, previous_sigterm)

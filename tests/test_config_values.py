@@ -181,7 +181,7 @@ def test_every_problem_is_reported_in_one_run():
     assert text.count(";") >= 4, text
 
 
-@pytest.mark.parametrize("name,raw,kwargs,expected_msg", [
+@pytest.mark.parametrize(("name", "raw", "kwargs", "expected_msg"), [
     ("API_ID", "abc", {"required": True, "minimum": 1}, "API_ID must be a whole number"),
     ("PORT", "8080 # port", {"minimum": 1, "maximum": 65535}, "PORT must be a whole number"),
     ("WORKERS", "0", {"minimum": 1}, "WORKERS must be at least 1"),
@@ -344,7 +344,8 @@ def test_a_bind_address_fqdn_yields_to_the_platform_host():
 ])
 def test_an_fqdn_with_a_numeric_port_or_brackets_still_parses(value):
     host, _port, _notes = cv.normalise_host(value)
-    assert host and cv.is_valid_host(host)
+    assert host
+    assert cv.is_valid_host(host)
 
 
 def test_bracketed_ipv6_port_is_not_joined_to_the_bind_port():
@@ -484,7 +485,7 @@ def test_config_file_supplied_by_b64_is_loaded(tmp_path):
     config = tmp_path / "from-b64.env"
     config.write_text("FROM_B64_FILE=888888\n", encoding="utf-8")
     encoded = base64.b64encode(
-        f'CONFIG_FILE="{config.as_posix()}"\n'.encode("utf-8")
+        f'CONFIG_FILE="{config.as_posix()}"\n'.encode()
     ).decode("ascii")
     probe = (
         "from Thunder.utils.config_values import load_config_env; "

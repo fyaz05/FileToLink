@@ -1,10 +1,10 @@
 """Environment configuration, validated at import."""
 
-from typing import Optional, Set
+
 from Thunder.utils.config_values import (
-    ConfigError,
     CORRECTIONS,
     PROBLEMS,
+    ConfigError,
     bool_env,
     int_env,
     int_set_env,
@@ -63,12 +63,12 @@ class Var:
     _fqdn_raw: str = str_env("FQDN")
     _fqdn_host, _fqdn_port, _fqdn_notes = normalise_host(_fqdn_raw)
     FQDN: str
-    FQDN_PORT: Optional[int]
+    FQDN_PORT: int | None
     FQDN, FQDN_PORT = resolve_public_host(_fqdn_host, _fqdn_port, BIND_ADDRESS)
     HAS_SSL: bool = bool_env("HAS_SSL", True)
     PROTOCOL: str = "https" if HAS_SSL else "http"
     # An explicit FQDN port is public and wins over the bind port.
-    _public_port: Optional[int] = FQDN_PORT or (None if NO_PORT else PORT)
+    _public_port: int | None = FQDN_PORT or (None if NO_PORT else PORT)
     PORT_SEGMENT: str = f":{_public_port}" if _public_port else ""
     URL: str = f"{PROTOCOL}://{FQDN}{PORT_SEGMENT}/"
 
@@ -112,11 +112,11 @@ class Var:
 
     CHANNEL: bool = bool_env("CHANNEL", False)
 
-    BANNED_CHANNELS: Set[int] = int_set_env("BANNED_CHANNELS")
+    BANNED_CHANNELS: set[int] = int_set_env("BANNED_CHANNELS")
 
     MULTI_CLIENT: bool = False
 
-    FORCE_CHANNEL_ID: Optional[int] = None
+    FORCE_CHANNEL_ID: int | None = None
     FORCE_CHANNEL_PROBLEM: str = ""
 
     force_channel_env: str = str_env("FORCE_CHANNEL_ID")

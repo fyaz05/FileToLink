@@ -6,7 +6,7 @@ of the code one shape to work with.
 
 from collections.abc import Sequence
 from datetime import datetime as dt
-from typing import Any, Optional
+from typing import Any
 
 from pyrogram.client import Client
 from pyrogram.file_id import FileId
@@ -26,11 +26,11 @@ def as_messages(result: Message | Sequence[Message | None] | None) -> list[Messa
     return []
 
 
-def first_message(result: Message | Sequence[Message | None] | None) -> Optional[Message]:
+def first_message(result: Message | Sequence[Message | None] | None) -> Message | None:
     return next(iter(as_messages(result)), None)
 
 
-def get_media(message: Message) -> Optional[Any]:
+def get_media(message: Message) -> Any | None:
     for attr in ("audio", "document", "photo", "sticker", "animation", "video", "voice", "video_note"):
         media = getattr(message, attr, None)
         if media:
@@ -38,7 +38,7 @@ def get_media(message: Message) -> Optional[Any]:
     return None
 
 
-def get_uniqid(message: Message) -> Optional[str]:
+def get_uniqid(message: Message) -> str | None:
     media = get_media(message)
     return getattr(media, 'file_unique_id', None)
 
@@ -53,29 +53,49 @@ def get_fsize(message: Message) -> int:
     return getattr(media, 'file_size', 0) if media else 0
 
 
-# Media types that do not carry their own MIME type.
+# Media types that do not carry their own MIME type or filename extension.
 _FALLBACK_MIME_TYPES = {
     "photo": "image/jpeg",
     "voice": "audio/ogg",
     "videonote": "video/mp4",
 }
+_FALLBACK_EXTENSIONS = {
+    "photo": "jpg",
+    "audio": "mp3",
+    "voice": "ogg",
+    "video": "mp4",
+    "animation": "mp4",
+    "video_note": "mp4",
+    "videonote": "mp4",
+    "sticker": "webp",
+}
+_MESSAGE_EXTENSION_ATTRS = ("photo", "audio", "voice", "video", "animation", "video_note", "sticker")
+
+
+def extension_from_media_name(name: str) -> str:
+    return _FALLBACK_EXTENSIONS.get(name.lower(), "bin")
+
+
+def optional_mime_from_media(media: Any) -> str | None:
+    """MIME type of a media object if present or inferable, else None."""
+    if not media:
+        return None
+    mime_type = getattr(media, "mime_type", None)
+    if mime_type:
+        return mime_type
+    return _FALLBACK_MIME_TYPES.get(type(media).__name__.lower())
 
 
 def mime_from_media(media: Any) -> str:
     """MIME type of a media object, with a fallback for types that omit it."""
-    if not media:
-        return "application/octet-stream"
-    mime_type = getattr(media, "mime_type", None)
-    if mime_type:
-        return mime_type
-    return _FALLBACK_MIME_TYPES.get(type(media).__name__.lower(), "application/octet-stream")
+    return optional_mime_from_media(media) or "application/octet-stream"
 
 
 def get_mime_type(message: Message) -> str:
     return mime_from_media(get_media(message))
 
 
-def parse_fid(message: Message) -> Optional[FileId]:
+def parse_fid(message: Message) -> FileId | None:
     media = get_media(message)
     if media and hasattr(media, 'file_id'):
         try:
@@ -92,20 +112,12 @@ def get_fname(msg: Message) -> str:
     if not fname:
         ext = "bin"
         if media:
-            media_types = {
-                "photo": "jpg",
-                "audio": "mp3",
-                "voice": "ogg",
-                "video": "mp4",
-                "animation": "mp4",
-                "video_note": "mp4",
-                "sticker": "webp"
-            }
-
-            for attr, extension in media_types.items():
+            for attr in _MESSAGE_EXTENSION_ATTRS:
                 if getattr(msg, attr, None) is not None:
-                    ext = extension
+                    ext = extension_from_media_name(attr)
                     break
+            else:
+                ext = extension_from_media_name(type(media).__name__)
 
         timestamp = dt.now().strftime("%Y%m%d%H%M%S")
         fname = f"Thunder File To Link_{timestamp}.{ext}"
@@ -130,4 +142,4 @@ async def get_fids(client: Client, chat_id: int, message_id: int) -> FileId:
 
     except Exception as e:
         logger.error(f"Error in get_fids: {e}", exc_info=True)
-        raise FileNotFound(str(e))
+        raise FileNotFound(str(e)) from e

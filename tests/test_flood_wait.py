@@ -96,7 +96,7 @@ async def test_other_exceptions_propagate_without_a_retry(sleeps):
         calls.append(1)
         raise ValueError("boom")
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="boom"):
         await flood_wait.with_flood_retry(call)
     assert calls == [1]
     assert sleeps == []
@@ -133,6 +133,18 @@ def test_a_non_numeric_wait_is_rejected_instead_of_silently_slept():
         flood_wait.flood_wait_seconds(FloodWait(value="abc"))
     with pytest.raises(TypeError):
         flood_wait.flood_wait_seconds(FloodWait(value=None))
+    bool_wait = FloodWait(value=0)
+    bool_wait.value = True
+    with pytest.raises(TypeError):
+        flood_wait.flood_wait_seconds(bool_wait)
+
+
+async def test_with_flood_retry_rejects_non_positive_attempts():
+    async def noop():
+        return None
+
+    with pytest.raises(ValueError, match="at least 1"):
+        await flood_wait.with_flood_retry(noop, attempts=0)
 
 
 def test_numeric_strings_and_floats_are_accepted():

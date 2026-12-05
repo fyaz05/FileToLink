@@ -6,12 +6,12 @@ import ipaddress
 import logging
 import os
 import re
-from typing import List, Optional, Sequence, Set, Tuple
+from collections.abc import Sequence
 
 from dotenv import load_dotenv
 
-PROBLEMS: List[str] = []
-CORRECTIONS: List[str] = []
+PROBLEMS: list[str] = []
+CORRECTIONS: list[str] = []
 CONFIG_SOURCE_NOTES: list[str] = []
 _CONFIG_ENV_B64_SET = False
 _CONFIG_ENV_B64_LOADED = False
@@ -45,7 +45,7 @@ def _strip_matching_quotes(text: str) -> str:
     return stripped
 
 
-def clean_env_str(raw: Optional[str], default: str = "") -> Tuple[str, bool]:
+def clean_env_str(raw: str | None, default: str = "") -> tuple[str, bool]:
     """Strip outer whitespace and a matching quote pair; return (value_or_default, changed)."""
     if raw is None or not raw.strip():
         return default, False
@@ -55,7 +55,7 @@ def clean_env_str(raw: Optional[str], default: str = "") -> Tuple[str, bool]:
     return cleaned, cleaned != raw
 
 
-def parse_bool_env(raw: Optional[str], default: bool) -> Tuple[Optional[bool], bool]:
+def parse_bool_env(raw: str | None, default: bool) -> tuple[bool | None, bool]:
     """Parse an optional boolean env value; return (parsed_or_none, corrected)."""
     if raw is None or not raw.strip():
         return default, False
@@ -124,8 +124,8 @@ def load_config_env() -> bool:
 
 
 def int_env(name: str, default: int, *, required: bool = False,
-            minimum: Optional[int] = None,
-            maximum: Optional[int] = None,
+            minimum: int | None = None,
+            maximum: int | None = None,
             expectation: str = "") -> int:
     raw = os.getenv(name, "")
     text = raw.strip()
@@ -170,13 +170,13 @@ def str_env(name: str, default: str = "") -> str:
     return cleaned
 
 
-def int_set_env(name: str) -> Set[int]:
+def int_set_env(name: str) -> set[int]:
     """Parse comma/semicolon-separated IDs without silently discarding them."""
     raw = os.getenv(name, "")
     if not raw.strip():
         return set()
-    result: Set[int] = set()
-    rejected: List[str] = []
+    result: set[int] = set()
+    rejected: list[str] = []
     for token in _SEPARATORS.split(raw.strip()):
         if not token:
             continue
@@ -191,7 +191,7 @@ def int_set_env(name: str) -> Set[int]:
     return result
 
 
-def mongo_uri_problem(uri: str) -> Optional[str]:
+def mongo_uri_problem(uri: str) -> str | None:
     """Return a safe MongoDB URI syntax error without opening a connection."""
     if not uri:
         return None
@@ -231,7 +231,7 @@ def is_valid_host(host: str) -> bool:
         ascii_host = host.encode("idna").decode("ascii")
     except UnicodeError:
         return False
-    candidate = ascii_host[:-1] if ascii_host.endswith(".") else ascii_host
+    candidate = ascii_host.removesuffix(".")
     if not candidate or len(candidate) > 253:
         return False
     for label in candidate.split("."):
@@ -242,9 +242,9 @@ def is_valid_host(host: str) -> bool:
     return True
 
 
-def normalise_host(raw: str) -> Tuple[str, Optional[int], List[str]]:
+def normalise_host(raw: str) -> tuple[str, int | None, list[str]]:
     """Split host/port; return invalid input unchanged for aggregate reporting."""
-    notes: List[str] = []
+    notes: list[str] = []
     text = _strip_matching_quotes(raw)
     if text != raw.strip():
         notes.append("quotes and spaces")
@@ -283,7 +283,7 @@ def normalise_host(raw: str) -> Tuple[str, Optional[int], List[str]]:
 
 
 def render_config_error(exc: ConfigError, config_found: bool = True,
-                        config_path: Optional[str] = None) -> str:
+                        config_path: str | None = None) -> str:
     """Distinguish a missing config file from invalid values.
 
     Source labels reflect the most recent load_config_env() call.
@@ -306,8 +306,7 @@ def render_config_error(exc: ConfigError, config_found: bool = True,
         lines.append("   Sources ignored:")
         lines.extend(f"     - {note}" for note in CONFIG_SOURCE_NOTES)
     lines.append("")
-    for problem in exc.problems:
-        lines.append(f"   ✖ {problem}")
+    lines.extend(f"   ✖ {problem}" for problem in exc.problems)
     if exc.corrections:
         lines.append("")
         lines.append(f"   ◎ Corrections: {', '.join(sorted(set(exc.corrections)))}.")

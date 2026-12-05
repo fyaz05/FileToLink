@@ -5,15 +5,16 @@ fails, so a broken shortener never breaks link generation.
 """
 
 import asyncio
-import cloudscraper
 from abc import ABC, abstractmethod
 from base64 import b64encode
-from random import random, choice
+from random import choice, random
 from typing import Any
 from urllib.parse import quote
-from Thunder.vars import Var
-from Thunder.utils.logger import logger
 
+import cloudscraper
+
+from Thunder.utils.logger import logger
+from Thunder.vars import Var
 
 REQUEST_TIMEOUT_SECONDS = 10
 

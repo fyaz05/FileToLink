@@ -2,6 +2,7 @@
 import pytest
 from aiohttp import web
 
+from Thunder.bot import work_loads
 from Thunder.server.exceptions import InvalidHash
 from Thunder.server.stream_routes import (
     MAX_CONCURRENT_PER_CLIENT,
@@ -11,7 +12,6 @@ from Thunder.server.stream_routes import (
     select_optimal_client,
     validate_public_hash,
 )
-from Thunder.bot import work_loads
 
 
 class TestParseMediaRequest:
@@ -78,11 +78,11 @@ class TestParseRangeHeader:
         assert parse_range_header("bytes=-100", 1000) == (900, 999)
 
     def test_rejects_non_bytes_unit(self):
-        with pytest.raises(Exception):
+        with pytest.raises(web.HTTPBadRequest):
             parse_range_header("items=0-10", 1000)
 
     def test_rejects_start_past_end_of_file(self):
-        with pytest.raises(Exception):
+        with pytest.raises(web.HTTPRequestRangeNotSatisfiable):
             parse_range_header("bytes=2000-3000", 1000)
 
 

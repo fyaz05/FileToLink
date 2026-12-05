@@ -1,7 +1,6 @@
 """Resolve the public host and port from FQDN, platform variables, or bind address."""
 
 import os
-from typing import Optional, Tuple
 
 from Thunder.utils.config_values import CORRECTIONS, normalise_host
 
@@ -19,7 +18,7 @@ HEROKU_SUFFIX = ".herokuapp.com"
 FLY_SUFFIX = ".fly.dev"
 
 
-def platform_host_source(environ=None) -> Tuple[Optional[str], Optional[str]]:
+def platform_host_source(environ=None) -> tuple[str | None, str | None]:
     """Return the selected platform variable name and its host value."""
     env = os.environ if environ is None else environ
     for name in PLATFORM_HOST_VARIABLES:
@@ -34,13 +33,13 @@ def platform_host_source(environ=None) -> Tuple[Optional[str], Optional[str]]:
     return None, None
 
 
-def platform_host(environ=None) -> Optional[str]:
+def platform_host(environ=None) -> str | None:
     """Return the platform host or URL for normalization."""
     return platform_host_source(environ)[1]
 
 
-def resolve_public_host(configured: str, configured_port: Optional[int],
-                        bind_address: str, environ=None) -> Tuple[str, Optional[int]]:
+def resolve_public_host(configured: str, configured_port: int | None,
+                        bind_address: str, environ=None) -> tuple[str, int | None]:
     """Resolve host and port together; discard ports from overridden bind addresses."""
     if configured and not _is_bind_address(configured):
         return configured, configured_port
@@ -79,7 +78,7 @@ def describe_missing_host(host: str) -> str:
     return ""
 
 
-def describe_ignored_port(fqdn_port: Optional[int], port: int, no_port: bool) -> str:
+def describe_ignored_port(fqdn_port: int | None, port: int, no_port: bool) -> str:
     if fqdn_port is None or fqdn_port == port:
         return ""
     if no_port:

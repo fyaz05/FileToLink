@@ -11,7 +11,10 @@ MSG_ERROR_USER_INFO = "❗ **User Not Found:** Couldn't find user. Please check 
 
 # User Input & Validation Errors
 MSG_INVALID_USER_ID = "❌ **Invalid User ID:** Please provide a numeric user ID."
-MSG_ERROR_START_BOT = "⚠️ You need to start the bot in private first to use this command.\n👉 [Click here]({invite_link}) to start a private chat."
+MSG_ERROR_START_BOT = (
+    "⚠️ You need to start the bot in private first to use this command.\n"
+    "👉 [Click here]({invite_link}) to start a private chat."
+)
 MSG_ERROR_REPLY_FILE = "⚠️ Please use the /link command in reply to a file."
 MSG_ERROR_NO_FILE = "⚠️ The message you're replying to does not contain any file."
 MSG_ERROR_INVALID_NUMBER = "⚠️ **Invalid number specified.**"
@@ -19,7 +22,10 @@ MSG_ERROR_NUMBER_RANGE = "⚠️ **Please specify a number between 1 and {max_fi
 MSG_ERROR_DM_FAILED = "⚠️ I couldn't send you a Direct Message. Please start the bot first."
 
 # File & Media Errors
-MSG_ERROR_PROCESSING_MEDIA = "⚠️ **Oops!** Something went wrong while processing your media. Please try again. If the issue persists, contact support."
+MSG_ERROR_PROCESSING_MEDIA = (
+    "⚠️ **Oops!** Something went wrong while processing your media. "
+    "Please try again. If the issue persists, contact support."
+)
 
 # Admin Action Errors (Ban, Auth, etc.)
 MSG_AUTHORIZE_FAILED = (
@@ -41,7 +47,10 @@ MSG_SHELL_ERROR = """**❌ Shell Command Error ❌**
 # System & Bot Errors
 MSG_ERROR_NOT_ADMIN = "⚠️ **Admin Required:** I need admin privileges to work here."
 MSG_DC_INVALID_USAGE = "🤔 **Invalid Usage:** Please reply to a user's message or a media file to get DC info."
-MSG_DC_ANON_ERROR = "😥 **Cannot Get Your DC Info:** Unable to identify you. This command might not work for anonymous users."
+MSG_DC_ANON_ERROR = (
+    "😥 **Cannot Get Your DC Info:** Unable to identify you. "
+    "This command might not work for anonymous users."
+)
 MSG_DC_FILE_ERROR = "⚙️ **Error Getting File DC Info:** Could not fetch details. File might be inaccessible."
 MSG_STATUS_ERROR = "❌ **Status Error:** Could not retrieve system status."
 MSG_DB_ERROR = "❌ **Database Error:** Could not retrieve user count."
@@ -150,7 +159,8 @@ MSG_HELP = (
     "> 2. I'll instantly reply with your links! ⚡\n\n"
     "**👥 Using in Groups:**\n"
     "> • Reply to any file with `/link`.\n"
-    "> • **Batch Mode:** Reply to the **first** file with `/link <number>` (e.g., `/link 5` for 5 files, up to {max_files}).\n"
+    "> • **Batch Mode:** Reply to the **first** file with `/link <number>` "
+    "(e.g., `/link 5` for 5 files, up to {max_files}).\n"
     "> • Bot needs administrator rights in the group to function.\n"
     "> • Links are posted in the group & sent to you privately.\n\n"
     "**📢 Using in Channels:**\n"
@@ -169,7 +179,8 @@ MSG_HELP = (
     "**💡 Pro Tips:**\n"
     "> • You can forward files from other chats directly to me.\n"
     "> • If you encounter a rate limit message, please wait the specified time. ⏳\n"
-    "> • For `/link` in groups to work reliably (and for private link delivery), ensure you've started a private chat with me first.\n"
+    "> • For `/link` in groups to work reliably (and for private link delivery), "
+    "ensure you've started a private chat with me first.\n"
     "> • Processing batch files might take a bit longer. Please be patient. 🐌\n\n"
     "❓ Questions? Please ask in our support group!"
 )
@@ -280,7 +291,10 @@ MSG_BROADCAST_USAGE = (
 
 MSG_ERROR_UNAUTHORIZED = "You are not authorized to view this information."
 MSG_ERROR_BROADCAST_RESTART = "Please use the /broadcast command to start a new broadcast."
-MSG_ERROR_BROADCAST_INSTRUCTION = "To start a new broadcast, use the /broadcast command and reply to the message you want to broadcast."
+MSG_ERROR_BROADCAST_INSTRUCTION = (
+    "To start a new broadcast, use the /broadcast command "
+    "and reply to the message you want to broadcast."
+)
 MSG_ERROR_CALLBACK_UNSUPPORTED = "This button is not active or no longer supported."
 
 # RATE LIMITING MESSAGES

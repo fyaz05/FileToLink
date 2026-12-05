@@ -10,6 +10,7 @@ REPO = Path(__file__).resolve().parent.parent
 WORKFLOWS = REPO / ".github" / "workflows"
 PINNED_ACTION = re.compile(r"^[^@\s]+@[0-9a-f]{40}$")
 PUSH_EVENT = "github.event_name == 'push'"
+_IGNORED_DIRS = {"__pycache__", ".git", ".venv", "venv", "node_modules"}
 
 # Read from .python-version so a version bump has one place to change.
 PRIMARY_PYTHON = (REPO / ".python-version").read_text(encoding="utf-8").strip()
@@ -167,7 +168,11 @@ def test_the_tested_python_is_the_one_the_project_ships():
 
 def test_a_weekly_run_guards_the_floating_dependencies():
     schedule = triggers(workflow()).get("schedule")
-    assert schedule and schedule[0].get("cron"), (
+    assert schedule, (
+        "requirements.txt floats, so a weekly run on fresh dependencies is the "
+        "only guard against a bad release"
+    )
+    assert schedule[0].get("cron"), (
         "requirements.txt floats, so a weekly run on fresh dependencies is the "
         "only guard against a bad release"
     )
@@ -230,7 +235,7 @@ def test_the_built_image_is_actually_run():
     id_values = {step.get("id") for step in steps}
     referenced = set()
     for step in smoke:
-        for value in list(step.get("env", {}).values()) + [str(step.get("run", ""))]:
+        for value in [*list(step.get("env", {}).values()), str(step.get("run", ""))]:
             referenced |= set(re.findall(r"steps\.([A-Za-z0-9_-]+)\.", str(value)))
     assert referenced <= id_values, (
         f"interpolates steps.{sorted(referenced - id_values)} but no such id exists"
@@ -261,41 +266,61 @@ def test_every_advertised_command_has_a_handler():
         f"advertised to Telegram but never registered: {sorted(advertised - registered)}"
 
 
+def _pyproject() -> dict:
+    return tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))
+
+
+def _assert_no_standalone_config(*names: str) -> None:
+    found = [
+        p.relative_to(REPO)
+        for name in names
+        for p in sorted(REPO.rglob(name))
+        if not (_IGNORED_DIRS & set(p.parts))
+    ]
+    assert found == [], f"standalone config overrides pyproject.toml: {found}"
+
+
+def _assert_blocking_gate_commands(
+    doc: dict, job_name: str, pattern: str, prefix: list[str], disallowed: set[str]
+) -> None:
+    job = doc["jobs"][job_name]
+    assert job.get("continue-on-error") in (None, False), f"{job_name} cannot be advisory"
+    for step in job["steps"]:
+        assert step.get("continue-on-error") in (None, False), (
+            f"{job_name} step {step.get('name')!r} cannot be allowed to fail"
+        )
+    runs = [str(step.get("run", "")).strip() for step in job["steps"]
+            if re.search(pattern, str(step.get("run", "")))]
+    assert runs, f"{job_name} no longer runs {' '.join(prefix)}"
+    for run in runs:
+        assert not any(op in run for op in ("||", "&&", ";")), f"{run!r} must not chain or fall back"
+        tokens = shlex.split(run)
+        assert tokens[:len(prefix)] == prefix, f"{run!r} must invoke `{' '.join(prefix)}`"
+        bad_flags = [tok for tok in tokens[len(prefix):] if tok.split("=", 1)[0] in disallowed]
+        assert not bad_flags, f"{run!r} uses disallowed flag(s): {bad_flags}"
+
+
 def test_the_type_check_is_a_blocking_gate():
     doc = workflow()
-    job = doc["jobs"]["typecheck"]
-    assert job.get("continue-on-error") in (None, False), "the type check cannot be advisory"
-
-    checks = [str(step.get("run", "")).strip() for step in job["steps"]
-              if re.search(r"\bty\s+check\b", str(step.get("run", "")))]
-    assert checks, "the typecheck job no longer runs ty"
-    disallowed = {
-        "--exit-zero", "--exit-zero-on-warning", "--ignore", "--warn",
-        "--exclude", "--baseline", "--add-ignore", "-c", "--config",
-        "--config-file", "--no-respect-ignore-files", "--no-force-exclude",
-        "--python-version", "--python-platform",
-    }
-    for run in checks:
-        assert not any(op in run for op in ("||", "&&", ";")), (
-            f"{run!r} must not chain or fall back"
-        )
-        tokens = shlex.split(run)
-        assert tokens[:4] == ["python", "-m", "ty", "check"], (
-            f"{run!r} must invoke `python -m ty check`"
-        )
-        bad_flags = [tok for tok in tokens[4:] if tok.split("=", 1)[0] in disallowed]
-        assert not bad_flags, f"{run!r} uses disallowed flag(s): {bad_flags}"
-    for step in job["steps"]:
-        assert step.get("continue-on-error") in (None, False), \
-            f"typecheck step {step.get('name')!r} cannot be allowed to fail"
-
+    _assert_blocking_gate_commands(
+        doc,
+        "typecheck",
+        r"\bty\s+check\b",
+        ["python", "-m", "ty", "check"],
+        {
+            "--exit-zero", "--exit-zero-on-warning", "--ignore", "--warn",
+            "--exclude", "--baseline", "--add-ignore", "-c", "--config",
+            "--config-file", "--no-respect-ignore-files", "--no-force-exclude",
+            "--python-version", "--python-platform",
+        },
+    )
     needs = doc["jobs"]["build"].get("needs") or []
     needs = [needs] if isinstance(needs, str) else needs
     assert "typecheck" in needs, "the image must not build unless the type check passed"
 
 
 def test_ty_checks_the_python_the_project_ships_on_every_platform():
-    ty_config = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["ty"]
+    ty_config = _pyproject()["tool"]["ty"]
     assert ty_config["environment"]["python-version"] == PRIMARY_PYTHON
     assert ty_config["environment"]["python-platform"] == "all", (
         "update.py uses fcntl and msvcrt, so one gate has to see both platforms"
@@ -314,13 +339,8 @@ def test_ty_floats_and_has_no_escape_hatch():
                   if re.split(r"[<>=!~;\[ (]", entry, maxsplit=1)[0].lower() == "ty"]
     assert ty_entries == ["ty"], f"ty must float unpinned, once: {ty_entries}"
 
-    ignored_dirs = {"__pycache__", ".git", ".venv", "venv", "node_modules"}
-    ty_tomls = [
-        p.relative_to(REPO) for p in sorted(REPO.rglob("ty.toml"))
-        if not (ignored_dirs & set(p.parts))
-    ]
-    assert ty_tomls == [], f"ty.toml overrides pyproject.toml and can silence findings: {ty_tomls}"
-    ty_config = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["ty"]
+    _assert_no_standalone_config("ty.toml")
+    ty_config = _pyproject()["tool"]["ty"]
     assert set(ty_config) == {"environment"}, (
         f"unexpected [tool.ty] keys can silence findings: {sorted(set(ty_config) - {'environment'})}"
     )
@@ -333,7 +353,7 @@ def test_ty_floats_and_has_no_escape_hatch():
     ignore = re.compile(r"#\s*(?:ty|type)\s*:\s*ignore|\bno_" + r"type_check\b")
     offenders = []
     for path in sorted(REPO.rglob("*.py")):
-        if ignored_dirs & set(path.parts):
+        if _IGNORED_DIRS & set(path.parts):
             continue
         for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
             if ignore.search(line):
@@ -454,3 +474,46 @@ def test_smoke_step_runs_through_the_entrypoint_as_an_arbitrary_uid():
     assert any(t.startswith("--check") for t in trailings), (
         "the smoke test should also exercise flag forwarding through docker-entrypoint.sh"
     )
+
+
+def test_ruff_is_a_blocking_gate_targeting_the_shipped_python():
+    _assert_no_standalone_config("ruff.toml", ".ruff.toml")
+    ruff_config = _pyproject()["tool"]["ruff"]
+    expected_target = f"py{''.join(PRIMARY_PYTHON.split('.')[:2])}"
+    assert ruff_config.get("target-version") == expected_target, (
+        f"[tool.ruff].target-version is {ruff_config.get('target-version')!r}, expected {expected_target!r}"
+    )
+
+    _assert_blocking_gate_commands(
+        workflow(),
+        "test",
+        r"\bruff\s+check\b",
+        ["python", "-m", "ruff", "check"],
+        {
+            "--exit-zero", "--ignore", "--select", "--extend-ignore",
+            "--extend-select", "--config", "-c", "--no-cache",
+            "--exclude", "--isolated", "--no-force-exclude",
+        },
+    )
+
+
+def test_pytest_is_a_blocking_gate_with_no_filter():
+    _assert_blocking_gate_commands(
+        workflow(),
+        "test",
+        r"\bpytest\b",
+        ["python", "-m", "pytest"],
+        {
+            "-k", "--ignore", "--ignore-glob", "--deselect",
+            "-x", "--exitfirst", "--maxfail", "--continue-on-collection-errors",
+        },
+    )
+
+    pytest_cfg = _pyproject()["tool"]["pytest"]["ini_options"]
+    assert pytest_cfg.get("testpaths") == ["tests"]
+    assert pytest_cfg.get("asyncio_mode") == "auto"
+    raw_addopts = pytest_cfg.get("addopts", "")
+    addopts = list(raw_addopts) if isinstance(raw_addopts, list) else shlex.split(str(raw_addopts))
+    assert "--strict-markers" in addopts
+    assert "--strict-config" in addopts
+

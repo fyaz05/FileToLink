@@ -9,9 +9,18 @@ from pathlib import Path
 
 import pytest
 
-from update_helpers import (BASE_ENV, GIT_ENV, REPO, bash_executable, force_rmtree, load_update,
-                            make_sandbox, make_upstream, run_update, stub_installers)
-
+from update_helpers import (
+    BASE_ENV,
+    GIT_ENV,
+    REPO,
+    bash_executable,
+    force_rmtree,
+    load_update,
+    make_sandbox,
+    make_upstream,
+    run_update,
+    stub_installers,
+)
 
 SESSIONS_COLS = ("dc_id INTEGER PRIMARY KEY, api_id INTEGER, test_mode INTEGER, "
                  "auth_key BLOB, date INTEGER, user_id INTEGER, is_bot INTEGER")
@@ -346,7 +355,7 @@ def test_remote_probe_timeout_is_reported(tmp_path, monkeypatch):
     assert all("secret-token" not in message for message in messages)
 
 
-@pytest.mark.parametrize("name,value", [
+@pytest.mark.parametrize(("name", "value"), [
     ("SELF_UPDATE_ENABLED", "0"),
     ("SELF_UPDATE_ENABLED", "false"),
     ("SELF_UPDATE_ENABLED", "garbage"),
@@ -552,7 +561,8 @@ def test_no_module_named_pip_falls_back_to_uv(tmp_path, monkeypatch):
     monkeypatch.setattr(module, "srun", fake_run)
 
     assert module._install_requirements() == (True, True)
-    assert len(commands) == 2 and commands[1][0] == "uv"
+    assert len(commands) == 2
+    assert commands[1][0] == "uv"
 
 
 def test_no_installer_exits_one_and_thunder_starts_the_bot(tmp_path):

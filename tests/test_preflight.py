@@ -3,12 +3,12 @@ import asyncio
 from typing import cast
 
 import pytest
-from pyrogram.enums import ChatMemberStatus
-from pyrogram.errors import ChatAdminRequired, FloodWait, PeerIdInvalid, UserNotParticipant
-from pyrogram.types import Chat, ChatMember, ChatPrivileges, User
 from pymongo import WriteConcern
 from pymongo.asynchronous.database import AsyncDatabase
 from pymongo.errors import OperationFailure, ServerSelectionTimeoutError
+from pyrogram.enums import ChatMemberStatus
+from pyrogram.errors import ChatAdminRequired, FloodWait, PeerIdInvalid, UserNotParticipant
+from pyrogram.types import Chat, ChatMember, ChatPrivileges, User
 
 from Thunder.utils import preflight
 
@@ -415,12 +415,12 @@ def test_check_timeout_outlasts_pymongo_server_selection():
 
 
 def test_asyncio_timeout_is_described_without_a_class_name():
-    assert preflight._describe(asyncio.TimeoutError()) == "the database did not answer in time"
-    assert preflight._describe(asyncio.TimeoutError(), "Telegram") == "Telegram did not answer in time"
+    assert preflight._describe(TimeoutError()) == "the database did not answer in time"
+    assert preflight._describe(TimeoutError(), "Telegram") == "Telegram did not answer in time"
 
 
 async def test_a_telegram_timeout_is_not_reported_as_a_database_failure():
-    client = FakeClient(me_error=asyncio.TimeoutError())
+    client = FakeClient(me_error=TimeoutError())
     status, text = (await preflight.check_bot_token(client))[0]
     assert status == preflight.WARN
     assert "Telegram did not answer" in text
@@ -428,7 +428,7 @@ async def test_a_telegram_timeout_is_not_reported_as_a_database_failure():
 
 
 async def test_a_wait_for_timeout_is_a_transient_db_warning():
-    results = await preflight.check_database(FakeDatabase(ping_error=asyncio.TimeoutError()))
+    results = await preflight.check_database(FakeDatabase(ping_error=TimeoutError()))
     status, text = results[0]
     assert status == preflight.WARN
     assert "did not answer in time" in text
@@ -806,7 +806,7 @@ async def test_a_provider_timeout_names_the_provider_not_the_database(monkeypatc
     import Thunder.utils.shortener as shortener
 
     async def fake_shorten(url):
-        raise asyncio.TimeoutError
+        raise TimeoutError
 
     monkeypatch.setattr(shortener, "shorten", fake_shorten)
     results = await preflight.check_shortener(True, "cutt.ly", "key")

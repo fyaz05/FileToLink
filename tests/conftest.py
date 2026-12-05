@@ -13,9 +13,9 @@ os.environ.setdefault("DATABASE_URL", "mongodb://localhost:27017/thunder_test")
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import pytest  # noqa: E402
+import pytest
 
-from Thunder.bot import cleanup_registry, multi_clients, work_loads  # noqa: E402
+from Thunder.bot import cleanup_registry, multi_clients, work_loads
 
 
 @pytest.fixture(autouse=True)
