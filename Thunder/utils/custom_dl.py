@@ -1,14 +1,18 @@
-"""Stream Telegram file ranges without buffering whole files."""
+"""Stream Telegram file ranges without buffering whole files.
+
+The retry loop is manual rather than with_flood_retry() because a retry resumes at a chunk
+offset and every attempt shares one FloodBudget across the fetches it triggers.
+"""
 
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
 from typing import Any
 
 from pyrogram import Client
-from pyrogram.errors import FileReferenceExpired, FloodPremiumWait, FloodWait
+from pyrogram.errors import FileReferenceExpired, Flood
 from pyrogram.types import Message
 
-from Thunder.server.exceptions import FileNotFound
+from Thunder.server.exceptions import FileNotFound, StreamThrottled
 from Thunder.utils.file_properties import (
     extension_from_media_name,
     first_message,
@@ -17,15 +21,15 @@ from Thunder.utils.file_properties import (
 )
 from Thunder.utils.flood_wait import (
     FLOOD_WAIT_ERRORS,
+    FloodBudget,
     flood_wait_seconds,
     sleep_flood_wait,
 )
 from Thunder.utils.logger import logger
 from Thunder.vars import Var
 
+# Must match the 1 MiB chunk stream_media() reads; stream_routes slices with it.
 CHUNK_SIZE = 1024 * 1024
-MAX_FLOOD_RETRIES = 3
-MAX_FLOOD_WAIT_SECONDS = 300
 MAX_FILE_REF_RETRIES = 2
 
 
@@ -40,19 +44,13 @@ def _advance_window(chunk_offset: int, chunk_limit: int, yielded_chunks: int) ->
     return chunk_offset, chunk_limit, done
 
 
-async def _wait_for_flood(
-    e: FloodWait | FloodPremiumWait,
-    *,
-    retries: int,
-    total_wait: float,
-    context: str,
-) -> tuple[int, float]:
+async def _wait_for_flood(e: Flood, budget: FloodBudget, context: str) -> None:
+    """Sleep out `e` after charging it to `budget`; raise StreamThrottled when the budget is spent."""
     wait = flood_wait_seconds(e)
-    if retries >= MAX_FLOOD_RETRIES or total_wait + wait > MAX_FLOOD_WAIT_SECONDS:
-        raise e
+    if not budget.claim(wait):
+        raise StreamThrottled(wait) from e
     logger.debug(f"{type(e).__name__}: {context}, sleep {wait}s")
     await sleep_flood_wait(e)
-    return retries + 1, total_wait + wait
 
 
 class ByteStreamer:
@@ -62,17 +60,15 @@ class ByteStreamer:
         self.client = client
         self.chat_id = int(Var.BIN_CHANNEL)
 
-    async def get_message(self, message_id: int) -> Message:
-        flood_retries = 0
-        total_flood_wait = 0.0
+    async def get_message(self, message_id: int, budget: FloodBudget | None = None) -> Message:
+        # A caller that spans several fetches passes one budget so the caps stay per-operation.
+        budget = budget or FloodBudget()
         while True:
             try:
                 message = first_message(await self.client.get_messages(self.chat_id, message_id))
                 break
             except FLOOD_WAIT_ERRORS as e:
-                flood_retries, total_flood_wait = await _wait_for_flood(
-                    e, retries=flood_retries, total_wait=total_flood_wait, context="get_message"
-                )
+                await _wait_for_flood(e, budget, "get_message")
             except Exception as e:
                 logger.debug(f"Error fetching message {message_id}: {e}", exc_info=True)
                 raise FileNotFound(f"Message {message_id} not found") from e
@@ -97,8 +93,7 @@ class ByteStreamer:
 
         last_error: Exception | None = None
         started_stream = False
-        flood_retries = 0
-        total_flood_wait = 0.0
+        budget = FloodBudget()
         file_ref_retries = 0
 
         while True:
@@ -118,9 +113,7 @@ class ByteStreamer:
                 )
                 if done:
                     return
-                flood_retries, total_flood_wait = await _wait_for_flood(
-                    e, retries=flood_retries, total_wait=total_flood_wait, context="stream_file"
-                )
+                await _wait_for_flood(e, budget, "stream_file")
             except Exception as e:
                 if isinstance(e, FileReferenceExpired):
                     chunk_offset, chunk_limit, done = _advance_window(
@@ -131,7 +124,7 @@ class ByteStreamer:
                     if isinstance(refresh_id, int) and file_ref_retries < MAX_FILE_REF_RETRIES:
                         file_ref_retries += 1
                         logger.debug(f"FileReferenceExpired: refreshing message {refresh_id}")
-                        target = await self.get_message(refresh_id)
+                        target = await self.get_message(refresh_id, budget)
                         continue
                 last_error = e
                 logger.debug(f"Error streaming media: {e}", exc_info=True)
@@ -163,6 +156,8 @@ class ByteStreamer:
         try:
             message = await self.get_message(message_id)
             return self.get_file_info_sync(message)
+        except StreamThrottled:
+            raise  # an error dict here would be read downstream as a missing file
         except Exception as e:
             logger.debug(f"Error getting file info for {message_id}: {e}", exc_info=True)
             return {"message_id": message_id, "error": str(e)}

@@ -1,6 +1,6 @@
 """FloodWait policy: sleep the integer wait, retry once by default, re-raise after `attempts`."""
 import pytest
-from pyrogram.errors import FloodWait
+from pyrogram.errors import FloodPremiumWait, FloodWait
 
 from Thunder.utils import flood_wait
 
@@ -127,16 +127,57 @@ def test_flood_wait_seconds_returns_the_integer():
     assert flood_wait.flood_wait_seconds(FloodWait(value=5)) == 5
 
 
-def test_a_non_numeric_wait_is_rejected_instead_of_silently_slept():
-    """wzgram keeps a non-numeric value as-is; sleeping on it is a bug, not a wait."""
-    with pytest.raises(TypeError):
-        flood_wait.flood_wait_seconds(FloodWait(value="abc"))
-    with pytest.raises(TypeError):
-        flood_wait.flood_wait_seconds(FloodWait(value=None))
-    bool_wait = FloodWait(value=0)
-    bool_wait.value = True
-    with pytest.raises(TypeError):
-        flood_wait.flood_wait_seconds(bool_wait)
+def test_a_non_numeric_wait_falls_back_instead_of_crashing_the_check():
+    """raise_it() can hand over "[420 FLOOD_WAIT_X]"; that must not break diagnostics."""
+    assert flood_wait.flood_wait_seconds(FloodWait(value="abc")) == flood_wait.UNKNOWN_WAIT
+    assert flood_wait.flood_wait_seconds(FloodWait(value=None)) == flood_wait.UNKNOWN_WAIT
+    unknown_kind = FloodWait(value=0)
+    unknown_kind.value = "[420 FLOOD_WAIT_X]"
+    assert flood_wait.flood_wait_seconds(unknown_kind) == flood_wait.UNKNOWN_WAIT
+
+
+def test_a_negative_wait_is_clamped_and_never_slept_as_negative():
+    assert flood_wait.flood_wait_seconds(FloodWait(value=-5)) == 0
+
+
+def test_the_budget_counts_nothing_until_a_retry_is_taken():
+    budget = flood_wait.FloodBudget(max_retries=3, max_seconds=300)
+    assert (budget.retries, budget.total_wait) == (0, 0.0)
+    assert budget.claim(100) is True
+    assert (budget.retries, budget.total_wait) == (1, 100)
+
+
+def test_the_budget_refuses_what_it_did_not_charge():
+    budget = flood_wait.FloodBudget(max_retries=3, max_seconds=300)
+    assert budget.claim(200) is True
+    assert budget.claim(200) is False, "cumulative wait over the cap"
+    assert (budget.retries, budget.total_wait) == (1, 200), "a refused claim must not be charged"
+    assert budget.claim(100) is True
+
+
+def test_the_budget_caps_the_number_of_retries():
+    budget = flood_wait.FloodBudget(max_retries=2, max_seconds=10_000)
+    assert [budget.claim(0) for _ in range(3)] == [True, True, False]
+
+
+def test_a_premium_wait_is_slept_like_a_regular_one():
+    """FLOOD_PREMIUM_WAIT_X is a sibling of FLOOD_WAIT_X, not a subclass."""
+    assert issubclass(FloodPremiumWait, FloodWait) is False
+    assert flood_wait.flood_wait_seconds(FloodPremiumWait(value=9)) == 9
+
+
+async def test_with_flood_retry_also_sleeps_out_a_premium_wait(sleeps):
+    calls = []
+
+    async def call():
+        calls.append(1)
+        if len(calls) == 1:
+            raise FloodPremiumWait(value=4)
+        return "ok"
+
+    assert await flood_wait.with_flood_retry(call) == "ok"
+    assert calls == [1, 1]
+    assert sleeps == [4]
 
 
 async def test_with_flood_retry_rejects_non_positive_attempts():

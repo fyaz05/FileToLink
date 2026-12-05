@@ -11,6 +11,7 @@ from aiohttp import web
 
 from Thunder.bot import multi_clients, work_loads
 from Thunder.server import stream_routes as sr
+from Thunder.server.exceptions import StreamThrottled
 
 FILE_SIZE = 64 * 1024
 CHUNK = 16 * 1024
@@ -23,8 +24,11 @@ class FakeStreamer:
     def __init__(self, mode="ok"):
         self.mode = mode
         self.closed = False
+        self.yielded = 0
 
     async def get_file_info(self, message_id):
+        if self.mode == "throttled":
+            raise StreamThrottled(240)
         if self.mode == "fail_info":
             raise RuntimeError("metadata fetch failed")
         return {
@@ -40,6 +44,7 @@ class FakeStreamer:
             for index in range(chunks):
                 if self.mode == "fail_mid" and index == 2:
                     raise RuntimeError("transport failed mid-stream")
+                self.yielded += 1
                 yield b"x" * CHUNK
         finally:
             self.closed = True
@@ -107,7 +112,21 @@ async def test_range_request_releases_slot(server):
             assert response.headers["Content-Range"] == f"bytes 100-199/{FILE_SIZE}"
     assert len(body) == 100
     await wait_for_release()
+    # The route stops pulling once content_length is satisfied.
+    assert holder["streamer"].yielded == 1
     assert holder["streamer"].closed is True
+    assert work_loads[0] == 0
+
+
+async def test_throttled_metadata_is_a_retriable_503_not_a_404(server):
+    base, holder = server
+    holder["streamer"].mode = "throttled"
+    async with aiohttp.ClientSession() as session:
+        async with session.get(base) as response:
+            await response.read()
+            assert response.status == 503
+            assert response.headers["Retry-After"] == "240"
+    await wait_for_release()
     assert work_loads[0] == 0
 
 

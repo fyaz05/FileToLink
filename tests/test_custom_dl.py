@@ -7,8 +7,10 @@ from pyrogram.enums import MessageMediaType
 from pyrogram.errors import FileReferenceExpired, FloodPremiumWait, FloodWait
 from pyrogram.types import Document, Message
 
+from Thunder.server.exceptions import StreamThrottled
 from Thunder.utils import custom_dl
-from Thunder.utils.custom_dl import MAX_FLOOD_RETRIES, ByteStreamer
+from Thunder.utils.custom_dl import ByteStreamer
+from Thunder.utils.flood_wait import FloodBudget
 
 MB = 1024 * 1024
 FLOOD_SECONDS = 7
@@ -29,17 +31,15 @@ class FloodingClient:
         self,
         total_chunks,
         floods_after=(),
-        flood_after_limit=False,
         *,
         error_factory=None,
         stream_errors=(),
     ):
         self.total_chunks = total_chunks
         self.floods_after = list(floods_after)
-        self.flood_after_limit = flood_after_limit
         self.error_factory = error_factory or (lambda: FloodWait(value=FLOOD_SECONDS))
         self.stream_errors = list(stream_errors)
-        self.limit_flooded = False
+        self.closed = False
         self.calls = []
         self.get_message_calls = []
         self.stream_targets = []
@@ -53,6 +53,13 @@ class FloodingClient:
     async def stream_media(self, target, offset=0, limit=0):
         self.calls.append((offset, limit))
         self.stream_targets.append(target)
+        try:
+            async for chunk in self._chunks(target, offset, limit):
+                yield chunk
+        finally:
+            self.closed = True
+
+    async def _chunks(self, target, offset, limit):
         end = self.total_chunks if limit == 0 else min(self.total_chunks, offset + limit)
         delivered = 0
         for index in range(offset, end):
@@ -64,9 +71,6 @@ class FloodingClient:
                 raise self.error_factory()
             delivered += 1
             yield f"chunk-{index}"
-        if self.flood_after_limit and not self.limit_flooded:
-            self.limit_flooded = True
-            raise self.error_factory()
 
 
 @pytest.fixture
@@ -157,7 +161,7 @@ async def test_limited_range_computes_exact_chunk_limit(offset, limit, expected_
 
 
 async def test_flood_after_the_limit_is_exhausted_returns_without_resuming(sleeps):
-    client = FloodingClient(8, flood_after_limit=True)
+    client = FloodingClient(8, floods_after=[2])
 
     got = [
         chunk
@@ -169,15 +173,16 @@ async def test_flood_after_the_limit_is_exhausted_returns_without_resuming(sleep
     assert sleeps == []
 
 
-async def test_flood_retries_stop_after_cap(sleeps):
-    client = FloodingClient(4, floods_after=[0] * (MAX_FLOOD_RETRIES + 1))
+async def test_flood_retries_stop_after_cap(sleeps, monkeypatch):
+    monkeypatch.setattr(custom_dl, "FloodBudget", lambda: FloodBudget(max_retries=3, max_seconds=300))
+    client = FloodingClient(4, floods_after=[0] * 4)
 
-    with pytest.raises(FloodWait):
+    with pytest.raises(StreamThrottled):
         async for _ in streamer_for(client).stream_file(media()):
             pass
 
-    assert len(client.calls) == MAX_FLOOD_RETRIES + 1
-    assert sleeps == [FLOOD_SECONDS] * MAX_FLOOD_RETRIES
+    assert len(client.calls) == 4, "the first try plus three retries"
+    assert sleeps == [FLOOD_SECONDS] * 3, "the fourth flood is refused, not slept"
 
 
 async def test_cumulative_flood_wait_aborts_before_exceeding_budget(sleeps):
@@ -188,12 +193,13 @@ async def test_cumulative_flood_wait_aborts_before_exceeding_budget(sleeps):
         error_factory=lambda: FloodWait(value=remaining.pop(0)),
     )
 
-    with pytest.raises(FloodWait):
+    with pytest.raises(StreamThrottled) as caught:
         async for _ in streamer_for(client).stream_file(media()):
             pass
 
     assert len(client.calls) == 2
     assert sleeps == [200]
+    assert caught.value.retry_after == 200, "the caller needs the wait for Retry-After"
 
 
 async def test_file_reference_expired_refreshes_message_and_resumes(sleeps):
@@ -206,3 +212,74 @@ async def test_file_reference_expired_refreshes_message_and_resumes(sleeps):
     assert client.calls == [(0, 0), (2, 0)]
     assert client.stream_targets[0].document.file_id == "ref-1"
     assert client.stream_targets[1].document.file_id == "ref-2"
+
+
+class TwoFloodsThenExpiry(FloodingClient):
+    """Two floods spend the budget, then a stale reference sends the stream back to fetch."""
+
+    WAIT = 150
+
+    async def get_messages(self, chat_id, message_id):
+        self.get_message_calls.append((chat_id, message_id))
+        self.fetch_count += 1
+        if self.fetch_count > 1:
+            raise FloodWait(value=self.WAIT)
+        return make_media_message(message_id, file_ref="ref-1")
+
+    async def stream_media(self, target, offset=0, limit=0):
+        self.calls.append((offset, limit))
+        self.stream_targets.append(target)
+        if len(self.calls) <= 2:
+            raise FloodWait(value=self.WAIT)
+        yield f"chunk-{offset}"
+        if len(self.calls) == 3:
+            raise FileReferenceExpired()
+
+
+async def test_a_refresh_cannot_multiply_the_flood_budget(sleeps):
+    """Regression: a per-fetch budget let the refresh sleep past the per-operation cap."""
+    client = TwoFloodsThenExpiry(4)
+
+    with pytest.raises(StreamThrottled):
+        async for _ in streamer_for(client).stream_file(42):
+            pass
+
+    assert len(client.get_message_calls) == 2, "the refresh fetch is the third flood"
+    assert sleeps == [client.WAIT, client.WAIT]
+    assert sum(sleeps) <= 300, f"one stream_file may sleep at most its budget, slept {sum(sleeps)}"
+
+
+async def test_exhausted_budget_is_not_reported_as_a_missing_file(sleeps):
+    """Regression: FileNotFound here would be served as a 404 for a file that exists."""
+    client = FloodingClient(4)
+    client.get_messages = _flooding_fetch
+
+    with pytest.raises(StreamThrottled):
+        async for _ in streamer_for(client).stream_file(42):
+            pass
+
+
+async def _flooding_fetch(chat_id, message_id):
+    raise FloodWait(value=400)
+
+
+async def test_closing_the_stream_early_closes_the_inner_one(sleeps):
+    """A suspended stream_media generator keeps its read-ahead slots and pool lease."""
+    client = FloodingClient(64)
+    stream = streamer_for(client).stream_file(media())
+    async for _ in stream:
+        break
+    assert client.closed is False, "the inner stream is still suspended at this point"
+
+    await stream.aclose()
+
+    assert client.closed is True
+
+
+async def test_throttling_is_not_swallowed_into_an_error_dict(sleeps):
+    """get_file_info() reports failures as dicts; the route reads that as a missing file."""
+    client = FloodingClient(4)
+    client.get_messages = _flooding_fetch
+
+    with pytest.raises(StreamThrottled):
+        await streamer_for(client).get_file_info(42)

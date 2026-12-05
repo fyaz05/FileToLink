@@ -1,36 +1,53 @@
 """Telegram FloodWait sleep and retry helpers."""
 import asyncio
-import math
 from collections.abc import Awaitable, Callable
 
-from pyrogram.errors import FloodPremiumWait, FloodWait
+from pyrogram.errors import Flood
 
 from Thunder.utils.logger import logger
 
-FLOOD_WAIT_ERRORS = (FloodWait, FloodPremiumWait)
+# Every flood kind (FLOOD_WAIT_X, FLOOD_PREMIUM_WAIT_X, ...) shares Flood's code and .value.
+FLOOD_WAIT_ERRORS = (Flood,)
+UNKNOWN_WAIT = 60
 
 
-def flood_wait_seconds(e: FloodWait | FloodPremiumWait) -> int | float:
-    """wzgram types Flood.value as int | str | None; Telegram sends non-negative seconds."""
+def flood_wait_seconds(e: Flood) -> int | float:
+    """Seconds Telegram asked for, clamped at 0; UNKNOWN_WAIT when .value is not a duration."""
     value = e.value
-    num: int | float | None = None
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        num = value
-    elif isinstance(value, str):
+    if isinstance(value, str):
         try:
-            num = int(value)
+            value = int(value)
         except ValueError:
-            pass
-    if num is None:
-        raise TypeError(f"{type(e).__name__}.value is not a number: {value!r}")
-    if not math.isfinite(num) or num < 0:
-        raise ValueError(f"{type(e).__name__}.value must be finite and non-negative: {value!r}")
-    return num
+            value = None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        logger.debug(f"{type(e).__name__}.value is not a duration ({e.value!r}); waiting {UNKNOWN_WAIT}s")
+        return UNKNOWN_WAIT
+    return value if value >= 0 else 0
 
 
-async def sleep_flood_wait(e: FloodWait | FloodPremiumWait) -> None:
-    """Sleep out a FloodWait or FloodPremiumWait without retrying."""
+async def sleep_flood_wait(e: Flood) -> None:
+    """Sleep out a flood error without retrying."""
     await asyncio.sleep(flood_wait_seconds(e))
+
+
+class FloodBudget:
+    """Caps one operation's flood retries and total sleep, however many calls it spans."""
+
+    __slots__ = ("max_retries", "max_seconds", "retries", "total_wait")
+
+    def __init__(self, *, max_retries: int = 3, max_seconds: float = 300) -> None:
+        self.max_retries = max_retries
+        self.max_seconds = max_seconds
+        self.retries = 0
+        self.total_wait = 0.0
+
+    def claim(self, wait: float) -> bool:
+        """Take one retry for `wait` seconds; False when either cap would be exceeded."""
+        if self.retries >= self.max_retries or self.total_wait + wait > self.max_seconds:
+            return False
+        self.retries += 1
+        self.total_wait += wait
+        return True
 
 
 async def with_flood_retry[T](call: Callable[[], Awaitable[T]], *, attempts: int = 2) -> T:
@@ -40,8 +57,8 @@ async def with_flood_retry[T](call: Callable[[], Awaitable[T]], *, attempts: int
     for attempt in range(1, attempts):
         try:
             return await call()
-        except FloodWait as e:
+        except FLOOD_WAIT_ERRORS as e:
             wait = flood_wait_seconds(e)
-            logger.debug(f"FloodWait: sleeping {wait}s before try {attempt + 1} of {attempts}")
+            logger.debug(f"{type(e).__name__}: sleeping {wait}s before try {attempt + 1} of {attempts}")
             await asyncio.sleep(wait)
     return await call()

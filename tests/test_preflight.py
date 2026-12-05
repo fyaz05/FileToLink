@@ -7,7 +7,7 @@ from pymongo import WriteConcern
 from pymongo.asynchronous.database import AsyncDatabase
 from pymongo.errors import OperationFailure, ServerSelectionTimeoutError
 from pyrogram.enums import ChatMemberStatus
-from pyrogram.errors import ChatAdminRequired, FloodWait, PeerIdInvalid, UserNotParticipant
+from pyrogram.errors import ChatAdminRequired, FloodPremiumWait, FloodWait, PeerIdInvalid, UserNotParticipant
 from pyrogram.types import Chat, ChatMember, ChatPrivileges, User
 
 from Thunder.utils import preflight
@@ -99,6 +99,23 @@ async def test_a_throttled_start_is_a_warning_not_a_failure():
     status, text = results[0]
     assert status == preflight.WARN
     assert "37" in text, "the wait should be quoted so the operator can judge it"
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        FloodPremiumWait(value=37),
+        FloodWait(value=None),
+        FloodWait(value="[420 FLOOD_WAIT_X]"),
+    ],
+    ids=["premium-kind", "no-value", "unparsed-value"],
+)
+async def test_any_flood_kind_still_reports_a_throttle(error):
+    """These used to fall through: a sibling class, or a value _describe could not parse."""
+    results = await preflight.check_bot_token(FakeClient(me_error=error))
+    status, text = results[0]
+    assert status == preflight.WARN
+    assert "wait" in text
 
 
 async def test_a_connection_error_only_warns():
