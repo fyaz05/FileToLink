@@ -170,8 +170,9 @@ async def notify_owner(message: str) -> None:
             await StreamBot.send_message(Var.OWNER_ID, message)
             return
         except FLOOD_WAIT_ERRORS as e:
-            logger.debug(f"{type(e).__name__} in owner alert, sleeping for {flood_wait_seconds(e)}s")
-            await sleep_flood_wait(e)
+            wait = flood_wait_seconds(e)
+            logger.debug(f"{type(e).__name__} in owner alert, sleeping for {wait}s")
+            await sleep_flood_wait(e, seconds=wait)
 
 
 async def _cleanup_services(resources: dict) -> None:

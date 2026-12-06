@@ -56,8 +56,9 @@ async def force_channel_check(client: Client, message: Message):
                     return False
                 return True
             except FLOOD_WAIT_ERRORS as e:
-                logger.debug(f"{type(e).__name__} in force_channel_check, sleeping for {flood_wait_seconds(e)}s")
-                await sleep_flood_wait(e)
+                wait = flood_wait_seconds(e)
+                logger.debug(f"{type(e).__name__} in force_channel_check, sleeping for {wait}s")
+                await sleep_flood_wait(e, seconds=wait)
     except UserNotParticipant:
         link, title = await get_force_info(client)
         if link and title:

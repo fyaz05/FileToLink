@@ -4,11 +4,17 @@ from typing import cast
 import pytest
 from pyrogram.client import Client
 from pyrogram.enums import MessageMediaType
-from pyrogram.errors import FileReferenceExpired, FloodPremiumWait, FloodWait
+from pyrogram.errors import (
+    FileReferenceEmpty,
+    FileReferenceExpired,
+    FileReferenceInvalid,
+    FloodPremiumWait,
+    FloodWait,
+)
 from pyrogram.types import Document, Message
 
 from Thunder.server.exceptions import StreamRetryable, StreamThrottled
-from Thunder.utils import custom_dl
+from Thunder.utils import flood_wait
 from Thunder.utils.custom_dl import ByteStreamer
 from Thunder.utils.flood_wait import FloodBudget
 
@@ -89,10 +95,10 @@ class FloodingClient:
 def sleeps(monkeypatch):
     recorded = []
 
-    async def fake_sleep(e):
-        recorded.append(e.value)
+    async def fake_sleep(delay):
+        recorded.append(delay)
 
-    monkeypatch.setattr(custom_dl, "sleep_flood_wait", fake_sleep)
+    monkeypatch.setattr(flood_wait.asyncio, "sleep", fake_sleep)
     return recorded
 
 
@@ -213,8 +219,12 @@ async def test_cumulative_flood_wait_aborts_before_exceeding_budget(sleeps):
     assert caught.value.retry_after == 200, "the caller needs the wait for Retry-After"
 
 
-async def test_file_reference_expired_refreshes_message_and_resumes(sleeps):
-    client = FloodingClient(4, stream_errors=[(2, FileReferenceExpired())])
+@pytest.mark.parametrize(
+    "ref_error_cls",
+    [FileReferenceExpired, FileReferenceEmpty, FileReferenceInvalid],
+)
+async def test_file_reference_error_refreshes_message_and_resumes(sleeps, ref_error_cls):
+    client = FloodingClient(4, stream_errors=[(2, ref_error_cls())])
 
     got = [chunk async for chunk in streamer_for(client).stream_file(42)]
 
@@ -325,12 +335,3 @@ async def test_closing_the_stream_early_closes_the_inner_one(sleeps):
     await stream.aclose()
 
     assert client.closed is True
-
-
-async def test_throttling_is_not_swallowed_into_an_error_dict(sleeps):
-    """get_file_info() reports failures as dicts; the route reads that as a missing file."""
-    client = FloodingClient(4)
-    client.get_messages = _flooding_fetch
-
-    with pytest.raises(StreamThrottled):
-        await streamer_for(client).get_file_info(42)

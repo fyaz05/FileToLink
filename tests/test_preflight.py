@@ -353,12 +353,21 @@ async def test_a_rejected_secondary_token_fails_and_names_the_key():
     assert "BotFather" in text, "give the operator the same fix as the primary token"
 
 
-async def test_a_throttled_secondary_token_is_still_only_a_warning():
-    client = FakeClient(me_error=FloodWait(value=12))
+@pytest.mark.parametrize(
+    ("error", "expected_seconds"),
+    [
+        (FloodWait(value=12), "12"),
+        (FloodPremiumWait(value=37), "37"),
+        (FloodWait(value=None), str(preflight.flood_wait_seconds(FloodWait(value=None)))),
+    ],
+    ids=["flood-wait", "premium-kind", "no-value"],
+)
+async def test_a_throttled_secondary_token_is_still_only_a_warning(error, expected_seconds):
+    client = FakeClient(me_error=error)
     results = await preflight.check_secondary_client(client, "MULTI_TOKEN1", CHANNEL)
     status, text = results[0]
     assert status == preflight.WARN
-    assert "12" in text
+    assert expected_seconds in text
 
 
 def test_token_id_is_read_from_the_prefix():

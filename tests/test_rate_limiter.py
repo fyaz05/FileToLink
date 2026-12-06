@@ -391,12 +391,14 @@ async def test_executor_requeues_after_a_premium_flood(limiter, monkeypatch):
     fell into the generic handler and silently dropped the request."""
     attempts = []
     slept = []
+    counts_on_reentry = []
     done = asyncio.Event()
 
     async def flaky():
         attempts.append(1)
         if len(attempts) == 1:
             raise FloodPremiumWait(value=2)
+        counts_on_reentry.append(dict(limiter.user_queue_counts))
         done.set()
 
     real_sleep = asyncio.sleep
@@ -420,4 +422,19 @@ async def test_executor_requeues_after_a_premium_flood(limiter, monkeypatch):
 
     assert len(attempts) == 2
     assert slept == [2]
+    assert counts_on_reentry == [{Var.OWNER_ID: 1}]
+    assert limiter.user_queue_counts == {}
+
+
+async def test_executor_decrements_queue_count_if_shutdown_happens_during_flood_sleep(limiter, monkeypatch):
+    async def flaky():
+        raise FloodPremiumWait(value=2)
+
+    async def fake_sleep(_delay):
+        limiter._shutdown = True
+
+    monkeypatch.setattr("Thunder.utils.flood_wait.asyncio.sleep", fake_sleep)
+    await limiter.add_to_queue(flaky, Var.OWNER_ID)
+    await asyncio.wait_for(limiter.request_executor(), timeout=2.0)
+
     assert limiter.user_queue_counts == {}

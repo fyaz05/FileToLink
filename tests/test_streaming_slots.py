@@ -13,6 +13,7 @@ from aiohttp import web
 from Thunder.bot import multi_clients, work_loads
 from Thunder.server import stream_routes as sr
 from Thunder.server.exceptions import FileNotFound, StreamRetryable, StreamThrottled
+from Thunder.utils.flood_wait import FloodBudget
 
 FILE_SIZE = 64 * 1024
 CHUNK = 16 * 1024
@@ -54,6 +55,8 @@ class FakeStreamer:
                 raise StreamRetryable(1.6, "Telegram file reference kept expiring")
             if self.mode == "missing_stream_start":
                 raise FileNotFound("Message 1 not found")
+            if self.mode == "empty":
+                return
             chunks = 2 if self.mode == "short" else FILE_SIZE // CHUNK
             for index in range(chunks):
                 if self.mode == "fail_mid" and index == 2:
@@ -125,15 +128,23 @@ async def test_completed_download_releases_slot(server):
     streamer = holder["streamer"]
     assert len(streamer.get_message_calls) == 1, "media_delivery must fetch Message only once"
     assert streamer.stream_calls[0][0] is streamer.message
+    assert isinstance(streamer.get_message_calls[0][1], FloodBudget)
     assert streamer.get_message_calls[0][1] is streamer.stream_calls[0][3]
     assert work_loads[0] == 0
 
 
-async def test_head_releases_slot(server):
-    base, _ = server
+async def test_head_releases_slot_and_propagates_fetch_errors(server):
+    base, holder = server
     async with aiohttp.ClientSession() as session:
         async with session.head(base) as response:
             assert response.status == 200
+        assert len(holder["streamer"].get_message_calls) == 1
+        assert holder["streamer"].stream_calls == []
+
+        holder["streamer"] = FakeStreamer("throttled_fetch")
+        async with session.head(base) as response:
+            assert response.status == 503
+            assert response.headers["Retry-After"] == "240"
     await wait_for_release()
     assert work_loads[0] == 0
 
@@ -175,7 +186,7 @@ async def test_pre_payload_retryable_errors_return_503_with_retry_after(
     assert work_loads[0] == 0
 
 
-async def test_canonical_head_does_not_fetch_or_stream_and_get_surfaces_errors(server):
+async def test_canonical_route_behaviours_and_errors(server):
     base, holder = server
     root = base.rsplit("/", 1)[0]
     canonical = f"{root}/f/{'a' * 20}/video.mp4"
@@ -187,6 +198,18 @@ async def test_canonical_head_does_not_fetch_or_stream_and_get_surfaces_errors(s
         assert holder["streamer"].get_message_calls == []
         assert holder["streamer"].stream_calls == []
 
+        holder["streamer"] = FakeStreamer("ok")
+        async with session.get(canonical) as response:
+            body = await response.read()
+            assert response.status == 200
+        assert len(body) == FILE_SIZE
+
+        holder["streamer"] = FakeStreamer("throttled_stream_start")
+        async with session.get(canonical) as response:
+            await response.read()
+            assert response.status == 503
+            assert response.headers["Retry-After"] == "240"
+
         holder["streamer"] = FakeStreamer("stale_stream_start")
         async with session.get(canonical) as response:
             await response.read()
@@ -197,6 +220,27 @@ async def test_canonical_head_does_not_fetch_or_stream_and_get_surfaces_errors(s
         async with session.get(canonical) as response:
             await response.read()
             assert response.status == 404
+
+        holder["streamer"] = FakeStreamer("fail_mid")
+        with pytest.raises(aiohttp.ClientPayloadError):
+            async with session.get(canonical) as response:
+                await response.read()
+
+        holder["canonical_record"] = None
+        async with session.get(canonical) as response:
+            assert response.status == 404
+    await wait_for_release()
+    assert work_loads[0] == 0
+
+
+async def test_zero_byte_stream_before_headers_returns_500_with_cors(server):
+    base, holder = server
+    holder["streamer"] = FakeStreamer("empty")
+    async with aiohttp.ClientSession() as session:
+        async with session.get(base) as response:
+            await response.read()
+            assert response.status == 500
+            assert response.headers["Access-Control-Allow-Origin"] == "*"
     await wait_for_release()
     assert work_loads[0] == 0
 

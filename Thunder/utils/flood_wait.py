@@ -19,7 +19,10 @@ def flood_wait_seconds(e: Flood) -> int | float:
         try:
             value = int(value)
         except ValueError:
-            value = None
+            try:
+                value = float(value)
+            except ValueError:
+                value = None
     if (isinstance(value, bool) or not isinstance(value, (int, float))
             or (isinstance(value, float) and not math.isfinite(value))):
         logger.warning(f"{type(e).__name__}.value is not a duration ({e.value!r}); waiting {UNKNOWN_WAIT}s")
@@ -27,9 +30,13 @@ def flood_wait_seconds(e: Flood) -> int | float:
     return value if value >= 0 else 0
 
 
-async def sleep_flood_wait(e: FloodWait | FloodPremiumWait) -> None:
+async def sleep_flood_wait(
+    e: FloodWait | FloodPremiumWait,
+    *,
+    seconds: int | float | None = None,
+) -> None:
     """Sleep out a flood error without retrying."""
-    await asyncio.sleep(flood_wait_seconds(e))
+    await asyncio.sleep(flood_wait_seconds(e) if seconds is None else seconds)
 
 
 class FloodBudget:

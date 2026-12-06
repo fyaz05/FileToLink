@@ -170,16 +170,17 @@ class RateLimiter:
             self.user_requests.setdefault(user_id, deque()).append(current_time)
         return True
 
-    async def _requeue_request(self, request_data: dict, queue_type: str):
+    async def _requeue_request(self, request_data: dict, queue_type: str) -> bool:
         async with self.request_lock:
             if self._shutdown:
-                return
+                return False
             if queue_type == "priority":
                 self.priority_queue.appendleft(request_data)
             else:
                 self.request_queue.appendleft(request_data)
             self.request_event.set()
         logger.debug(f"Re-queued request for user {request_data['user_id']} to {queue_type} queue.")
+        return True
 
     async def add_to_queue(self, func: Callable, user_id: int, file_identifier: str | None = None, *args, **kwargs):
         if self.is_shutdown:
@@ -252,13 +253,13 @@ class RateLimiter:
 
                 except FLOOD_WAIT_ERRORS as e:
                     if not self._shutdown:
+                        wait = flood_wait_seconds(e)
                         logger.warning(
                             f"{type(e).__name__} for user {user_id}, waiting "
-                            f"{flood_wait_seconds(e)}s before re-queuing.")
-                        await sleep_flood_wait(e)
+                            f"{wait}s before re-queuing.")
+                        await sleep_flood_wait(e, seconds=wait)
                         if not self._shutdown:
-                            await self._requeue_request(request_data, queue_type)
-                            requeued = True
+                            requeued = await self._requeue_request(request_data, queue_type)
                 except Exception as e:
                     logger.error(f"Error processing queued request for user {user_id}: {e}", exc_info=True)
                 finally:

@@ -8,8 +8,8 @@ class FileNotFound(Exception):
 class StreamRetryable(Exception):
     """The file exists but cannot be served right now; retry after the given delay."""
 
-    def __init__(self, retry_after: int | float, message: str | None = None):
-        super().__init__(message or f"retry after {retry_after}s")
+    def __init__(self, retry_after: int | float, message: str):
+        super().__init__(message)
         self.retry_after = retry_after
 
 

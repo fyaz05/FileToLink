@@ -9,7 +9,13 @@ from contextlib import aclosing
 from typing import Any
 
 from pyrogram import Client
-from pyrogram.errors import FileReferenceExpired, FloodPremiumWait, FloodWait
+from pyrogram.errors import (
+    FileReferenceEmpty,
+    FileReferenceExpired,
+    FileReferenceInvalid,
+    FloodPremiumWait,
+    FloodWait,
+)
 from pyrogram.types import Message
 
 from Thunder.server.exceptions import FileNotFound, StreamRetryable, StreamThrottled
@@ -31,6 +37,7 @@ from Thunder.vars import Var
 # Must match the 1 MiB chunk stream_media() reads; stream_routes slices with it.
 CHUNK_SIZE = 1024 * 1024
 MAX_FILE_REF_RETRIES = 2
+FILE_REFERENCE_ERRORS = (FileReferenceExpired, FileReferenceEmpty, FileReferenceInvalid)
 
 
 def _advance_window(chunk_offset: int, chunk_limit: int, yielded_chunks: int) -> tuple[int, int, bool]:
@@ -50,7 +57,7 @@ async def _wait_for_flood(e: FloodWait | FloodPremiumWait, budget: FloodBudget, 
     if not budget.claim(wait):
         raise StreamThrottled(wait) from e
     logger.debug(f"{type(e).__name__}: {context}, sleep {wait}s")
-    await sleep_flood_wait(e)
+    await sleep_flood_wait(e, seconds=wait)
 
 
 class ByteStreamer:
@@ -61,7 +68,6 @@ class ByteStreamer:
         self.chat_id = int(Var.BIN_CHANNEL)
 
     async def get_message(self, message_id: int, budget: FloodBudget | None = None) -> Message:
-        # A caller that spans several fetches passes one budget so the caps stay per-operation.
         budget = budget or FloodBudget()
         while True:
             try:
@@ -92,8 +98,13 @@ class ByteStreamer:
         # One budget for the whole operation, initial fetch included; a caller
         # that resolved the target itself passes the budget it already spent from.
         budget = budget or FloodBudget()
-        target = await self.get_message(media_ref, budget) if isinstance(media_ref, int) else media_ref
-        refresh_id = media_ref if isinstance(media_ref, int) else getattr(target, "id", None)
+        if isinstance(media_ref, int):
+            target = await self.get_message(media_ref, budget)
+            raw_id = media_ref
+        else:
+            target = media_ref
+            raw_id = getattr(target, "id", None)
+        refresh_id = raw_id if isinstance(raw_id, int) and not isinstance(raw_id, bool) else None
 
         last_error: Exception | None = None
         started_stream = False
@@ -117,21 +128,19 @@ class ByteStreamer:
                 if done:
                     return
                 await _wait_for_flood(e, budget, "stream_file")
+            except FILE_REFERENCE_ERRORS as e:
+                chunk_offset, chunk_limit, done = _advance_window(
+                    chunk_offset, chunk_limit, yielded_chunks
+                )
+                if done:
+                    return
+                if refresh_id is not None and file_ref_retries < MAX_FILE_REF_RETRIES:
+                    file_ref_retries += 1
+                    logger.debug(f"{type(e).__name__}: refreshing message {refresh_id}")
+                    target = await self.get_message(refresh_id, budget)
+                    continue
+                raise StreamRetryable(2, "Telegram file reference kept expiring") from e
             except Exception as e:
-                if isinstance(e, FileReferenceExpired):
-                    chunk_offset, chunk_limit, done = _advance_window(
-                        chunk_offset, chunk_limit, yielded_chunks
-                    )
-                    if done:
-                        return
-                    if isinstance(refresh_id, int) and file_ref_retries < MAX_FILE_REF_RETRIES:
-                        file_ref_retries += 1
-                        logger.debug(f"FileReferenceExpired: refreshing message {refresh_id}")
-                        target = await self.get_message(refresh_id, budget)
-                        continue
-                    # Still expired after fresh references: the file exists, so
-                    # a 404 would be a lie; ask the caller to retry instead.
-                    raise StreamRetryable(2, "Telegram file reference kept expiring") from e
                 last_error = e
                 logger.debug(f"Error streaming media: {e}", exc_info=True)
                 if started_stream:
@@ -157,13 +166,3 @@ class ByteStreamer:
             "unique_id": getattr(media, 'file_unique_id', None),
             "media_type": media_type
         }
-
-    async def get_file_info(self, message_id: int) -> dict[str, Any]:
-        try:
-            message = await self.get_message(message_id)
-            return self.get_file_info_sync(message)
-        except StreamRetryable:
-            raise  # an error dict here would be read downstream as a missing file
-        except Exception as e:
-            logger.debug(f"Error getting file info for {message_id}: {e}", exc_info=True)
-            return {"message_id": message_id, "error": str(e)}

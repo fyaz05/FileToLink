@@ -153,15 +153,9 @@ def test_a_non_finite_wait_falls_back_instead_of_poisoning_retry_after():
         assert flood_wait.flood_wait_seconds(err) == flood_wait.UNKNOWN_WAIT
 
 
-def test_the_budget_counts_nothing_until_a_retry_is_taken():
-    budget = flood_wait.FloodBudget(max_retries=3, max_seconds=300)
-    assert (budget.retries, budget.total_wait) == (0, 0.0)
-    assert budget.claim(100) is True
-    assert (budget.retries, budget.total_wait) == (1, 100)
-
-
 def test_the_budget_refuses_what_it_did_not_charge():
-    budget = flood_wait.FloodBudget(max_retries=3, max_seconds=300)
+    budget = flood_wait.FloodBudget()
+    assert (budget.retries, budget.total_wait) == (0, 0.0)
     assert budget.claim(200) is True
     assert budget.claim(200) is False, "cumulative wait over the cap"
     assert (budget.retries, budget.total_wait) == (1, 200), "a refused claim must not be charged"
@@ -173,10 +167,11 @@ def test_the_budget_caps_the_number_of_retries():
     assert [budget.claim(0) for _ in range(3)] == [True, True, False]
 
 
-def test_a_premium_wait_is_slept_like_a_regular_one():
+async def test_a_premium_wait_is_slept_like_a_regular_one(sleeps):
     """FLOOD_PREMIUM_WAIT_X is a sibling of FLOOD_WAIT_X, not a subclass."""
     assert issubclass(FloodPremiumWait, FloodWait) is False
-    assert flood_wait.flood_wait_seconds(FloodPremiumWait(value=9)) == 9
+    await flood_wait.sleep_flood_wait(FloodPremiumWait(value=9))
+    assert sleeps == [9]
 
 
 async def test_with_flood_retry_also_sleeps_out_a_premium_wait(sleeps):
@@ -205,5 +200,7 @@ def test_numeric_strings_and_floats_are_accepted():
     err = FloodWait(value=0)
     err.value = "7"
     assert flood_wait.flood_wait_seconds(err) == 7
+    err.value = "1.5"
+    assert flood_wait.flood_wait_seconds(err) == 1.5
     err.value = 1.5
     assert flood_wait.flood_wait_seconds(err) == 1.5
