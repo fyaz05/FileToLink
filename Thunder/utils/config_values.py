@@ -26,6 +26,7 @@ _TRUTHY = {"true", "1", "yes", "t", "y", "on", "enabled"}
 _FALSY = {"false", "0", "no", "f", "n", "off", "disabled"}
 _SCHEME = re.compile(r"^(?:https?|ftp)://", re.IGNORECASE)
 _SEPARATORS = re.compile(r"[,\s;]+")
+_BOT_TOKEN_RE = re.compile(r"[0-9]+:[A-Za-z0-9_-]{20,}(?=\s|$)")
 
 
 class ConfigError(ValueError):
@@ -53,6 +54,68 @@ def clean_env_str(raw: str | None, default: str = "") -> tuple[str, bool]:
     if not cleaned:
         return default, False
     return cleaned, cleaned != raw
+
+
+def _clean_bot_token(raw: str | None, default: str = "") -> tuple[str, bool, bool]:
+    """Unwrap quotes and drop trailing junk, returning (token, changed, extra_text_removed)."""
+    if raw is None:
+        return default, False, False
+    stripped = raw.strip()
+    if not stripped:
+        return default, False, False
+
+    commented = False
+    text = stripped
+    if "#" in text:
+        before_hash = text.split("#", 1)[0].strip()
+        outer_quoted = len(text) >= 2 and text[0] in "\"'" and text[-1] == text[0]
+        closed_before_hash = (
+            len(before_hash) >= 2
+            and before_hash[0] in "\"'"
+            and before_hash[-1] == before_hash[0]
+        )
+        # Keep quotes intact around a '#' comment (e.g. '"token # note"') so the
+        # outer quote pair unwraps first, while avoiding pairing a value's opening
+        # quote with a quote inside a trailing comment (e.g. '"" # "todo"').
+        if closed_before_hash or not outer_quoted:
+            text = before_hash
+            commented = True
+        else:
+            unwrapped = _strip_matching_quotes(text)
+            if "#" in unwrapped:
+                text = unwrapped.split("#", 1)[0].strip()
+                commented = True
+            else:
+                text = unwrapped
+    text = _strip_matching_quotes(text)
+
+    if not text:
+        return default, commented, commented
+
+    match = _BOT_TOKEN_RE.match(text)
+    if match:
+        token = match.group(0)
+        extra = commented or token != text
+        return token, extra or token != raw, extra
+    return text, commented or text != raw, commented
+
+
+def clean_bot_token(raw: str | None, default: str = "") -> tuple[str, bool]:
+    """Unwrap quotes and drop trailing junk, returning (token, extra_text_removed).
+
+    Only a leading token is kept: a comment can never replace the configured
+    value with a different bot. Malformed values are left for Telegram to reject.
+    """
+    token, _changed, extra_text = _clean_bot_token(raw, default)
+    return token, extra_text
+
+
+def str_token_env(name: str, default: str = "") -> str:
+    """Read a bot token env value and report any cleanup as a correction."""
+    token, corrected, _extra_text = _clean_bot_token(os.getenv(name), default)
+    if corrected:
+        CORRECTIONS.append(name)
+    return token
 
 
 def parse_bool_env(raw: str | None, default: bool) -> tuple[bool | None, bool]:

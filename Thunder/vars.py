@@ -13,6 +13,7 @@ from Thunder.utils.config_values import (
     mongo_uri_problem,
     normalise_host,
     str_env,
+    str_token_env,
 )
 from Thunder.utils.logger import logger
 from Thunder.utils.public_host import (
@@ -27,7 +28,7 @@ load_config_env()
 class Var:
     API_ID: int = int_env("API_ID", 0, required=True, minimum=1)
     API_HASH: str = str_env("API_HASH")
-    BOT_TOKEN: str = str_env("BOT_TOKEN")
+    BOT_TOKEN: str = str_token_env("BOT_TOKEN")
 
     if not API_HASH:
         PROBLEMS.append("API_HASH is not set")

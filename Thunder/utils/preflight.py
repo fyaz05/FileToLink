@@ -1,6 +1,7 @@
 """Live Telegram/Mongo checks returning (status, text)."""
 
 import asyncio
+import re
 from collections.abc import Sequence
 
 import aiohttp
@@ -13,9 +14,13 @@ from pymongo.errors import (
 )
 from pyrogram.enums import ChatMemberStatus
 from pyrogram.errors import (
+    AccessTokenExpired,
+    AccessTokenInvalid,
+    ApiIdInvalid,
     BadRequest,
     ChatAdminRequired,
     ChatForbidden,
+    ConnectionApiIdInvalid,
     Flood,
     Forbidden,
     InternalServerError,
@@ -203,8 +208,25 @@ async def _timed(coro, seconds: int = CHECK_TIMEOUT_SECONDS):
 
 # -- primary client -------------------------------------------------------------
 
+TOKEN_REJECTED_ERRORS = (AccessTokenExpired, AccessTokenInvalid, Unauthorized)
+API_REJECTED_ERRORS = (ApiIdInvalid, ConnectionApiIdInvalid)
+
+
 def token_rejected_message(key: str) -> str:
     return MSG_PREFLIGHT_TOKEN_REJECTED.format(key=key)
+
+
+def classify_auth_error(exc: BaseException | None, key: str = "BOT_TOKEN") -> str | None:
+    """Return an operator message for rejected token or API credentials, else None."""
+    if exc is None:
+        return None
+    if isinstance(exc, TOKEN_REJECTED_ERRORS):
+        return token_rejected_message(key)
+    if isinstance(exc, API_REJECTED_ERRORS) or (
+        isinstance(exc, BadRequest) and "api_id" in str(exc).lower()
+    ):
+        return MSG_PREFLIGHT_API_REJECTED
+    return None
 
 
 async def check_bot_token(client) -> list[Result]:
@@ -212,14 +234,10 @@ async def check_bot_token(client) -> list[Result]:
         me = await _timed(client.get_me())
     except Flood as e:
         return [(WARN, MSG_PREFLIGHT_TOKEN_THROTTLED.format(reason=_describe(e)))]
-    except Unauthorized:
-        return [(FAIL, token_rejected_message("BOT_TOKEN"))]
-    except BadRequest as e:
-        text = str(e)
-        if "API_ID" in text or "api_id" in text.lower():
-            return [(FAIL, MSG_PREFLIGHT_API_REJECTED)]
-        return [(FAIL, token_rejected_message("BOT_TOKEN"))]
     except Exception as e:
+        msg = classify_auth_error(e, "BOT_TOKEN")
+        if msg is not None:
+            return [(FAIL, msg)]
         if is_transient(e):
             return [(WARN, f"⚠ BOT_TOKEN: could not check it ({_describe(e, 'Telegram')}).")]
         return [(FAIL, f"✖ BOT_TOKEN: could not be verified ({_describe(e, 'Telegram')}).")]
@@ -419,9 +437,13 @@ async def _is_broadcast_target(client, member, channel_id: int) -> bool:
 def token_bot_id(token: str) -> int | None:
     """Read the bot ID prefix to detect mismatched tokens before channel checks."""
     prefix, separator, _secret = (token or "").partition(":")
-    if not separator or not prefix.strip().isdigit():
+    stripped = prefix.strip()
+    if not separator or not re.fullmatch(r"[0-9]+", stripped):
         return None
-    return int(prefix)
+    try:
+        return int(stripped)
+    except ValueError:
+        return None
 
 
 async def sample_message_id(database) -> int | None:
@@ -452,9 +474,10 @@ async def check_secondary_client(client, key: str, channel_id: int,
         me = await _timed(client.get_me())
     except Flood as e:
         return [(WARN, MSG_PREFLIGHT_SECONDARY_THROTTLED.format(key=key, reason=_describe(e)))]
-    except Unauthorized:
-        return [(FAIL, token_rejected_message(key))]
     except Exception as e:
+        msg = classify_auth_error(e, key)
+        if msg is not None:
+            return [(FAIL, msg)]
         return [(WARN, MSG_PREFLIGHT_SECONDARY_START_FAILED.format(
             key=key, reason=_describe(e, 'Telegram')))]
 

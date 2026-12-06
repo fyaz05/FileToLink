@@ -3,6 +3,7 @@
 import os
 import re
 
+from Thunder.utils.config_values import clean_bot_token
 from Thunder.utils.logger import logger
 
 KEY_PATTERN = re.compile(r"^MULTI_TOKEN(\d+)$")
@@ -14,13 +15,17 @@ class TokenParser:
         self.warnings: list[str] = []
 
     def parse_from_env(self) -> dict[int, tuple[str, str]]:
+        self.tokens = {}
+        self.warnings = []
         try:
             found: list[tuple[int, str, str]] = []
             for key, value in os.environ.items():
                 if not key.startswith("MULTI_TOKEN"):
                     continue
-                token = value.strip()
-                if not token:
+                # Dashboards/naive parsers keep pasted quotes or trailing
+                # comments; clean exactly as BOT_TOKEN does.
+                token, extra_text = clean_bot_token(value, "")
+                if not token and not extra_text:
                     continue
                 match = KEY_PATTERN.match(key)
                 if not match:
@@ -30,6 +35,11 @@ class TokenParser:
                         suggested = f"MULTI_TOKEN{digits}"
                     self.warnings.append(f"{key} is invalid and ignored. Rename it to {suggested}.")
                     continue
+                if not token:
+                    self.warnings.append(f"{key} had no token after cleanup; set the bare token.")
+                    continue
+                if extra_text:
+                    self.warnings.append(f"{key} had extra text around its value; set the bare token.")
                 found.append((int(match.group(1)), key, token))
 
             if not found:
