@@ -56,6 +56,61 @@ def clean_env_str(raw: str | None, default: str = "") -> tuple[str, bool]:
     return cleaned, cleaned != raw
 
 
+def _strip_comment(text: str) -> tuple[str, bool]:
+    """Drop trailing `#` comment text from a token candidate."""
+    if "#" not in text:
+        return text, False
+    return text.split("#", 1)[0].strip(), True
+
+
+def _find_closing_token_quote(stripped: str) -> int:
+    """Find the closing quote of a wrapped token, ignoring quotes inside `#` comments."""
+    quote = stripped[0]
+    hash_pos = stripped.find("#", 1)
+    search_end = hash_pos if hash_pos != -1 else len(stripped)
+    closing = stripped.find(quote, 1, search_end)
+    if closing != -1 or hash_pos == -1:
+        return closing
+    if stripped[-1] == quote:
+        return len(stripped) - 1
+    quotes_in_comment = 0
+    pos = hash_pos + 1
+    while (pos := stripped.find(quote, pos)) != -1:
+        if quotes_in_comment % 2 == 0 and (
+            pos + 1 == len(stripped) or stripped[pos + 1].isspace() or stripped[pos + 1] == "#"
+        ):
+            return pos
+        quotes_in_comment += 1
+        pos += 1
+    return -1
+
+
+def _extract_token_candidate(stripped: str) -> tuple[str, bool]:
+    """Unwrap matching quotes around a token candidate while stripping comments."""
+    if len(stripped) < 2 or stripped[0] not in "\"'":
+        return _strip_comment(stripped)
+
+    closing = _find_closing_token_quote(stripped)
+    if closing + 1 == len(stripped):
+        return _strip_comment(stripped[1:closing].strip())
+    if closing <= 0 or not (stripped[closing + 1].isspace() or stripped[closing + 1] == "#"):
+        return _strip_comment(stripped)
+
+    quoted_val, inner_commented = _strip_comment(stripped[1:closing].strip())
+    tail = stripped[closing + 1:].strip()
+    if tail.startswith("#"):
+        return quoted_val, True
+
+    tail, tail_commented = _strip_comment(tail)
+    commented = inner_commented or tail_commented
+    if _BOT_TOKEN_RE.match(quoted_val):
+        return (quoted_val if not tail else f"{quoted_val} {tail}"), commented
+    if commented:
+        prefix = f"{stripped[0]}{quoted_val}{stripped[0]}" if inner_commented else stripped[:closing + 1]
+        return f"{prefix} {tail}".strip(), True
+    return stripped, False
+
+
 def _clean_bot_token(raw: str | None, default: str = "") -> tuple[str, bool, bool]:
     """Unwrap quotes and drop trailing junk, returning (token, changed, extra_text_removed)."""
     if raw is None:
@@ -64,36 +119,7 @@ def _clean_bot_token(raw: str | None, default: str = "") -> tuple[str, bool, boo
     if not stripped:
         return default, False, False
 
-    commented = False
-    text = stripped
-    if len(stripped) >= 2 and stripped[0] in "\"'":
-        closing = stripped.find(stripped[0], 1)
-        if closing + 1 == len(stripped):
-            text = stripped[1:closing].strip()
-            if "#" in text:
-                text = text.split("#", 1)[0].strip()
-                commented = True
-        elif closing > 0 and (stripped[closing + 1].isspace() or stripped[closing + 1] == "#"):
-            quoted_val = stripped[1:closing].strip()
-            tail = stripped[closing + 1:].strip()
-            if tail.startswith("#"):
-                text = quoted_val
-                commented = True
-            else:
-                if "#" in tail:
-                    tail = tail.split("#", 1)[0].strip()
-                    commented = True
-                if _BOT_TOKEN_RE.match(quoted_val):
-                    text = quoted_val if not tail else f"{quoted_val} {tail}"
-                elif commented:
-                    text = f"{stripped[:closing + 1]} {tail}".strip()
-        elif "#" in stripped:
-            text = stripped.split("#", 1)[0].strip()
-            commented = True
-    elif "#" in stripped:
-        text = stripped.split("#", 1)[0].strip()
-        commented = True
-
+    text, commented = _extract_token_candidate(stripped)
     if not text:
         return default, commented, commented
 

@@ -178,6 +178,11 @@ def test_bot_token_trailing_non_comment_text_is_stripped(clean_cv_state, monkeyp
         f'"{bare}" extra junk',
         f'"{bare}" extra "more"',
         f'"{bare}"#note',
+        f'"{bare} # "worker""',
+        f'"{bare} # "worker" note"',
+        f'"{bare} # "worker""#outer',
+        f'"{bare}#inner"#outer',
+        f'"{bare}#inner" extra junk',
     ):
         cv.CORRECTIONS.clear()
         monkeypatch.setenv("BOT_TOKEN", raw)
@@ -186,19 +191,40 @@ def test_bot_token_trailing_non_comment_text_is_stripped(clean_cv_state, monkeyp
 
 
 @pytest.mark.parametrize(
-    "raw_value",
+    ("raw_value", "expected_value", "expected_correction"),
     [
-        "123456:AA" + "x" * 30 + "$bad",
-        "123456:AA" + "x" * 30 + '"',
-        '"' + "123456:AA" + "x" * 30 + '$bad" extra junk',
-        '"' + "123456:AA" + "x" * 30 + '"$bad',
+        ("123456:AA" + "x" * 30 + "$bad", "123456:AA" + "x" * 30 + "$bad", []),
+        ("123456:AA" + "x" * 30 + '"', "123456:AA" + "x" * 30 + '"', []),
+        ('"' + "123456:AA" + "x" * 30 + '$bad" extra junk', '"' + "123456:AA" + "x" * 30 + '$bad" extra junk', []),
+        ('"' + "123456:AA" + "x" * 30 + '"$bad', '"' + "123456:AA" + "x" * 30 + '"$bad', []),
+        (
+            '"' + "123456:AA" + "x" * 30 + '$bad#inner"#outer',
+            "123456:AA" + "x" * 30 + "$bad",
+            ["BOT_TOKEN"],
+        ),
+        (
+            '"' + "123456:AA" + "x" * 30 + '$bad#inner" extra junk',
+            '"' + "123456:AA" + "x" * 30 + '$bad" extra junk',
+            ["BOT_TOKEN"],
+        ),
+        ('"' + "123456:AA" + "x" * 30 + ' # "worker" note', '"' + "123456:AA" + "x" * 30, ["BOT_TOKEN"]),
     ],
-    ids=["mid-token-symbol", "unmatched-trailing-quote", "quoted-symbol-with-extra", "attached-after-quote"],
+    ids=[
+        "mid-token-symbol",
+        "unmatched-trailing-quote",
+        "quoted-symbol-with-extra",
+        "attached-after-quote",
+        "attached-symbol-with-inner-and-outer-comment",
+        "attached-symbol-with-inner-comment-and-extra",
+        "unclosed-quote-with-quoted-comment",
+    ],
 )
-def test_bot_token_with_attached_invalid_chars_is_not_truncated(clean_cv_state, monkeypatch, raw_value):
+def test_bot_token_with_attached_invalid_chars_is_not_truncated(
+    clean_cv_state, monkeypatch, raw_value, expected_value, expected_correction
+):
     monkeypatch.setenv("BOT_TOKEN", raw_value)
-    assert cv.str_token_env("BOT_TOKEN") == raw_value
-    assert cv.CORRECTIONS == []
+    assert cv.str_token_env("BOT_TOKEN") == expected_value
+    assert cv.CORRECTIONS == expected_correction
 
 
 def test_bot_token_quotes_with_quoted_comment_do_not_leave_stray_quote(clean_cv_state, monkeypatch):

@@ -31,18 +31,24 @@ def test_trailing_comment_junk_is_dropped(monkeypatch):
     bare3 = "777777:CC" + "z" * 30
     bare4 = "888888:DD" + "w" * 30
     bare5 = "999999:EE" + "v" * 30
+    bare6 = "111111:FF" + "u" * 30
+    bare7 = "222222:GG" + "t" * 30
     tokens, warnings = parse(monkeypatch, {
         "MULTI_TOKEN1": f'"{bare1}" # worker bot',
         "MULTI_TOKEN2": f"{bare2} # worker bot",
         "MULTI_TOKEN3": f"{bare3}#note",
         "MULTI_TOKEN4": f"{bare4} extra junk",
         "MULTI_TOKEN5": f'"{bare5}" extra junk',
+        "MULTI_TOKEN6": f'"{bare6} # "worker""',
+        "MULTI_TOKEN7": f'"{bare7}#inner"#outer',
     })
     assert tokens[1] == ("MULTI_TOKEN1", bare1)
     assert tokens[2] == ("MULTI_TOKEN2", bare2)
     assert tokens[3] == ("MULTI_TOKEN3", bare3)
     assert tokens[4] == ("MULTI_TOKEN4", bare4)
     assert tokens[5] == ("MULTI_TOKEN5", bare5)
+    assert tokens[6] == ("MULTI_TOKEN6", bare6)
+    assert tokens[7] == ("MULTI_TOKEN7", bare7)
     assert token_bot_id(tokens[1][1]) == 123456
     assert warnings == [
         "MULTI_TOKEN1 had extra text around its value; set the bare token.",
@@ -50,6 +56,8 @@ def test_trailing_comment_junk_is_dropped(monkeypatch):
         "MULTI_TOKEN3 had extra text around its value; set the bare token.",
         "MULTI_TOKEN4 had extra text around its value; set the bare token.",
         "MULTI_TOKEN5 had extra text around its value; set the bare token.",
+        "MULTI_TOKEN6 had extra text around its value; set the bare token.",
+        "MULTI_TOKEN7 had extra text around its value; set the bare token.",
     ]
 
 
