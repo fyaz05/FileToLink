@@ -26,6 +26,7 @@ _TRUTHY = {"true", "1", "yes", "t", "y", "on", "enabled"}
 _FALSY = {"false", "0", "no", "f", "n", "off", "disabled"}
 _SCHEME = re.compile(r"^(?:https?|ftp)://", re.IGNORECASE)
 _SEPARATORS = re.compile(r"[,\s;]+")
+_BOT_TOKEN_RE = re.compile(r"[0-9]+:[A-Za-z0-9_-]{20,}(?=\s|$)")
 
 
 class ConfigError(ValueError):
@@ -53,6 +54,99 @@ def clean_env_str(raw: str | None, default: str = "") -> tuple[str, bool]:
     if not cleaned:
         return default, False
     return cleaned, cleaned != raw
+
+
+def _strip_comment(text: str) -> tuple[str, bool]:
+    """Drop trailing `#` comment text from a token candidate."""
+    if "#" not in text:
+        return text, False
+    return text.split("#", 1)[0].strip(), True
+
+
+def _find_closing_token_quote(stripped: str) -> int:
+    """Find the closing quote of a wrapped token, ignoring quotes inside `#` comments."""
+    quote = stripped[0]
+    hash_pos = stripped.find("#", 1)
+    search_end = hash_pos if hash_pos != -1 else len(stripped)
+    closing = stripped.find(quote, 1, search_end)
+    if closing != -1 or hash_pos == -1:
+        return closing
+    if stripped[-1] == quote:
+        return len(stripped) - 1
+    quotes_in_comment = 0
+    pos = hash_pos + 1
+    while (pos := stripped.find(quote, pos)) != -1:
+        if quotes_in_comment % 2 == 0 and (
+            pos + 1 == len(stripped) or stripped[pos + 1].isspace() or stripped[pos + 1] == "#"
+        ):
+            return pos
+        quotes_in_comment += 1
+        pos += 1
+    return -1
+
+
+def _extract_token_candidate(stripped: str) -> tuple[str, bool]:
+    """Unwrap matching quotes around a token candidate while stripping comments."""
+    if len(stripped) < 2 or stripped[0] not in "\"'":
+        return _strip_comment(stripped)
+
+    closing = _find_closing_token_quote(stripped)
+    if closing + 1 == len(stripped):
+        return _strip_comment(stripped[1:closing].strip())
+    if closing <= 0 or not (stripped[closing + 1].isspace() or stripped[closing + 1] == "#"):
+        return _strip_comment(stripped)
+
+    quoted_val, inner_commented = _strip_comment(stripped[1:closing].strip())
+    tail = stripped[closing + 1:].strip()
+    if tail.startswith("#"):
+        return quoted_val, True
+
+    tail, tail_commented = _strip_comment(tail)
+    commented = inner_commented or tail_commented
+    if _BOT_TOKEN_RE.match(quoted_val):
+        return (quoted_val if not tail else f"{quoted_val} {tail}"), commented
+    if commented:
+        prefix = f"{stripped[0]}{quoted_val}{stripped[0]}" if inner_commented else stripped[:closing + 1]
+        return f"{prefix} {tail}".strip(), True
+    return stripped, False
+
+
+def _clean_bot_token(raw: str | None, default: str = "") -> tuple[str, bool, bool]:
+    """Unwrap quotes and drop trailing junk, returning (token, changed, extra_text_removed)."""
+    if raw is None:
+        return default, False, False
+    stripped = raw.strip()
+    if not stripped:
+        return default, False, False
+
+    text, commented = _extract_token_candidate(stripped)
+    if not text:
+        return default, commented, commented
+
+    match = _BOT_TOKEN_RE.match(text)
+    if match:
+        token = match.group(0)
+        extra = commented or token != text
+        return token, extra or token != raw, extra
+    return text, commented or text != raw, commented
+
+
+def clean_bot_token(raw: str | None, default: str = "") -> tuple[str, bool]:
+    """Unwrap quotes and drop trailing junk, returning (token, extra_text_removed).
+
+    Only a leading token is kept: a comment can never replace the configured
+    value with a different bot. Malformed values are left for Telegram to reject.
+    """
+    token, _changed, extra_text = _clean_bot_token(raw, default)
+    return token, extra_text
+
+
+def str_token_env(name: str, default: str = "") -> str:
+    """Read a bot token env value and report any cleanup as a correction."""
+    token, corrected, _extra_text = _clean_bot_token(os.getenv(name), default)
+    if corrected:
+        CORRECTIONS.append(name)
+    return token
 
 
 def parse_bool_env(raw: str | None, default: bool) -> tuple[bool | None, bool]:

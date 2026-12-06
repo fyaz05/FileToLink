@@ -507,6 +507,101 @@ print("CLEANUP_OK")
 ''')
 
 
+def test_check_mode_classifies_primary_token_and_api_rejections():
+    run_probe(r'''
+from pyrogram.errors import AccessTokenExpired, AccessTokenInvalid, ApiIdInvalid, Unauthorized
+import Thunder.__main__ as entry
+
+entry.logger.error = lambda *args, **kwargs: None
+
+for error_cls, expected in (
+    (AccessTokenInvalid, ("rejected this token", "BOT_TOKEN")),
+    (AccessTokenExpired, ("rejected this token", "BOT_TOKEN")),
+    (Unauthorized, ("rejected this token", "BOT_TOKEN")),
+    (ApiIdInvalid, ("API_ID/API_HASH",)),
+):
+    logs = []
+
+    class Bot:
+        async def start(self):
+            raise error_cls()
+
+    entry.StreamBot = Bot()
+    entry.logger.info = lambda text, _logs=logs: _logs.append(text)
+    try:
+        entry.LOOP.run_until_complete(entry.check_configuration_only())
+    except SystemExit as exc:
+        assert exc.code == 1
+    else:
+        raise AssertionError("check mode should fail")
+    text = "\n".join(logs)
+    for needle in expected:
+        assert needle in text, (error_cls.__name__, text)
+
+from Thunder.utils.logger import listener
+listener.stop()
+entry.LOOP.close()
+print("CLEANUP_OK")
+''')
+
+
+def test_normal_startup_classifies_primary_token_and_api_rejections():
+    run_probe(r'''
+from pyrogram.errors import AccessTokenExpired, AccessTokenInvalid, ApiIdInvalid, Unauthorized
+import Thunder.__main__ as entry
+
+calls = []
+
+async def verify(report):
+    calls.append("verify")
+
+async def initialize(report):
+    calls.append("secondaries")
+
+entry.CHECK_ONLY = False
+entry.print_banner = lambda: None
+entry.preflight.verify_configuration = verify
+entry.initialize_clients = initialize
+entry.logger.error = lambda *args, **kwargs: None
+
+for fail_in_get_me in (False, True):
+    for error_cls, expected in (
+        (AccessTokenInvalid, ("rejected this token", "BOT_TOKEN")),
+        (AccessTokenExpired, ("rejected this token", "BOT_TOKEN")),
+        (Unauthorized, ("rejected this token", "BOT_TOKEN")),
+        (ApiIdInvalid, ("API_ID/API_HASH",)),
+    ):
+        logs = []
+
+        class Bot:
+            async def start(self):
+                if not fail_in_get_me:
+                    raise error_cls()
+
+            async def get_me(self):
+                raise error_cls()
+
+        entry.StreamBot = Bot()
+        entry.logger.info = lambda *args, _logs=logs, **kwargs: _logs.append(" ".join(str(a) for a in args))
+        try:
+            resources = dict(app_runner=None, background_tasks=[])
+            entry.LOOP.run_until_complete(entry._start_services(resources))
+        except SystemExit as exc:
+            assert exc.code == 1
+        else:
+            raise AssertionError("startup should fail")
+        assert calls == [], calls
+        text = "\n".join(logs)
+        for needle in expected:
+            assert needle in text, (fail_in_get_me, error_cls.__name__, text)
+
+from Thunder.utils.logger import listener
+listener.stop()
+entry.LOOP.close()
+print("CLEANUP_OK")
+''')
+
+
 def test_normal_startup_stops_before_secondaries_after_preflight_failure():
     run_probe(r'''
 from types import SimpleNamespace

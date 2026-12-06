@@ -25,7 +25,7 @@ asyncio.set_event_loop(LOOP)
 
 from aiohttp import web
 from pyrogram import idle
-from pyrogram.errors import MessageNotModified, Unauthorized
+from pyrogram.errors import MessageNotModified
 
 from Thunder import __version__
 
@@ -357,12 +357,14 @@ async def check_configuration_only():
 
     try:
         await _connect_primary()
-    except Unauthorized:
-        report.add("fail", preflight.token_rejected_message("BOT_TOKEN"))
     except Exception as e:
-        logger.error(f"Configuration check could not connect to Telegram: {e}", exc_info=True)
-        report.add("fail", f"✖ Could not connect to Telegram ({type(e).__name__}: {e}).\n"
-                           "  Check BOT_TOKEN, API_ID and API_HASH, then try again.")
+        msg = preflight.classify_auth_error(e)
+        if msg is not None:
+            report.add("fail", msg)
+        else:
+            logger.error(f"Configuration check could not connect to Telegram: {e}", exc_info=True)
+            report.add("fail", f"✖ Could not connect to Telegram ({type(e).__name__}: {e}).\n"
+                               "  Check BOT_TOKEN, API_ID and API_HASH, then try again.")
     else:
         try:
             await preflight.verify_configuration(report)
@@ -406,11 +408,12 @@ async def _start_services(resources: dict):
         bot_info = await _connect_primary()
     except ConfigError:
         raise
-    except Unauthorized:
-        report.add("fail", preflight.token_rejected_message("BOT_TOKEN"))
-        logger.info(report.render(verbose=VERBOSE, corrections=CORRECTIONS))
-        raise SystemExit(1) from None
     except Exception as e:
+        msg = preflight.classify_auth_error(e)
+        if msg is not None:
+            report.add("fail", msg)
+            logger.info(report.render(verbose=VERBOSE, corrections=CORRECTIONS))
+            raise SystemExit(1) from None
         logger.error(
             f"   ✖ Failed to initialize Telegram Bot: {e}", exc_info=True
         )
