@@ -380,7 +380,7 @@ entry.LOOP.close()
 
 def test_owner_alerts_always_use_the_primary_bot():
     run_probe(r'''
-from pyrogram.errors import FloodWait
+from pyrogram.errors import FloodPremiumWait, FloodWait
 import Thunder.__main__ as entry
 
 calls = []
@@ -391,6 +391,8 @@ class Primary:
         calls.append(("primary", chat_id, text))
         if len(calls) == 1:
             raise FloodWait(value=3)
+        if len(calls) == 2:
+            raise FloodPremiumWait(value=4)
 
 class Secondary:
     async def send_message(self, chat_id, text):
@@ -408,8 +410,8 @@ multi_clients.update({0: entry.StreamBot, 1: Secondary()})
 work_loads.clear()
 work_loads.update({0: 1, 1: 0})
 entry.LOOP.run_until_complete(entry.notify_owner("alert"))
-assert calls == [("primary", 123, "alert"), ("primary", 123, "alert")], calls
-assert sleeps == [3]
+assert calls == [("primary", 123, "alert")] * 3, calls
+assert sleeps == [3, 4]
 from Thunder.utils.logger import listener
 listener.stop()
 entry.LOOP.close()

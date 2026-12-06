@@ -17,7 +17,6 @@ from pyrogram.errors import (
     ChatAdminRequired,
     ChatForbidden,
     Flood,
-    FloodWait,
     Forbidden,
     InternalServerError,
     MessageIdInvalid,
@@ -168,7 +167,7 @@ class Report:
 
 def _describe(exc: BaseException, subject: str = "the database") -> str:
     """A short, operator-readable reason. Never leaks a secret."""
-    if isinstance(exc, FloodWait):
+    if isinstance(exc, Flood):
         return f"Telegram asked this account to wait {flood_wait_seconds(exc)} seconds"
     if isinstance(exc, ServerSelectionTimeoutError):
         return "the database did not answer in time"
@@ -211,7 +210,7 @@ def token_rejected_message(key: str) -> str:
 async def check_bot_token(client) -> list[Result]:
     try:
         me = await _timed(client.get_me())
-    except FloodWait as e:
+    except Flood as e:
         return [(WARN, MSG_PREFLIGHT_TOKEN_THROTTLED.format(reason=_describe(e)))]
     except Unauthorized:
         return [(FAIL, token_rejected_message("BOT_TOKEN"))]
@@ -451,7 +450,7 @@ async def check_secondary_client(client, key: str, channel_id: int,
     """Check a serving secondary client, including its token-prefix bot ID."""
     try:
         me = await _timed(client.get_me())
-    except FloodWait as e:
+    except Flood as e:
         return [(WARN, MSG_PREFLIGHT_SECONDARY_THROTTLED.format(key=key, reason=_describe(e)))]
     except Unauthorized:
         return [(FAIL, token_rejected_message(key))]

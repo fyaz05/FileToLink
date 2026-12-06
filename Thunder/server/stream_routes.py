@@ -4,21 +4,24 @@ import gzip
 import re
 import secrets
 import time
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
+from contextlib import aclosing
 from pathlib import Path
 from urllib.parse import quote, unquote
 
 from aiohttp import web
+from pyrogram.types import Message
 
 from Thunder import StartTime, __version__
 from Thunder.bot import StreamBot, multi_clients, work_loads
-from Thunder.server.exceptions import FileNotFound, InvalidHash
+from Thunder.server.exceptions import FileNotFound, InvalidHash, StreamRetryable, StreamThrottled
 from Thunder.utils.bot_utils import quote_media_name
 from Thunder.utils.canonical_files import (
     PUBLIC_HASH_LENGTH,
     get_file_by_hash,
 )
-from Thunder.utils.custom_dl import ByteStreamer
+from Thunder.utils.custom_dl import CHUNK_SIZE, ByteStreamer
+from Thunder.utils.flood_wait import FloodBudget
 from Thunder.utils.logger import logger
 from Thunder.utils.render_template import render_media_page, render_page
 from Thunder.utils.time_format import get_readable_time
@@ -27,7 +30,6 @@ from Thunder.vars import Var
 routes = web.RouteTableDef()
 
 SECURE_HASH_LENGTH = 6
-CHUNK_SIZE = 1024 * 1024
 MAX_CONCURRENT_PER_CLIENT = 8
 OVERLOAD_RETRY_AFTER_SECONDS = 2
 RANGE_REGEX = re.compile(r"^bytes=(?P<start>\d*)-(?P<end>\d*)$")
@@ -125,7 +127,7 @@ def parse_range_header(range_header: str, file_size: int) -> tuple[int, int]:
 
     match = RANGE_REGEX.fullmatch(range_header)
     if not match:
-        raise web.HTTPBadRequest(text=f"Invalid range header: {range_header}")
+        raise web.HTTPBadRequest(text=f"Invalid range header: {range_header}", headers=CORS_HEADERS)
 
     start_str = match.group("start")
     end_str = match.group("end")
@@ -134,20 +136,27 @@ def parse_range_header(range_header: str, file_size: int) -> tuple[int, int]:
         end = int(end_str) if end_str else file_size - 1
     else:
         if not end_str:
-            raise web.HTTPBadRequest(text=f"Invalid range header: {range_header}")
+            raise web.HTTPBadRequest(text=f"Invalid range header: {range_header}", headers=CORS_HEADERS)
         suffix_len = int(end_str)
         if suffix_len <= 0:
             raise web.HTTPRequestRangeNotSatisfiable(
-                headers={"Content-Range": f"bytes */{file_size}"})
+                headers={**CORS_HEADERS, "Content-Range": f"bytes */{file_size}"})
         start = max(file_size - suffix_len, 0)
         end = file_size - 1
 
     if start < 0 or end >= file_size or start > end:
         raise web.HTTPRequestRangeNotSatisfiable(
-            headers={"Content-Range": f"bytes */{file_size}"}
+            headers={**CORS_HEADERS, "Content-Range": f"bytes */{file_size}"}
         )
 
     return start, end
+
+
+def _retryable(e: StreamRetryable, text: str) -> web.HTTPServiceUnavailable:
+    return web.HTTPServiceUnavailable(
+        text=text,
+        headers={**CORS_HEADERS, "Retry-After": str(max(1, round(e.retry_after)))},
+    )
 
 
 def _resolve_unique_id(file_info: dict) -> str:
@@ -173,10 +182,11 @@ async def _serve_media_response(
     *,
     file_info: dict,
     streamer: ByteStreamer,
-    media_ref: int,
+    media_ref: int | Message,
+    budget: FloodBudget | None = None,
 ):
     file_size = int(file_info.get('file_size', 0) or 0)
-    if file_size == 0:
+    if file_size <= 0:
         raise FileNotFound("File size is reported as zero or unavailable.")
 
     range_header = request.headers.get("Range", "")
@@ -212,44 +222,58 @@ async def _serve_media_response(
         status=206 if range_header else 200,
         headers=headers,
     )
-    await response.prepare(request)
-    # After prepare(), an HTTPException wedges the connection instead of aborting it.
-    request[HEADERS_SENT_KEY] = True
 
     if request.method == 'HEAD':
+        await response.prepare(request)
+        request[HEADERS_SENT_KEY] = True
         await response.write_eof()
         return response
 
     bytes_sent = 0
     bytes_to_skip = start % CHUNK_SIZE
 
-    async for chunk in streamer.stream_file(
-        media_ref,
-        offset=start,
-        limit=content_length,
-    ):
-        if bytes_to_skip > 0:
-            if len(chunk) <= bytes_to_skip:
-                bytes_to_skip -= len(chunk)
-                continue
-            chunk = chunk[bytes_to_skip:]
-            bytes_to_skip = 0
+    # Prepare only when the first payload bytes are ready so a throttled or
+    # missing Telegram source still surfaces as 503/404 instead of an aborted 200.
+    async with aclosing(
+        streamer.stream_file(
+            media_ref,
+            offset=start,
+            limit=content_length,
+            budget=budget,
+        )
+    ) as stream:
+        async for chunk in stream:
+            if bytes_to_skip > 0:
+                if len(chunk) <= bytes_to_skip:
+                    bytes_to_skip -= len(chunk)
+                    continue
+                chunk = chunk[bytes_to_skip:]
+                bytes_to_skip = 0
 
-        remaining = content_length - bytes_sent
-        if len(chunk) > remaining:
-            chunk = chunk[:remaining]
+            remaining = content_length - bytes_sent
+            if len(chunk) > remaining:
+                chunk = chunk[:remaining]
 
-        if chunk:
-            await response.write(chunk)
-            bytes_sent += len(chunk)
+            if chunk:
+                if not request.get(HEADERS_SENT_KEY):
+                    await response.prepare(request)
+                    # After prepare(), an HTTPException wedges the connection instead of aborting it.
+                    request[HEADERS_SENT_KEY] = True
+                await response.write(chunk)
+                bytes_sent += len(chunk)
 
-        if bytes_sent >= content_length:
-            break
+            if bytes_sent >= content_length:
+                break
 
     if bytes_sent < content_length:
+        media_label = media_ref.id if isinstance(media_ref, Message) else media_ref
+        if not request.get(HEADERS_SENT_KEY):
+            raise RuntimeError(
+                f"Stream ended before any bytes were sent for media {media_label}"
+            )
         logger.warning(
             f"Short transfer: sent {bytes_sent} of {content_length} promised "
-            f"bytes for media {media_ref}; aborting the connection"
+            f"bytes for media {media_label}; aborting the connection"
         )
         response.force_close()
         raise ConnectionResetError(
@@ -470,6 +494,53 @@ async def media_preview(request: web.Request):
             text=f"Server error occurred: {error_id}", headers=CORS_HEADERS) from e
 
 
+async def _deliver_media(
+    request: web.Request,
+    label: str,
+    serve: Callable[[ByteStreamer], Awaitable[web.StreamResponse]],
+) -> web.StreamResponse:
+    client_id: int | None = None
+    try:
+        client_id, streamer = select_optimal_client()
+        work_loads[client_id] += 1
+        return await serve(streamer)
+    except StreamThrottled as e:
+        if request.get(HEADERS_SENT_KEY):
+            logger.debug(f"{label} stream throttled after headers sent: {e}")
+            raise
+        logger.warning(f"Telegram throttle in {label} stream: {e}")
+        raise _retryable(e, "Telegram is throttling this file; retry shortly.") from e
+    except StreamRetryable as e:
+        if request.get(HEADERS_SENT_KEY):
+            logger.debug(f"{label} stream unavailable after headers sent: {e}")
+            raise
+        logger.warning(f"Telegram stream unavailable in {label} stream: {e}")
+        raise _retryable(e, "Telegram could not prepare this file; retry shortly.") from e
+    except (InvalidHash, FileNotFound) as e:
+        if request.get(HEADERS_SENT_KEY):
+            logger.debug(f"{label} stream raised {type(e).__name__} after headers sent: {e}")
+            raise
+        logger.debug(f"{label} client error: {type(e).__name__} - {e}", exc_info=True)
+        raise web.HTTPNotFound(text="Resource not found", headers=CORS_HEADERS) from e
+    except web.HTTPException as e:
+        if request.get(HEADERS_SENT_KEY):
+            raise
+        logger.warning(f"HTTP exception in {label} stream: {e}")
+        raise
+    except Exception as e:
+        if request.get(HEADERS_SENT_KEY):
+            logger.debug(f"{label} stream failed after headers sent: {type(e).__name__} - {e}")
+            raise
+        error_id = secrets.token_hex(6)
+        logger.error(f"{label} stream error {error_id}: {e}", exc_info=True)
+        raise web.HTTPInternalServerError(
+            text=f"Server error during streaming: {error_id}",
+            headers=CORS_HEADERS) from e
+    finally:
+        if client_id is not None and client_id in work_loads:
+            work_loads[client_id] -= 1
+
+
 @routes.get(r"/f/{secure_hash}/{name:.+}", allow_head=True)
 async def canonical_media_delivery(request: web.Request):
     try:
@@ -477,119 +548,53 @@ async def canonical_media_delivery(request: web.Request):
         file_record = await get_file_by_hash(secure_hash, raise_on_error=False)
         if not file_record:
             raise FileNotFound("Canonical file not found")
-
-        client_id, streamer = select_optimal_client()
-        work_loads[client_id] += 1
-        try:
-            _resolve_unique_id(file_record)
-            media_ref = int(file_record["canonical_message_id"])
-
-            response = await _serve_media_response(
-                request,
-                file_info=file_record,
-                streamer=streamer,
-                media_ref=media_ref,
-            )
-            return response
-        except (FileNotFound, InvalidHash):
-            raise
-        except web.HTTPException as e:
-            logger.debug(f"Client HTTP error in canonical stream: {e}")
-            raise
-        except Exception as e:
-            if request.get(HEADERS_SENT_KEY):
-                logger.debug(
-                    f"Canonical stream failed after headers sent: "
-                    f"{type(e).__name__} - {e}")
-                raise
-            error_id = secrets.token_hex(6)
-            logger.error(f"Canonical stream error {error_id}: {e}", exc_info=True)
-            raise web.HTTPInternalServerError(
-                text=f"Server error during streaming: {error_id}") from e
-        finally:
-            work_loads[client_id] -= 1
+        _resolve_unique_id(file_record)
+        media_ref = int(file_record["canonical_message_id"])
     except (InvalidHash, FileNotFound) as e:
-        if request.get(HEADERS_SENT_KEY):
-            logger.debug(
-                f"Canonical stream raised {type(e).__name__} after headers "
-                f"sent: {e}")
-            raise
         logger.debug(f"Canonical client error: {type(e).__name__} - {e}", exc_info=True)
         raise web.HTTPNotFound(text="Resource not found", headers=CORS_HEADERS) from e
-    except web.HTTPException as e:
-        if request.get(HEADERS_SENT_KEY):
-            raise
-        logger.warning(f"HTTP exception in canonical stream: {e}")
-        raise
     except Exception as e:
-        if request.get(HEADERS_SENT_KEY):
-            raise
         error_id = secrets.token_hex(6)
         logger.error(f"Canonical server error {error_id}: {e}", exc_info=True)
         raise web.HTTPInternalServerError(
             text=f"An unexpected server error occurred: {error_id}",
             headers=CORS_HEADERS) from e
 
+    record = file_record
+    return await _deliver_media(
+        request,
+        "canonical",
+        lambda streamer: _serve_media_response(
+            request,
+            file_info=record,
+            streamer=streamer,
+            media_ref=media_ref,
+        ),
+    )
+
 
 @routes.get(r"/{path:.+}", allow_head=True)
 async def media_delivery(request: web.Request):
+    async def serve(streamer: ByteStreamer) -> web.StreamResponse:
+        budget = FloodBudget()
+        target = await streamer.get_message(message_id, budget)
+        file_info = streamer.get_file_info_sync(target)
+        unique_id = _resolve_unique_id(file_info)
+
+        if unique_id[:SECURE_HASH_LENGTH] != secure_hash:
+            raise InvalidHash("Provided hash does not match file's unique ID.")
+        return await _serve_media_response(
+            request,
+            file_info=file_info,
+            streamer=streamer,
+            media_ref=target,
+            budget=budget,
+        )
+
     try:
-        path = request.match_info["path"]
-        message_id, secure_hash = parse_media_request(path)
-
-        client_id, streamer = select_optimal_client()
-
-        work_loads[client_id] += 1
-        try:
-            file_info = await streamer.get_file_info(message_id)
-            unique_id = _resolve_unique_id(file_info)
-
-            if unique_id[:SECURE_HASH_LENGTH] != secure_hash:
-                raise InvalidHash(
-                    "Provided hash does not match file's unique ID.")
-            return await _serve_media_response(
-                request,
-                file_info=file_info,
-                streamer=streamer,
-                media_ref=message_id
-            )
-
-        except (FileNotFound, InvalidHash):
-            raise
-        except web.HTTPException as e:
-            logger.debug(f"Client HTTP error in media stream: {e}")
-            raise
-        except Exception as e:
-            if request.get(HEADERS_SENT_KEY):
-                logger.debug(
-                    f"Stream failed after headers sent: {type(e).__name__} - {e}")
-                raise
-            error_id = secrets.token_hex(6)
-            logger.error(
-                f"Stream error {error_id}: {e}",
-                exc_info=True)
-            raise web.HTTPInternalServerError(
-                text=f"Server error during streaming: {error_id}") from e
-        finally:
-            work_loads[client_id] -= 1
-
-    except (InvalidHash, FileNotFound) as e:
-        if request.get(HEADERS_SENT_KEY):
-            logger.debug(
-                f"Stream raised {type(e).__name__} after headers sent: {e}")
-            raise
+        message_id, secure_hash = parse_media_request(request.match_info["path"])
+    except InvalidHash as e:
         logger.debug(f"Client error: {type(e).__name__} - {e}", exc_info=True)
         raise web.HTTPNotFound(text="Resource not found", headers=CORS_HEADERS) from e
-    except web.HTTPException as e:
-        if request.get(HEADERS_SENT_KEY):
-            raise
-        logger.warning(f"HTTP exception in media stream: {e}")
-        raise
-    except Exception as e:
-        if request.get(HEADERS_SENT_KEY):
-            raise
-        error_id = secrets.token_hex(6)
-        logger.error(f"Server error {error_id}: {e}", exc_info=True)
-        raise web.HTTPInternalServerError(
-            text=f"An unexpected server error occurred: {error_id}",
-            headers=CORS_HEADERS) from e
+
+    return await _deliver_media(request, "media", serve)

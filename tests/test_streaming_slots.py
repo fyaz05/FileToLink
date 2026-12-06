@@ -4,6 +4,7 @@ Runs a real aiohttp server on localhost and drives it with a real client, so
 the assertions cover the path a user actually takes rather than a mock of it.
 """
 import asyncio
+from types import SimpleNamespace
 
 import aiohttp
 import pytest
@@ -11,41 +12,83 @@ from aiohttp import web
 
 from Thunder.bot import multi_clients, work_loads
 from Thunder.server import stream_routes as sr
+from Thunder.server.exceptions import FileNotFound, StreamRetryable, StreamThrottled
+from Thunder.utils.flood_wait import FloodBudget
 
 FILE_SIZE = 64 * 1024
 CHUNK = 16 * 1024
 
 
 class FakeStreamer:
-    """Stands in for ByteStreamer; declared size always matches what is sent
-    unless a test asks for a short or failing transfer."""
+    """Stands in for ByteStreamer using the same get_message/get_file_info_sync/stream_file contract."""
 
     def __init__(self, mode="ok"):
         self.mode = mode
+        self.closed = False
+        self.yielded = 0
+        self.get_message_calls = []
+        self.stream_calls = []
+        self.message = SimpleNamespace(id=1)
 
-    async def get_file_info(self, message_id):
+    async def get_message(self, message_id, budget=None):
+        self.get_message_calls.append((message_id, budget))
+        if self.mode == "throttled_fetch":
+            raise StreamThrottled(240)
         if self.mode == "fail_info":
             raise RuntimeError("metadata fetch failed")
+        return self.message
+
+    def get_file_info_sync(self, message):
         return {
+            "message_id": getattr(message, "id", 1),
             "file_size": FILE_SIZE,
             "mime_type": "application/octet-stream",
             "file_unique_id": "abcdef123456",
         }
 
-    async def stream_file(self, media_ref, offset=0, limit=None,
-                          fallback_message_id=None, on_fallback_message=None):
-        chunks = 2 if self.mode == "short" else FILE_SIZE // CHUNK
-        for index in range(chunks):
-            if self.mode == "fail_mid" and index == 2:
-                raise RuntimeError("transport failed mid-stream")
-            yield b"x" * CHUNK
+    async def stream_file(self, media_ref, offset=0, limit=0, budget=None):
+        self.stream_calls.append((media_ref, offset, limit, budget))
+        try:
+            if self.mode == "throttled_stream_start":
+                raise StreamThrottled(240)
+            if self.mode == "stale_stream_start":
+                raise StreamRetryable(1.6, "Telegram file reference kept expiring")
+            if self.mode == "missing_stream_start":
+                raise FileNotFound("Message 1 not found")
+            if self.mode == "empty":
+                return
+            chunks = 2 if self.mode == "short" else FILE_SIZE // CHUNK
+            for index in range(chunks):
+                if self.mode == "fail_mid" and index == 2:
+                    raise RuntimeError("transport failed mid-stream")
+                if self.mode == "throttled_mid" and index == 1:
+                    raise StreamThrottled(60)
+                self.yielded += 1
+                yield b"x" * CHUNK
+        finally:
+            self.closed = True
 
 
 @pytest.fixture
 async def server(monkeypatch):
     """Localhost app serving the real routes with a controllable streamer."""
     monkeypatch.setattr(sr, "parse_media_request", lambda path: (1, "abcdef"))
-    holder = {"streamer": FakeStreamer()}
+    monkeypatch.setattr(sr, "validate_public_hash", lambda h: "a" * 20)
+    holder = {
+        "streamer": FakeStreamer(),
+        "canonical_record": {
+            "canonical_message_id": 1,
+            "file_size": FILE_SIZE,
+            "mime_type": "application/octet-stream",
+            "file_unique_id": "abcdef123456",
+            "file_name": "video.mp4",
+        },
+    }
+
+    async def fake_get_file_by_hash(secure_hash, raise_on_error=False):
+        return holder["canonical_record"]
+
+    monkeypatch.setattr(sr, "get_file_by_hash", fake_get_file_by_hash)
     monkeypatch.setattr(sr, "get_streamer", lambda client_id: holder["streamer"])
 
     work_loads.clear()
@@ -75,33 +118,140 @@ async def wait_for_release():
 
 
 async def test_completed_download_releases_slot(server):
-    base, _ = server
+    base, holder = server
     async with aiohttp.ClientSession() as session:
         async with session.get(base) as response:
             body = await response.read()
             assert response.status == 200
     assert len(body) == FILE_SIZE
     await wait_for_release()
+    streamer = holder["streamer"]
+    assert len(streamer.get_message_calls) == 1, "media_delivery must fetch Message only once"
+    assert streamer.stream_calls[0][0] is streamer.message
+    assert isinstance(streamer.get_message_calls[0][1], FloodBudget)
+    assert streamer.get_message_calls[0][1] is streamer.stream_calls[0][3]
     assert work_loads[0] == 0
 
 
-async def test_head_releases_slot(server):
-    base, _ = server
+async def test_head_releases_slot_and_propagates_fetch_errors(server):
+    base, holder = server
     async with aiohttp.ClientSession() as session:
         async with session.head(base) as response:
             assert response.status == 200
+        assert len(holder["streamer"].get_message_calls) == 1
+        assert holder["streamer"].stream_calls == []
+
+        holder["streamer"] = FakeStreamer("throttled_fetch")
+        async with session.head(base) as response:
+            assert response.status == 503
+            assert response.headers["Retry-After"] == "240"
     await wait_for_release()
     assert work_loads[0] == 0
 
 
 async def test_range_request_releases_slot(server):
-    base, _ = server
+    base, holder = server
     async with aiohttp.ClientSession() as session:
         async with session.get(base, headers={"Range": "bytes=100-199"}) as response:
             body = await response.read()
             assert response.status == 206
             assert response.headers["Content-Range"] == f"bytes 100-199/{FILE_SIZE}"
     assert len(body) == 100
+    await wait_for_release()
+    # The route stops pulling once content_length is satisfied.
+    assert holder["streamer"].yielded == 1
+    assert holder["streamer"].closed is True
+    assert work_loads[0] == 0
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_retry_after"),
+    [
+        ("throttled_fetch", "240"),
+        ("throttled_stream_start", "240"),
+        ("stale_stream_start", "2"),
+    ],
+)
+async def test_pre_payload_retryable_errors_return_503_with_retry_after(
+    server, mode, expected_retry_after
+):
+    base, holder = server
+    holder["streamer"] = FakeStreamer(mode)
+    async with aiohttp.ClientSession() as session:
+        async with session.get(base) as response:
+            await response.read()
+            assert response.status == 503
+            assert response.headers["Retry-After"] == expected_retry_after
+    await wait_for_release()
+    assert work_loads[0] == 0
+
+
+async def test_canonical_route_behaviours_and_errors(server):
+    base, holder = server
+    root = base.rsplit("/", 1)[0]
+    canonical = f"{root}/f/{'a' * 20}/video.mp4"
+
+    holder["streamer"] = FakeStreamer("throttled_fetch")
+    async with aiohttp.ClientSession() as session:
+        async with session.head(canonical) as response:
+            assert response.status == 200
+        assert holder["streamer"].get_message_calls == []
+        assert holder["streamer"].stream_calls == []
+
+        holder["streamer"] = FakeStreamer("ok")
+        async with session.get(canonical) as response:
+            body = await response.read()
+            assert response.status == 200
+        assert len(body) == FILE_SIZE
+
+        holder["streamer"] = FakeStreamer("throttled_stream_start")
+        async with session.get(canonical) as response:
+            await response.read()
+            assert response.status == 503
+            assert response.headers["Retry-After"] == "240"
+
+        holder["streamer"] = FakeStreamer("stale_stream_start")
+        async with session.get(canonical) as response:
+            await response.read()
+            assert response.status == 503
+            assert response.headers["Retry-After"] == "2"
+
+        holder["streamer"] = FakeStreamer("missing_stream_start")
+        async with session.get(canonical) as response:
+            await response.read()
+            assert response.status == 404
+
+        holder["streamer"] = FakeStreamer("fail_mid")
+        with pytest.raises(aiohttp.ClientPayloadError):
+            async with session.get(canonical) as response:
+                await response.read()
+
+        holder["canonical_record"] = None
+        async with session.get(canonical) as response:
+            assert response.status == 404
+    await wait_for_release()
+    assert work_loads[0] == 0
+
+
+async def test_zero_byte_stream_before_headers_returns_500_with_cors(server):
+    base, holder = server
+    holder["streamer"] = FakeStreamer("empty")
+    async with aiohttp.ClientSession() as session:
+        async with session.get(base) as response:
+            await response.read()
+            assert response.status == 500
+            assert response.headers["Access-Control-Allow-Origin"] == "*"
+    await wait_for_release()
+    assert work_loads[0] == 0
+
+
+async def test_mid_stream_throttle_aborts_and_releases_slot(server):
+    base, holder = server
+    holder["streamer"] = FakeStreamer("throttled_mid")
+    async with aiohttp.ClientSession() as session:
+        with pytest.raises(aiohttp.ClientPayloadError):
+            async with session.get(base) as response:
+                await response.read()
     await wait_for_release()
     assert work_loads[0] == 0
 

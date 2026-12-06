@@ -5,7 +5,7 @@ from typing import cast
 import pytest
 from pyrogram.client import Client
 from pyrogram.enums import ChatType
-from pyrogram.errors import FloodWait
+from pyrogram.errors import FloodPremiumWait, FloodWait
 from pyrogram.types import Chat, ChatPreview, Message, User
 
 from Thunder.bot.plugins import admin, callbacks, common, stream
@@ -509,6 +509,32 @@ async def test_process_single_retries_channel_links_only_once_on_flood_wait(monk
     assert stored.attempts == 2
 
 
+async def test_force_channel_check_sleeps_out_a_premium_wait(monkeypatch):
+    """Regression: only FloodWait was caught, so a premium flood failed the
+    membership check instead of being waited out."""
+    calls = []
+    slept = []
+
+    class PremiumOnceClient:
+        async def get_chat_member(self, channel_id, user_id):
+            calls.append((channel_id, user_id))
+            if len(calls) == 1:
+                raise FloodPremiumWait(value=3)
+            return object()
+
+    async def fake_sleep(delay):
+        slept.append(delay)
+
+    monkeypatch.setattr(Var, "FORCE_CHANNEL_ID", -1001234567890)
+    monkeypatch.setattr(flood_wait.asyncio, "sleep", fake_sleep)
+    msg = FakeMessage(from_user=User(id=5, first_name="Ada"))
+    result = await force_channel.force_channel_check(
+        as_client(PremiumOnceClient()), as_message(msg))
+    assert result is True
+    assert len(calls) == 2
+    assert slept == [3]
+
+
 async def test_broadcast_cleans_up_state_when_status_retry_fails(monkeypatch):
     class FailingBroadcastMsg(FakeMessage):
         def __init__(self):
@@ -831,3 +857,268 @@ async def test_canonical_drain_flushes_pending_touches_and_continues_on_error(mo
     assert touched == [("bad", False), ("good", True)]
     assert canonical_files._pending_touches == {}
     assert canonical_files._flush_task is None
+
+
+async def test_fetch_canonical_message_uses_raw_invoke_zero_sleep_and_retries_flood(monkeypatch):
+    from pyrogram import raw
+
+    from Thunder.utils import canonical_files, flood_wait
+
+    sleeps = []
+
+    async def fake_sleep(delay):
+        sleeps.append(delay)
+
+    class RawChannelClient:
+        me = None
+        is_bot = True
+        message_cache = {}
+
+        def __init__(self):
+            self.invoke_calls = []
+
+        async def resolve_peer(self, _chat_id):
+            return raw.types.InputPeerChannel(channel_id=1963752582, access_hash=1)
+
+        async def invoke(self, rpc, sleep_threshold=None):
+            self.invoke_calls.append((rpc, sleep_threshold))
+            if len(self.invoke_calls) == 1:
+                raise FloodPremiumWait(value=3)
+            return raw.types.messages.ChannelMessages(
+                pts=1,
+                count=1,
+                messages=[
+                    raw.types.Message(
+                        id=77,
+                        date=1700000000,
+                        peer_id=raw.types.PeerChannel(channel_id=1963752582),
+                        message="",
+                        entities=[],
+                        restriction_reason=[],
+                        media=raw.types.MessageMediaDocument(
+                            document=raw.types.Document(
+                                id=1,
+                                access_hash=2,
+                                file_reference=b"ref",
+                                date=1700000000,
+                                mime_type="application/octet-stream",
+                                size=10,
+                                dc_id=2,
+                                attributes=[],
+                            )
+                        ),
+                    )
+                ],
+                chats=[
+                    raw.types.Channel(
+                        id=1963752582,
+                        title="BIN",
+                        photo=raw.types.ChatPhotoEmpty(),
+                        date=1700000000,
+                        usernames=[],
+                        restriction_reason=[],
+                    )
+                ],
+                topics=[],
+                users=[],
+            )
+
+    client = RawChannelClient()
+    monkeypatch.setattr(canonical_files, "StreamBot", client)
+    monkeypatch.setattr(flood_wait.asyncio, "sleep", fake_sleep)
+
+    msg = await canonical_files._fetch_canonical_message({"canonical_message_id": 77})
+
+    assert msg is not None
+    assert msg.id == 77
+    assert sleeps == [3]
+    assert len(client.invoke_calls) == 2
+    assert all(isinstance(rpc, raw.functions.channels.GetMessages) and threshold == 0
+               for rpc, threshold in client.invoke_calls)
+
+
+async def test_throttled_canonical_validation_preserves_existing_record(monkeypatch):
+    """Regression: exhausted FloodWaits on GetMessages must not treat a valid record as stale."""
+    from types import SimpleNamespace
+
+    from pyrogram import raw
+
+    from Thunder.utils import canonical_files, flood_wait
+
+    existing = {
+        "file_unique_id": "uid-1",
+        "public_hash": "0" * 20,
+        "canonical_message_id": 77,
+        "file_name": "video.mp4",
+        "mime_type": "video/mp4",
+        "file_size": 1234,
+        "seen_count": 1,
+        "reuse_count": 0,
+    }
+    replaced = []
+    copied = []
+
+    class FloodOnlyClient:
+        me = None
+        is_bot = True
+        message_cache = {}
+
+        async def resolve_peer(self, _chat_id):
+            return raw.types.InputPeerChannel(channel_id=1963752582, access_hash=1)
+
+        async def invoke(self, _rpc, sleep_threshold=None):
+            raise FloodWait(value=1)
+
+    async def fake_sleep(_delay):
+        pass
+
+    async def fake_get_by_uid(_uid, **_kwargs):
+        return existing
+
+    async def fake_replace(record):
+        replaced.append(record)
+
+    async def fake_copy(msg):
+        copied.append(msg)
+        return None
+
+    async def unexpected_claim(*_args, **_kwargs):
+        raise AssertionError("throttled validation must not acquire an ingest claim")
+
+    canonical_files._cache_by_unique_id.clear()
+    canonical_files._cache_by_hash.clear()
+    canonical_files._cache_by_message_id.clear()
+    canonical_files._remember(existing)
+    monkeypatch.setattr(canonical_files, "StreamBot", FloodOnlyClient())
+    monkeypatch.setattr(flood_wait.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(canonical_files.db, "get_file_by_unique_id", fake_get_by_uid)
+    monkeypatch.setattr(canonical_files.db, "replace_file_record", fake_replace)
+    monkeypatch.setattr(canonical_files.db, "acquire_file_ingest_claim", unexpected_claim)
+
+    source_msg = SimpleNamespace(
+        id=9,
+        chat=SimpleNamespace(id=5),
+        document=SimpleNamespace(file_unique_id="uid-1", file_size=1234, file_name="video.mp4"),
+        audio=None,
+        photo=None,
+        sticker=None,
+        animation=None,
+        video=None,
+        voice=None,
+        video_note=None,
+    )
+    record, stored_msg, reused = await canonical_files.get_or_create_canonical_file(
+        as_message(source_msg),
+        fake_copy,
+    )
+
+    assert (record, stored_msg, reused) == (None, None, False)
+    assert copied == []
+    assert replaced == []
+    assert canonical_files._cache_get(canonical_files._cache_by_hash, "0" * 20) == existing
+    canonical_files._cache_by_unique_id.clear()
+    canonical_files._cache_by_hash.clear()
+    canonical_files._cache_by_message_id.clear()
+
+
+async def test_confirmed_stale_canonical_record_still_replaces_record(monkeypatch):
+    from types import SimpleNamespace
+
+    from pyrogram import raw
+
+    from Thunder.utils import canonical_files
+
+    existing = {
+        "file_unique_id": "uid-1",
+        "public_hash": "0" * 20,
+        "canonical_message_id": 77,
+        "file_name": "video.mp4",
+        "mime_type": "video/mp4",
+        "file_size": 1234,
+        "seen_count": 1,
+        "reuse_count": 0,
+    }
+    replaced = []
+    released = []
+
+    class EmptyMessageClient:
+        me = None
+        is_bot = True
+        message_cache = {}
+
+        async def resolve_peer(self, _chat_id):
+            return raw.types.InputPeerChannel(channel_id=1963752582, access_hash=1)
+
+        async def invoke(self, _rpc, sleep_threshold=None):
+            return raw.types.messages.ChannelMessages(
+                pts=1,
+                count=1,
+                messages=[raw.types.MessageEmpty(id=77)],
+                chats=[],
+                topics=[],
+                users=[],
+            )
+
+    async def fake_get_by_uid(_uid, **_kwargs):
+        return existing
+
+    async def fake_claim(_uid, ttl_seconds=None):
+        return True
+
+    async def fake_release(uid):
+        released.append(uid)
+
+    async def fake_replace(record):
+        replaced.append(record)
+
+    new_stored = SimpleNamespace(
+        id=88,
+        document=SimpleNamespace(file_unique_id="uid-1", file_size=1234, file_name="video.mp4", mime_type="video/mp4"),
+        audio=None,
+        photo=None,
+        sticker=None,
+        animation=None,
+        video=None,
+        voice=None,
+        video_note=None,
+    )
+
+    async def fake_copy(_msg):
+        return as_message(new_stored)
+
+    canonical_files._cache_by_unique_id.clear()
+    canonical_files._cache_by_hash.clear()
+    canonical_files._cache_by_message_id.clear()
+    canonical_files._remember(existing)
+    monkeypatch.setattr(canonical_files, "StreamBot", EmptyMessageClient())
+    monkeypatch.setattr(canonical_files.db, "get_file_by_unique_id", fake_get_by_uid)
+    monkeypatch.setattr(canonical_files.db, "acquire_file_ingest_claim", fake_claim)
+    monkeypatch.setattr(canonical_files.db, "release_file_ingest_claim", fake_release)
+    monkeypatch.setattr(canonical_files.db, "replace_file_record", fake_replace)
+
+    source_msg = SimpleNamespace(
+        id=9,
+        chat=SimpleNamespace(id=5),
+        document=SimpleNamespace(file_unique_id="uid-1", file_size=1234, file_name="video.mp4"),
+        audio=None,
+        photo=None,
+        sticker=None,
+        animation=None,
+        video=None,
+        voice=None,
+        video_note=None,
+    )
+    record, stored_msg, reused = await canonical_files.get_or_create_canonical_file(
+        as_message(source_msg),
+        fake_copy,
+    )
+
+    assert record is not None
+    assert record["canonical_message_id"] == 88
+    assert stored_msg is as_message(new_stored)
+    assert reused is False
+    assert len(replaced) == 1
+    assert released == ["uid-1"]
+    canonical_files._cache_by_unique_id.clear()
+    canonical_files._cache_by_hash.clear()
+    canonical_files._cache_by_message_id.clear()

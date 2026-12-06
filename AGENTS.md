@@ -77,4 +77,4 @@ python -m pytest -q
 - All three gate CI (`ruff` + `pytest` on Linux/Windows; `ty` on Linux only since `requirements.txt` skips `uvloop` on Windows). Locally on Windows run `ty` via `--python .venv --exclude Thunder/__main__.py`.
 - No `uv.lock` by design; floating requirements plus the weekly CI schedule catch broken releases.
 - `tests/test_ci_workflow.py` enforces those gates (no suppressions, standalone configs, or extra `[tool.ty]` keys) and checks command/version parity across `.python-version`, `Dockerfile`, CI, and `pyproject.toml`.
-- Write behavioral tests (avoid mocking away the unit under test) and include regression tests that fail before a bug fix and pass after.
+- Write behavioral tests (avoid mocking away the unit under test) and include a regression test for each bug fix that fails before it and passes after.

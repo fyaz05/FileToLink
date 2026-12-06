@@ -564,12 +564,13 @@ async def process_batch(
                 await reply_user_err(msg, MSG_ERROR_DM_FAILED)
         if i + LINK_CHUNK_SIZE < len(links_list):
             await asyncio.sleep(MESSAGE_DELAY)
-    await with_flood_retry(lambda: status_msg.edit_text(
+    await safe_edit_message(
+        status_msg,
         MSG_PROCESSING_RESULT.format(
             processed=processed,
             total=count,
             failed=failed
-        )
-    ))
+        ),
+    )
     if notification_msg:
         await safe_delete_message(notification_msg)

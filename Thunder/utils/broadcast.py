@@ -15,7 +15,6 @@ from pyrogram.enums import ParseMode
 from pyrogram.errors import (
     ChannelInvalid,
     ChatWriteForbidden,
-    FloodWait,
     InputUserDeactivated,
     PeerIdInvalid,
     UserDeactivated,
@@ -24,7 +23,7 @@ from pyrogram.errors import (
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from Thunder.utils.database import db
-from Thunder.utils.flood_wait import with_flood_retry
+from Thunder.utils.flood_wait import FLOOD_WAIT_ERRORS, flood_wait_seconds, with_flood_retry
 from Thunder.utils.logger import logger
 from Thunder.utils.messages import (
     MSG_BROADCAST_COMPLETE,
@@ -128,8 +127,10 @@ async def broadcast_message(client: Client, message: Message, mode: str = "all")
                 try:
                     await with_flood_retry(partial(reply_to_message.copy, user_id), attempts=3)
                     stats["success"] += 1
-                except FloodWait as e:
-                    logger.warning(f"FloodWait persisted for user {user_id} after 3 attempts, last wait: {e.value}s")
+                except FLOOD_WAIT_ERRORS as e:
+                    logger.warning(
+                        f"Telegram flood persisted for user {user_id} after 3 attempts, "
+                        f"last wait: {flood_wait_seconds(e)}s")
                     stats["failed"] += 1
 
                 except (

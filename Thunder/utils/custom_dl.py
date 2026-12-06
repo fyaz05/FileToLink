@@ -1,22 +1,64 @@
-"""Stream Telegram file ranges without buffering whole files."""
+"""Stream Telegram file ranges without buffering whole files.
+
+The retry loop is manual rather than with_flood_retry() because a retry resumes at a chunk
+offset and every attempt shares one FloodBudget across the fetches it triggers.
+"""
 
 from collections.abc import AsyncGenerator
+from contextlib import aclosing
 from typing import Any
 
 from pyrogram import Client
-from pyrogram.errors import FloodWait
+from pyrogram.errors import (
+    FileReferenceEmpty,
+    FileReferenceExpired,
+    FileReferenceInvalid,
+    FloodPremiumWait,
+    FloodWait,
+)
 from pyrogram.types import Message
 
-from Thunder.server.exceptions import FileNotFound
+from Thunder.server.exceptions import FileNotFound, StreamRetryable, StreamThrottled
 from Thunder.utils.file_properties import (
     extension_from_media_name,
-    first_message,
+    fetch_message,
     get_media,
+    get_uniqid,
     optional_mime_from_media,
 )
-from Thunder.utils.flood_wait import sleep_flood_wait
+from Thunder.utils.flood_wait import (
+    FLOOD_WAIT_ERRORS,
+    FloodBudget,
+    flood_wait_seconds,
+    sleep_flood_wait,
+)
 from Thunder.utils.logger import logger
 from Thunder.vars import Var
+
+# Must match the 1 MiB chunk stream_media() reads; stream_routes slices with it.
+CHUNK_SIZE = 1024 * 1024
+MAX_FILE_REF_RETRIES = 2
+FILE_REFERENCE_ERRORS = (FileReferenceExpired, FileReferenceEmpty, FileReferenceInvalid)
+
+
+def _advance_window(chunk_offset: int, chunk_limit: int, yielded_chunks: int) -> tuple[int, int, bool]:
+    """Advance chunk cursor; returns (offset, limit, done) when a bounded range finishes."""
+    done = False
+    if yielded_chunks:
+        chunk_offset += yielded_chunks
+        if chunk_limit > 0:
+            chunk_limit = max(chunk_limit - yielded_chunks, 0)
+            done = chunk_limit == 0
+    return chunk_offset, chunk_limit, done
+
+
+async def _wait_for_flood(e: FloodWait | FloodPremiumWait, budget: FloodBudget, context: str) -> None:
+    """Sleep out `e` after charging it to `budget`; raise StreamThrottled when the budget is spent."""
+    wait = flood_wait_seconds(e)
+    if not budget.claim(wait):
+        raise StreamThrottled(wait) from e
+    logger.debug(f"{type(e).__name__}: {context}, sleep {wait}s")
+    await sleep_flood_wait(e, seconds=wait)
 
 
 class ByteStreamer:
@@ -26,14 +68,14 @@ class ByteStreamer:
         self.client = client
         self.chat_id = int(Var.BIN_CHANNEL)
 
-    async def get_message(self, message_id: int) -> Message:
+    async def get_message(self, message_id: int, budget: FloodBudget | None = None) -> Message:
+        budget = budget or FloodBudget()
         while True:
             try:
-                message = first_message(await self.client.get_messages(self.chat_id, message_id))
+                message = await fetch_message(self.client, self.chat_id, message_id)
                 break
-            except FloodWait as e:
-                logger.debug(f"FloodWait: get_message, sleep {e.value}s")
-                await sleep_flood_wait(e)
+            except FLOOD_WAIT_ERRORS as e:
+                await _wait_for_flood(e, budget, "get_message")
             except Exception as e:
                 logger.debug(f"Error fetching message {message_id}: {e}", exc_info=True)
                 raise FileNotFound(f"Message {message_id} not found") from e
@@ -47,34 +89,64 @@ class ByteStreamer:
         media_ref: int | Message,
         offset: int = 0,
         limit: int = 0,
+        budget: FloodBudget | None = None,
     ) -> AsyncGenerator[bytes]:
-        chunk_offset = offset // (1024 * 1024)
+        chunk_offset = offset // CHUNK_SIZE
         chunk_limit = 0
         if limit > 0:
-            chunk_limit = ((limit + (1024 * 1024) - 1) // (1024 * 1024)) + 1
+            chunk_limit = ((offset % CHUNK_SIZE) + limit + CHUNK_SIZE - 1) // CHUNK_SIZE
+
+        # One budget for the whole operation, initial fetch included; a caller
+        # that resolved the target itself passes the budget it already spent from.
+        budget = budget or FloodBudget()
+        if isinstance(media_ref, int):
+            target = await self.get_message(media_ref, budget)
+            raw_id = media_ref
+        else:
+            target = media_ref
+            raw_id = getattr(target, "id", None)
+        refresh_id = raw_id if isinstance(raw_id, int) and not isinstance(raw_id, bool) else None
+        expected_unique_id = get_uniqid(target)
 
         last_error: Exception | None = None
         started_stream = False
+        file_ref_retries = 0
+
         while True:
             yielded_chunks = 0
             try:
-                target = await self.get_message(media_ref) if isinstance(media_ref, int) else media_ref
-                async for chunk in self.client.stream_media(
-                    target, offset=chunk_offset, limit=chunk_limit
-                ):
-                    started_stream = True
-                    yielded_chunks += 1
-                    yield chunk
+                async with aclosing(
+                    self.client.stream_media(target, offset=chunk_offset, limit=chunk_limit)
+                ) as stream:
+                    async for chunk in stream:
+                        started_stream = True
+                        yielded_chunks += 1
+                        yield chunk
                 return
-            except FloodWait as e:
-                if yielded_chunks:
-                    chunk_offset += yielded_chunks
-                    if chunk_limit > 0:
-                        chunk_limit = max(chunk_limit - yielded_chunks, 0)
-                        if chunk_limit == 0:
-                            return
-                logger.debug(f"FloodWait: stream_file, sleep {e.value}s")
-                await sleep_flood_wait(e)
+            except FLOOD_WAIT_ERRORS as e:
+                chunk_offset, chunk_limit, done = _advance_window(
+                    chunk_offset, chunk_limit, yielded_chunks
+                )
+                if done:
+                    return
+                await _wait_for_flood(e, budget, "stream_file")
+            except FILE_REFERENCE_ERRORS as e:
+                chunk_offset, chunk_limit, done = _advance_window(
+                    chunk_offset, chunk_limit, yielded_chunks
+                )
+                if done:
+                    return
+                if refresh_id is not None and file_ref_retries < MAX_FILE_REF_RETRIES:
+                    file_ref_retries += 1
+                    logger.debug(f"{type(e).__name__}: refreshing message {refresh_id}")
+                    refreshed = await self.get_message(refresh_id, budget)
+                    if get_uniqid(refreshed) != expected_unique_id:
+                        raise FileNotFound(
+                            f"Media changed during stream for message {refresh_id}"
+                        ) from e
+                    target = refreshed
+                    continue
+                raise StreamRetryable(2, "Telegram file reference kept expiring") from e
             except Exception as e:
                 last_error = e
                 logger.debug(f"Error streaming media: {e}", exc_info=True)
@@ -82,7 +154,7 @@ class ByteStreamer:
                     raise
                 break
 
-        raise FileNotFound(f"Unable to stream file: {last_error}")
+        raise FileNotFound(f"Unable to stream file: {last_error}") from last_error
 
     def get_file_info_sync(self, message: Message) -> dict[str, Any]:
         media = get_media(message)
@@ -101,11 +173,3 @@ class ByteStreamer:
             "unique_id": getattr(media, 'file_unique_id', None),
             "media_type": media_type
         }
-
-    async def get_file_info(self, message_id: int) -> dict[str, Any]:
-        try:
-            message = await self.get_message(message_id)
-            return self.get_file_info_sync(message)
-        except Exception as e:
-            logger.debug(f"Error getting file info for {message_id}: {e}", exc_info=True)
-            return {"message_id": message_id, "error": str(e)}

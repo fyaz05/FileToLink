@@ -25,7 +25,7 @@ asyncio.set_event_loop(LOOP)
 
 from aiohttp import web
 from pyrogram import idle
-from pyrogram.errors import FloodWait, MessageNotModified, Unauthorized
+from pyrogram.errors import MessageNotModified, Unauthorized
 
 from Thunder import __version__
 
@@ -47,7 +47,12 @@ try:
     from Thunder.utils.channel_watch import watch_channel
     from Thunder.utils.commands import set_commands
     from Thunder.utils.database import db
-    from Thunder.utils.flood_wait import sleep_flood_wait, with_flood_retry
+    from Thunder.utils.flood_wait import (
+        FLOOD_WAIT_ERRORS,
+        flood_wait_seconds,
+        sleep_flood_wait,
+        with_flood_retry,
+    )
     from Thunder.utils.keepalive import ping_server
     from Thunder.utils.logger import logger
     from Thunder.utils.messages import MSG_ADMIN_RESTART_DONE
@@ -164,9 +169,10 @@ async def notify_owner(message: str) -> None:
         try:
             await StreamBot.send_message(Var.OWNER_ID, message)
             return
-        except FloodWait as e:
-            logger.debug(f"FloodWait in owner alert, sleeping for {e.value}s")
-            await sleep_flood_wait(e)
+        except FLOOD_WAIT_ERRORS as e:
+            wait = flood_wait_seconds(e)
+            logger.debug(f"{type(e).__name__} in owner alert, sleeping for {wait}s")
+            await sleep_flood_wait(e, seconds=wait)
 
 
 async def _cleanup_services(resources: dict) -> None:
@@ -269,7 +275,7 @@ async def _cleanup_services(resources: dict) -> None:
             for _attempt in range(2):
                 try:
                     await with_flood_retry(lambda: StreamBot.stop())
-                except (asyncio.CancelledError, FloodWait):
+                except (asyncio.CancelledError, *FLOOD_WAIT_ERRORS):
                     raise
                 except (KeyboardInterrupt, Exception) as exc:
                     last_error = exc
