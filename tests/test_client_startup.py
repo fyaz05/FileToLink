@@ -84,8 +84,13 @@ async def test_a_rejected_secondary_token_is_a_failure(monkeypatch, caplog, erro
             raise error_cls()
 
     report = install(monkeypatch, RejectedTokenClient, {1: ("MULTI_TOKEN1", "123456:bad")})
-    with caplog.at_level("ERROR"):
-        await clients_module.initialize_clients(report)
+    # ThunderBot sets propagate=False, so attach caplog directly to observe its records.
+    clients_module.logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level("ERROR", logger=clients_module.logger.name):
+            await clients_module.initialize_clients(report)
+    finally:
+        clients_module.logger.removeHandler(caplog.handler)
     assert report.failures, "a rejected token must be flagged"
     assert not report.warnings
     _status, text = report.failures[0]
@@ -93,6 +98,52 @@ async def test_a_rejected_secondary_token_is_a_failure(monkeypatch, caplog, erro
     assert "rejected" in text
     assert 1 not in clients_module.multi_clients
     assert not caplog.records
+
+
+async def test_non_token_bad_request_on_secondary_logs_to_application_logger(monkeypatch, caplog):
+    class OtherBadRequestClient:
+        def __init__(self, **kwargs):
+            pass
+
+        async def start(self):
+            raise BotInvalid()
+
+    report = install(monkeypatch, OtherBadRequestClient, {1: ("MULTI_TOKEN1", "123456:ok")})
+    clients_module.logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level("ERROR", logger=clients_module.logger.name):
+            await clients_module.initialize_clients(report)
+    finally:
+        clients_module.logger.removeHandler(caplog.handler)
+    assert not report.failures
+    assert any(status == WARN and "BotInvalid" in text for status, text in report.warnings)
+    assert any("Failed to start Client ID 1" in rec.getMessage() for rec in caplog.records)
+
+
+async def test_rejected_sibling_token_is_reported_when_another_client_aborts(monkeypatch):
+    class SiblingClient:
+        def __init__(self, bot_token, **_kwargs):
+            self.bot_token = bot_token
+            self.is_initialized = False
+            self.is_connected = False
+
+        async def start(self):
+            if "bad" in self.bot_token:
+                raise AccessTokenInvalid()
+            self.is_connected = True
+            raise OSError("network unreachable")
+
+        async def stop(self, block=True):
+            raise RuntimeError("stop failed")
+
+    report = install(
+        monkeypatch,
+        SiblingClient,
+        {1: ("MULTI_TOKEN1", "123456:bad"), 2: ("MULTI_TOKEN2", "654321:hang")},
+    )
+    with pytest.raises(RuntimeError, match="could not be started or stopped"):
+        await clients_module.initialize_clients(report)
+    assert any("MULTI_TOKEN1" in text and "rejected" in text for _s, text in report.failures)
 
 
 async def test_api_id_rejection_on_secondary_fails_without_blaming_token(monkeypatch):
@@ -110,20 +161,6 @@ async def test_api_id_rejection_on_secondary_fails_without_blaming_token(monkeyp
     assert "API_ID/API_HASH" in text
     assert "BotFather" not in text
     assert 1 not in clients_module.multi_clients
-
-
-async def test_non_token_bad_request_on_secondary_stays_a_warning(monkeypatch):
-    class OtherBadRequestClient:
-        def __init__(self, **kwargs):
-            pass
-
-        async def start(self):
-            raise BotInvalid()
-
-    report = install(monkeypatch, OtherBadRequestClient, {1: ("MULTI_TOKEN1", "123456:ok")})
-    await clients_module.initialize_clients(report)
-    assert not report.failures
-    assert any(status == WARN and "BotInvalid" in text for status, text in report.warnings)
 
 
 async def test_a_transient_start_error_stays_a_warning(monkeypatch):

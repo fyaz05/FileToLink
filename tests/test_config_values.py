@@ -172,29 +172,41 @@ def test_bot_token_quoted_comment_is_stripped(clean_cv_state, monkeypatch):
 
 def test_bot_token_trailing_non_comment_text_is_stripped(clean_cv_state, monkeypatch):
     bare = "123456:AA" + "x" * 30
-    for raw in (f"{bare} extra junk", f'"{bare} Use this token"'):
+    for raw in (
+        f"{bare} extra junk",
+        f'"{bare} Use this token"',
+        f'"{bare}" extra junk',
+        f'"{bare}" extra "more"',
+        f'"{bare}"#note',
+    ):
         cv.CORRECTIONS.clear()
         monkeypatch.setenv("BOT_TOKEN", raw)
-        assert cv.str_token_env("BOT_TOKEN") == bare
-        assert cv.CORRECTIONS == ["BOT_TOKEN"]
+        assert cv.str_token_env("BOT_TOKEN") == bare, raw
+        assert cv.CORRECTIONS == ["BOT_TOKEN"], raw
 
 
 @pytest.mark.parametrize(
-    "suffix",
-    ["$bad", '"'],
-    ids=["mid-token-symbol", "unmatched-trailing-quote"],
+    "raw_value",
+    [
+        "123456:AA" + "x" * 30 + "$bad",
+        "123456:AA" + "x" * 30 + '"',
+        '"' + "123456:AA" + "x" * 30 + '$bad" extra junk',
+        '"' + "123456:AA" + "x" * 30 + '"$bad',
+    ],
+    ids=["mid-token-symbol", "unmatched-trailing-quote", "quoted-symbol-with-extra", "attached-after-quote"],
 )
-def test_bot_token_with_attached_invalid_chars_is_not_truncated(clean_cv_state, monkeypatch, suffix):
-    raw = "123456:AA" + "x" * 30 + suffix
-    monkeypatch.setenv("BOT_TOKEN", raw)
-    assert cv.str_token_env("BOT_TOKEN") == raw
+def test_bot_token_with_attached_invalid_chars_is_not_truncated(clean_cv_state, monkeypatch, raw_value):
+    monkeypatch.setenv("BOT_TOKEN", raw_value)
+    assert cv.str_token_env("BOT_TOKEN") == raw_value
     assert cv.CORRECTIONS == []
 
 
 def test_bot_token_quotes_with_quoted_comment_do_not_leave_stray_quote(clean_cv_state, monkeypatch):
-    monkeypatch.setenv("BOT_TOKEN", '"" # "todo"')
-    assert cv.str_token_env("BOT_TOKEN") == ""
-    assert cv.CORRECTIONS == ["BOT_TOKEN"]
+    for empty_raw in ('"" # "todo"', '""#todo'):
+        cv.CORRECTIONS.clear()
+        monkeypatch.setenv("BOT_TOKEN", empty_raw)
+        assert cv.str_token_env("BOT_TOKEN") == "", empty_raw
+        assert cv.CORRECTIONS == ["BOT_TOKEN"], empty_raw
 
     cv.CORRECTIONS.clear()
     monkeypatch.setenv("BOT_TOKEN", '"123:abc" # "q"')

@@ -66,28 +66,33 @@ def _clean_bot_token(raw: str | None, default: str = "") -> tuple[str, bool, boo
 
     commented = False
     text = stripped
-    if "#" in text:
-        before_hash = text.split("#", 1)[0].strip()
-        outer_quoted = len(text) >= 2 and text[0] in "\"'" and text[-1] == text[0]
-        closed_before_hash = (
-            len(before_hash) >= 2
-            and before_hash[0] in "\"'"
-            and before_hash[-1] == before_hash[0]
-        )
-        # Keep quotes intact around a '#' comment (e.g. '"token # note"') so the
-        # outer quote pair unwraps first, while avoiding pairing a value's opening
-        # quote with a quote inside a trailing comment (e.g. '"" # "todo"').
-        if closed_before_hash or not outer_quoted:
-            text = before_hash
-            commented = True
-        else:
-            unwrapped = _strip_matching_quotes(text)
-            if "#" in unwrapped:
-                text = unwrapped.split("#", 1)[0].strip()
+    if len(stripped) >= 2 and stripped[0] in "\"'":
+        closing = stripped.find(stripped[0], 1)
+        if closing + 1 == len(stripped):
+            text = stripped[1:closing].strip()
+            if "#" in text:
+                text = text.split("#", 1)[0].strip()
+                commented = True
+        elif closing > 0 and (stripped[closing + 1].isspace() or stripped[closing + 1] == "#"):
+            quoted_val = stripped[1:closing].strip()
+            tail = stripped[closing + 1:].strip()
+            if tail.startswith("#"):
+                text = quoted_val
                 commented = True
             else:
-                text = unwrapped
-    text = _strip_matching_quotes(text)
+                if "#" in tail:
+                    tail = tail.split("#", 1)[0].strip()
+                    commented = True
+                if _BOT_TOKEN_RE.match(quoted_val):
+                    text = quoted_val if not tail else f"{quoted_val} {tail}"
+                elif commented:
+                    text = f"{stripped[:closing + 1]} {tail}".strip()
+        elif "#" in stripped:
+            text = stripped.split("#", 1)[0].strip()
+            commented = True
+    elif "#" in stripped:
+        text = stripped.split("#", 1)[0].strip()
+        commented = True
 
     if not text:
         return default, commented, commented
