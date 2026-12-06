@@ -142,6 +142,76 @@ def test_str_env_empty_quotes_falls_back_to_default(clean_cv_state, monkeypatch)
     assert cv.CORRECTIONS == []
 
 
+def test_bot_token_env_unwraps_quotes_and_drops_comments(clean_cv_state, monkeypatch):
+    bare = "123456:AA" + "x" * 30
+    monkeypatch.setenv("BOT_TOKEN", f'"{bare}" # worker bot')
+    assert cv.str_token_env("BOT_TOKEN") == bare
+    assert cv.CORRECTIONS == ["BOT_TOKEN"]
+
+
+def test_bot_token_env_quoted_only_records_correction(clean_cv_state, monkeypatch):
+    bare = "123456:AA" + "x" * 30
+    monkeypatch.setenv("BOT_TOKEN", f'"{bare}"')
+    assert cv.str_token_env("BOT_TOKEN") == bare
+    assert cv.CORRECTIONS == ["BOT_TOKEN"]
+
+
+def test_bot_token_env_cannot_take_a_token_from_a_comment(clean_cv_state, monkeypatch):
+    other = "654321:BB" + "y" * 30
+    monkeypatch.setenv("BOT_TOKEN", f"123:abc # note {other}")
+    assert cv.str_token_env("BOT_TOKEN") == "123:abc"
+    assert "BOT_TOKEN" in cv.CORRECTIONS
+
+
+def test_bot_token_quoted_comment_is_stripped(clean_cv_state, monkeypatch):
+    bare = "123456:AA" + "x" * 30
+    monkeypatch.setenv("BOT_TOKEN", f'"{bare} # note"')
+    assert cv.str_token_env("BOT_TOKEN") == bare
+    assert "BOT_TOKEN" in cv.CORRECTIONS
+
+
+def test_bot_token_trailing_non_comment_text_is_stripped(clean_cv_state, monkeypatch):
+    bare = "123456:AA" + "x" * 30
+    for raw in (f"{bare} extra junk", f'"{bare} Use this token"'):
+        cv.CORRECTIONS.clear()
+        monkeypatch.setenv("BOT_TOKEN", raw)
+        assert cv.str_token_env("BOT_TOKEN") == bare
+        assert cv.CORRECTIONS == ["BOT_TOKEN"]
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    ["$bad", '"'],
+    ids=["mid-token-symbol", "unmatched-trailing-quote"],
+)
+def test_bot_token_with_attached_invalid_chars_is_not_truncated(clean_cv_state, monkeypatch, suffix):
+    raw = "123456:AA" + "x" * 30 + suffix
+    monkeypatch.setenv("BOT_TOKEN", raw)
+    assert cv.str_token_env("BOT_TOKEN") == raw
+    assert cv.CORRECTIONS == []
+
+
+def test_bot_token_quotes_with_quoted_comment_do_not_leave_stray_quote(clean_cv_state, monkeypatch):
+    monkeypatch.setenv("BOT_TOKEN", '"" # "todo"')
+    assert cv.str_token_env("BOT_TOKEN") == ""
+    assert cv.CORRECTIONS == ["BOT_TOKEN"]
+
+    cv.CORRECTIONS.clear()
+    monkeypatch.setenv("BOT_TOKEN", '"123:abc" # "q"')
+    assert cv.str_token_env("BOT_TOKEN") == "123:abc"
+    assert cv.CORRECTIONS == ["BOT_TOKEN"]
+
+
+def test_clean_bot_token_does_not_mutate_default():
+    assert cv.clean_bot_token('""', "fallback # note") == ("fallback # note", False)
+
+
+def test_whitespace_only_bot_token_matches_str_env(clean_cv_state, monkeypatch):
+    monkeypatch.setenv("BOT_TOKEN", "   ")
+    assert cv.str_token_env("BOT_TOKEN") == ""
+    assert cv.CORRECTIONS == []
+
+
 def test_only_matching_quotes_are_stripped(clean_cv_state):
     assert cv.parse_bool_env(' " true " ', False) == (True, True)
     assert cv.clean_env_str("'foo'", "fallback") == ("foo", True)
@@ -421,13 +491,28 @@ def test_the_placeholder_config_still_imports():
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, _, value = line.partition("=")
-        overrides[key.strip()] = value.split("#")[0].strip().strip('"')
+        overrides[key.strip()] = value.strip()
     overrides.update({"API_ID": "123456", "API_HASH": "0" * 32,
                       "BOT_TOKEN": "1:AA" + "x" * 30,
                       "BIN_CHANNEL": "-1001234567890",
                       "DATABASE_URL": "mongodb://localhost:27017/t"})
     result = run(overrides)
     assert result.returncode == 0, result.stderr[-1200:]
+
+
+def test_the_sample_env_values_are_verbatim_safe():
+    """Deploy tools copy sample values verbatim; keep them bare, comment-free."""
+    sample = (REPO / "config_sample.env").read_text(encoding="utf-8")
+    for raw_line in sample.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        assert "=" in line, raw_line
+        value = raw_line.partition("=")[2]
+        assert value == value.strip(), raw_line
+        assert '"' not in value, raw_line
+        assert "'" not in value, raw_line
+        assert "#" not in value, raw_line
 
 
 def test_config_env_b64_loads_config_with_direct_env_precedence():

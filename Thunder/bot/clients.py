@@ -5,7 +5,6 @@ import inspect
 from functools import partial
 
 from pyrogram import Client
-from pyrogram.errors import Unauthorized
 
 from Thunder.bot import (
     StreamBot,
@@ -23,8 +22,8 @@ from Thunder.utils.preflight import (
     FAIL,
     WARN,
     check_secondary_client,
+    classify_auth_error,
     token_bot_id,
-    token_rejected_message,
 )
 from Thunder.vars import Var
 
@@ -178,7 +177,8 @@ async def initialize_clients(report=None):
                 _retain_for_cleanup(client_id, client)
             if client is not None and _client_active(client):
                 raise RuntimeError(f"Client {client_id} could not be started or stopped") from e
-            logger.error(f"   ✖ Failed to start Client ID {client_id}. Error: {e}", exc_info=True)
+            if report is None or classify_auth_error(e, "MULTI_TOKEN") is None:
+                logger.error(f"   ✖ Failed to start Client ID {client_id}. Error: {e}", exc_info=True)
             return client_id, None, e
 
     pending = [(client_id, token) for client_id, (_key, token) in tokens.items() if token]
@@ -217,8 +217,9 @@ async def initialize_clients(report=None):
         for client_id, (key, token) in tokens.items():
             if client_id not in started_ids:
                 error = errors.get(client_id)
-                if isinstance(error, Unauthorized):
-                    report.add(FAIL, token_rejected_message(key))
+                msg = classify_auth_error(error, key)
+                if msg is not None:
+                    report.add(FAIL, msg)
                 else:
                     reason = f"{type(error).__name__}: {error}".splitlines()[0]
                     report.add(WARN, MSG_SECONDARY_CLIENT_START_FAILED.format(key=key, reason=reason))

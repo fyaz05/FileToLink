@@ -7,7 +7,19 @@ from pymongo import WriteConcern
 from pymongo.asynchronous.database import AsyncDatabase
 from pymongo.errors import OperationFailure, ServerSelectionTimeoutError
 from pyrogram.enums import ChatMemberStatus
-from pyrogram.errors import ChatAdminRequired, FloodPremiumWait, FloodWait, PeerIdInvalid, UserNotParticipant
+from pyrogram.errors import (
+    AccessTokenExpired,
+    AccessTokenInvalid,
+    ApiIdInvalid,
+    BotMethodInvalid,
+    ChatAdminRequired,
+    ConnectionApiIdInvalid,
+    FloodPremiumWait,
+    FloodWait,
+    PeerIdInvalid,
+    Unauthorized,
+    UserNotParticipant,
+)
 from pyrogram.types import Chat, ChatMember, ChatPrivileges, User
 
 from Thunder.utils import preflight
@@ -77,14 +89,34 @@ async def test_token_ok_names_the_bot():
     assert "@thunder_bot" in results[0][1]
 
 
-async def test_rejected_token_fails_and_names_the_variable():
-    from pyrogram.errors import AccessTokenInvalid
-
-    results = await preflight.check_bot_token(FakeClient(me_error=AccessTokenInvalid()))
+@pytest.mark.parametrize(
+    "error_cls",
+    [AccessTokenInvalid, AccessTokenExpired, Unauthorized],
+    ids=["invalid", "expired", "unauthorized"],
+)
+async def test_rejected_token_fails_and_names_the_variable(error_cls):
+    results = await preflight.check_bot_token(FakeClient(me_error=error_cls()))
     status, text = results[0]
     assert status == preflight.FAIL
     assert "BOT_TOKEN" in text
     assert "BotFather" in text, "tell the operator where to get a new token"
+
+
+@pytest.mark.parametrize("error_cls", [ApiIdInvalid, ConnectionApiIdInvalid])
+async def test_rejected_api_credentials_fail_with_api_guidance(error_cls):
+    results = await preflight.check_bot_token(FakeClient(me_error=error_cls()))
+    status, text = results[0]
+    assert status == preflight.FAIL
+    assert "API_ID/API_HASH" in text
+    assert "BotFather" not in text
+
+
+async def test_unrelated_bad_request_is_not_reported_as_rejected_token():
+    results = await preflight.check_bot_token(FakeClient(me_error=BotMethodInvalid()))
+    status, text = results[0]
+    assert status == preflight.FAIL
+    assert "could not be verified" in text
+    assert "BotFather" not in text
 
 
 def test_token_rejected_message_names_the_env_line():
@@ -342,13 +374,16 @@ async def test_a_matching_token_id_passes():
     assert results[0][0] == preflight.OK
 
 
-async def test_a_rejected_secondary_token_fails_and_names_the_key():
-    from pyrogram.errors import Unauthorized
-
-    client = FakeClient(me_error=Unauthorized())
+@pytest.mark.parametrize(
+    "error_cls",
+    [Unauthorized, AccessTokenInvalid, AccessTokenExpired],
+    ids=["unauthorized", "invalid", "expired"],
+)
+async def test_a_rejected_secondary_token_fails_and_names_the_key(error_cls):
+    client = FakeClient(me_error=error_cls())
     results = await preflight.check_secondary_client(client, "MULTI_TOKEN9", CHANNEL)
     status, text = results[0]
-    assert status == preflight.FAIL, "a rejected token is not a transient start problem"
+    assert status == preflight.FAIL, "Telegram's token rejection is not transient"
     assert "MULTI_TOKEN9" in text
     assert "BotFather" in text, "give the operator the same fix as the primary token"
 
@@ -374,6 +409,8 @@ def test_token_id_is_read_from_the_prefix():
     assert preflight.token_bot_id("123456789:AAH-secret") == 123456789
     assert preflight.token_bot_id("not-a-token") is None
     assert preflight.token_bot_id("") is None
+    assert preflight.token_bot_id("²:secret") is None
+    assert preflight.token_bot_id("1" * 5000 + ":secret") is None
 
 
 class FakeDatabase:

@@ -372,9 +372,10 @@ be readable by uid `10001`; environment variables avoid this permission constrai
 <details>
 <summary>Alternative: generate a Docker environment file</summary>
 
-`--env-file` passes values verbatim, so inline comments/quotes in
-`config_sample.env` (`HAS_SSL="True" # ...`) corrupt variables. Generate a clean file
-with `python-dotenv`:
+`docker run --env-file` passes values verbatim (unlike Docker Compose's
+`env_file`), so keep values bare with no trailing comments, as in
+`config_sample.env`. For a file that still has quotes or inline comments,
+generate a clean file with `python-dotenv`:
 
 ```bash
 env_file=$(mktemp /tmp/thunder-docker.XXXXXX)
