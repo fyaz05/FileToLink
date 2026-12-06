@@ -935,3 +935,190 @@ async def test_fetch_canonical_message_uses_raw_invoke_zero_sleep_and_retries_fl
     assert len(client.invoke_calls) == 2
     assert all(isinstance(rpc, raw.functions.channels.GetMessages) and threshold == 0
                for rpc, threshold in client.invoke_calls)
+
+
+async def test_throttled_canonical_validation_preserves_existing_record(monkeypatch):
+    """Regression: exhausted FloodWaits on GetMessages must not treat a valid record as stale."""
+    from types import SimpleNamespace
+
+    from pyrogram import raw
+
+    from Thunder.utils import canonical_files, flood_wait
+
+    existing = {
+        "file_unique_id": "uid-1",
+        "public_hash": "0" * 20,
+        "canonical_message_id": 77,
+        "file_name": "video.mp4",
+        "mime_type": "video/mp4",
+        "file_size": 1234,
+        "seen_count": 1,
+        "reuse_count": 0,
+    }
+    replaced = []
+    copied = []
+
+    class FloodOnlyClient:
+        me = None
+        is_bot = True
+        message_cache = {}
+
+        async def resolve_peer(self, _chat_id):
+            return raw.types.InputPeerChannel(channel_id=1963752582, access_hash=1)
+
+        async def invoke(self, _rpc, sleep_threshold=None):
+            raise FloodWait(value=1)
+
+    async def fake_sleep(_delay):
+        pass
+
+    async def fake_get_by_uid(_uid, **_kwargs):
+        return existing
+
+    async def fake_replace(record):
+        replaced.append(record)
+
+    async def fake_copy(msg):
+        copied.append(msg)
+        return None
+
+    async def unexpected_claim(*_args, **_kwargs):
+        raise AssertionError("throttled validation must not acquire an ingest claim")
+
+    canonical_files._cache_by_unique_id.clear()
+    canonical_files._cache_by_hash.clear()
+    canonical_files._cache_by_message_id.clear()
+    canonical_files._remember(existing)
+    monkeypatch.setattr(canonical_files, "StreamBot", FloodOnlyClient())
+    monkeypatch.setattr(flood_wait.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(canonical_files.db, "get_file_by_unique_id", fake_get_by_uid)
+    monkeypatch.setattr(canonical_files.db, "replace_file_record", fake_replace)
+    monkeypatch.setattr(canonical_files.db, "acquire_file_ingest_claim", unexpected_claim)
+
+    source_msg = SimpleNamespace(
+        id=9,
+        chat=SimpleNamespace(id=5),
+        document=SimpleNamespace(file_unique_id="uid-1", file_size=1234, file_name="video.mp4"),
+        audio=None,
+        photo=None,
+        sticker=None,
+        animation=None,
+        video=None,
+        voice=None,
+        video_note=None,
+    )
+    record, stored_msg, reused = await canonical_files.get_or_create_canonical_file(
+        as_message(source_msg),
+        fake_copy,
+    )
+
+    assert (record, stored_msg, reused) == (None, None, False)
+    assert copied == []
+    assert replaced == []
+    assert canonical_files._cache_get(canonical_files._cache_by_hash, "0" * 20) == existing
+    canonical_files._cache_by_unique_id.clear()
+    canonical_files._cache_by_hash.clear()
+    canonical_files._cache_by_message_id.clear()
+
+
+async def test_confirmed_stale_canonical_record_still_replaces_record(monkeypatch):
+    from types import SimpleNamespace
+
+    from pyrogram import raw
+
+    from Thunder.utils import canonical_files
+
+    existing = {
+        "file_unique_id": "uid-1",
+        "public_hash": "0" * 20,
+        "canonical_message_id": 77,
+        "file_name": "video.mp4",
+        "mime_type": "video/mp4",
+        "file_size": 1234,
+        "seen_count": 1,
+        "reuse_count": 0,
+    }
+    replaced = []
+    released = []
+
+    class EmptyMessageClient:
+        me = None
+        is_bot = True
+        message_cache = {}
+
+        async def resolve_peer(self, _chat_id):
+            return raw.types.InputPeerChannel(channel_id=1963752582, access_hash=1)
+
+        async def invoke(self, _rpc, sleep_threshold=None):
+            return raw.types.messages.ChannelMessages(
+                pts=1,
+                count=1,
+                messages=[raw.types.MessageEmpty(id=77)],
+                chats=[],
+                topics=[],
+                users=[],
+            )
+
+    async def fake_get_by_uid(_uid, **_kwargs):
+        return existing
+
+    async def fake_claim(_uid, ttl_seconds=None):
+        return True
+
+    async def fake_release(uid):
+        released.append(uid)
+
+    async def fake_replace(record):
+        replaced.append(record)
+
+    new_stored = SimpleNamespace(
+        id=88,
+        document=SimpleNamespace(file_unique_id="uid-1", file_size=1234, file_name="video.mp4", mime_type="video/mp4"),
+        audio=None,
+        photo=None,
+        sticker=None,
+        animation=None,
+        video=None,
+        voice=None,
+        video_note=None,
+    )
+
+    async def fake_copy(_msg):
+        return as_message(new_stored)
+
+    canonical_files._cache_by_unique_id.clear()
+    canonical_files._cache_by_hash.clear()
+    canonical_files._cache_by_message_id.clear()
+    canonical_files._remember(existing)
+    monkeypatch.setattr(canonical_files, "StreamBot", EmptyMessageClient())
+    monkeypatch.setattr(canonical_files.db, "get_file_by_unique_id", fake_get_by_uid)
+    monkeypatch.setattr(canonical_files.db, "acquire_file_ingest_claim", fake_claim)
+    monkeypatch.setattr(canonical_files.db, "release_file_ingest_claim", fake_release)
+    monkeypatch.setattr(canonical_files.db, "replace_file_record", fake_replace)
+
+    source_msg = SimpleNamespace(
+        id=9,
+        chat=SimpleNamespace(id=5),
+        document=SimpleNamespace(file_unique_id="uid-1", file_size=1234, file_name="video.mp4"),
+        audio=None,
+        photo=None,
+        sticker=None,
+        animation=None,
+        video=None,
+        voice=None,
+        video_note=None,
+    )
+    record, stored_msg, reused = await canonical_files.get_or_create_canonical_file(
+        as_message(source_msg),
+        fake_copy,
+    )
+
+    assert record is not None
+    assert record["canonical_message_id"] == 88
+    assert stored_msg is as_message(new_stored)
+    assert reused is False
+    assert len(replaced) == 1
+    assert released == ["uid-1"]
+    canonical_files._cache_by_unique_id.clear()
+    canonical_files._cache_by_hash.clear()
+    canonical_files._cache_by_message_id.clear()

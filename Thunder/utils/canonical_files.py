@@ -14,7 +14,7 @@ from pyrogram.types import Message
 from Thunder.bot import StreamBot
 from Thunder.utils.database import db
 from Thunder.utils.file_properties import fetch_message, get_fname, get_media, get_uniqid, mime_from_media
-from Thunder.utils.flood_wait import with_flood_retry
+from Thunder.utils.flood_wait import FLOOD_WAIT_ERRORS, with_flood_retry
 from Thunder.utils.logger import logger
 from Thunder.vars import Var
 
@@ -268,13 +268,19 @@ async def _is_canonical_record_valid(record: dict[str, Any], file_unique_id: str
 
 async def _get_reusable_canonical_record(
     file_unique_id: str
-) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, bool]:
+    """Return (reusable_record, stale_record, throttled)."""
     existing = await get_file_by_unique_id(file_unique_id)
     if not existing:
-        return None, None
+        return None, None, False
 
     try:
         is_valid = await _is_canonical_record_valid(existing, file_unique_id)
+    except FLOOD_WAIT_ERRORS as e:
+        logger.warning(
+            f"Canonical validation throttled for {file_unique_id}; preserving existing record: {e}",
+        )
+        return None, None, True
     except Exception as e:
         logger.warning(
             f"Falling back to BIN re-copy for {file_unique_id} after canonical validation failed: {e}",
@@ -283,10 +289,10 @@ async def _get_reusable_canonical_record(
         is_valid = False
 
     if is_valid:
-        return existing, None
+        return existing, None, False
 
     _forget(existing)
-    return None, existing
+    return None, existing, False
 
 
 async def _wait_for_other_worker_canonical_record(file_unique_id: str) -> dict[str, Any] | None:
@@ -294,9 +300,11 @@ async def _wait_for_other_worker_canonical_record(file_unique_id: str) -> dict[s
     deadline = loop.time() + _INGEST_CLAIM_WAIT_SECONDS
 
     while loop.time() < deadline:
-        reusable_record, _ = await _get_reusable_canonical_record(file_unique_id)
+        reusable_record, _, throttled = await _get_reusable_canonical_record(file_unique_id)
         if reusable_record:
             return reusable_record
+        if throttled:
+            return None
 
         if not await db.is_file_ingest_claim_active(file_unique_id):
             break
@@ -364,7 +372,9 @@ async def get_or_create_canonical_file(
             if _attempt > 0:
                 await asyncio.sleep(min(0.5 * (2 ** (_attempt - 1)), 5.0))
 
-            reusable_record, stale_record = await _get_reusable_canonical_record(file_unique_id)
+            reusable_record, stale_record, throttled = await _get_reusable_canonical_record(file_unique_id)
+            if throttled:
+                return None, None, False
             if reusable_record:
                 schedule_touch_file_record(reusable_record, reused=True)
                 return reusable_record, None, True
@@ -381,7 +391,9 @@ async def get_or_create_canonical_file(
                 continue
 
             try:
-                reusable_record, stale_record = await _get_reusable_canonical_record(file_unique_id)
+                reusable_record, stale_record, throttled = await _get_reusable_canonical_record(file_unique_id)
+                if throttled:
+                    return None, None, False
                 if reusable_record:
                     schedule_touch_file_record(reusable_record, reused=True)
                     return reusable_record, None, True
