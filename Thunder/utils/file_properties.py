@@ -8,8 +8,10 @@ from collections.abc import Sequence
 from datetime import datetime as dt
 from typing import Any
 
+from pyrogram import raw, utils
 from pyrogram.client import Client
 from pyrogram.file_id import FileId
+from pyrogram.raw.core import TLObject
 from pyrogram.types import Message
 
 from Thunder.server.exceptions import FileNotFound
@@ -28,6 +30,24 @@ def as_messages(result: Message | Sequence[Message | None] | None) -> list[Messa
 
 def first_message(result: Message | Sequence[Message | None] | None) -> Message | None:
     return next(iter(as_messages(result)), None)
+
+
+async def fetch_message(client: Client, chat_id: int, message_id: int) -> Message | None:
+    """Fetch one message with sleep_threshold=0 so callers' flood budgets see every wait."""
+    peer = await client.resolve_peer(chat_id)
+    msg_id = raw.types.InputMessageID(id=message_id)
+    if isinstance(peer, raw.types.InputPeerChannel):
+        channel = raw.types.InputChannel(channel_id=peer.channel_id, access_hash=peer.access_hash)
+        rpc: TLObject = raw.functions.channels.GetMessages(channel=channel, id=[msg_id])
+    elif isinstance(peer, raw.base.InputChannel):
+        rpc = raw.functions.channels.GetMessages(channel=peer, id=[msg_id])
+    else:
+        rpc = raw.functions.messages.GetMessages(id=[msg_id])
+
+    # Client.get_messages passes sleep_threshold=-1, absorbing waits inside wzgram.
+    raw_result = await client.invoke(rpc, sleep_threshold=0)
+    messages = await utils.parse_messages(client, raw_result, replies=0)
+    return first_message(messages)
 
 
 def get_media(message: Message) -> Any | None:

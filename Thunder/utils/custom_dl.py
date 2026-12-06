@@ -21,8 +21,9 @@ from pyrogram.types import Message
 from Thunder.server.exceptions import FileNotFound, StreamRetryable, StreamThrottled
 from Thunder.utils.file_properties import (
     extension_from_media_name,
-    first_message,
+    fetch_message,
     get_media,
+    get_uniqid,
     optional_mime_from_media,
 )
 from Thunder.utils.flood_wait import (
@@ -71,7 +72,7 @@ class ByteStreamer:
         budget = budget or FloodBudget()
         while True:
             try:
-                message = first_message(await self.client.get_messages(self.chat_id, message_id))
+                message = await fetch_message(self.client, self.chat_id, message_id)
                 break
             except FLOOD_WAIT_ERRORS as e:
                 await _wait_for_flood(e, budget, "get_message")
@@ -105,6 +106,7 @@ class ByteStreamer:
             target = media_ref
             raw_id = getattr(target, "id", None)
         refresh_id = raw_id if isinstance(raw_id, int) and not isinstance(raw_id, bool) else None
+        expected_unique_id = get_uniqid(target)
 
         last_error: Exception | None = None
         started_stream = False
@@ -137,7 +139,12 @@ class ByteStreamer:
                 if refresh_id is not None and file_ref_retries < MAX_FILE_REF_RETRIES:
                     file_ref_retries += 1
                     logger.debug(f"{type(e).__name__}: refreshing message {refresh_id}")
-                    target = await self.get_message(refresh_id, budget)
+                    refreshed = await self.get_message(refresh_id, budget)
+                    if get_uniqid(refreshed) != expected_unique_id:
+                        raise FileNotFound(
+                            f"Media changed during stream for message {refresh_id}"
+                        ) from e
+                    target = refreshed
                     continue
                 raise StreamRetryable(2, "Telegram file reference kept expiring") from e
             except Exception as e:

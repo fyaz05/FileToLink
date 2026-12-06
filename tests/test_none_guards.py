@@ -857,3 +857,81 @@ async def test_canonical_drain_flushes_pending_touches_and_continues_on_error(mo
     assert touched == [("bad", False), ("good", True)]
     assert canonical_files._pending_touches == {}
     assert canonical_files._flush_task is None
+
+
+async def test_fetch_canonical_message_uses_raw_invoke_zero_sleep_and_retries_flood(monkeypatch):
+    from pyrogram import raw
+
+    from Thunder.utils import canonical_files, flood_wait
+
+    sleeps = []
+
+    async def fake_sleep(delay):
+        sleeps.append(delay)
+
+    class RawChannelClient:
+        me = None
+        is_bot = True
+        message_cache = {}
+
+        def __init__(self):
+            self.invoke_calls = []
+
+        async def resolve_peer(self, _chat_id):
+            return raw.types.InputPeerChannel(channel_id=1963752582, access_hash=1)
+
+        async def invoke(self, rpc, sleep_threshold=None):
+            self.invoke_calls.append((rpc, sleep_threshold))
+            if len(self.invoke_calls) == 1:
+                raise FloodPremiumWait(value=3)
+            return raw.types.messages.ChannelMessages(
+                pts=1,
+                count=1,
+                messages=[
+                    raw.types.Message(
+                        id=77,
+                        date=1700000000,
+                        peer_id=raw.types.PeerChannel(channel_id=1963752582),
+                        message="",
+                        entities=[],
+                        restriction_reason=[],
+                        media=raw.types.MessageMediaDocument(
+                            document=raw.types.Document(
+                                id=1,
+                                access_hash=2,
+                                file_reference=b"ref",
+                                date=1700000000,
+                                mime_type="application/octet-stream",
+                                size=10,
+                                dc_id=2,
+                                attributes=[],
+                            )
+                        ),
+                    )
+                ],
+                chats=[
+                    raw.types.Channel(
+                        id=1963752582,
+                        title="BIN",
+                        photo=raw.types.ChatPhotoEmpty(),
+                        date=1700000000,
+                        usernames=[],
+                        restriction_reason=[],
+                    )
+                ],
+                topics=[],
+                users=[],
+            )
+
+    client = RawChannelClient()
+    monkeypatch.setattr(canonical_files, "StreamBot", client)
+    monkeypatch.setattr(flood_wait.asyncio, "sleep", fake_sleep)
+
+    msg = await canonical_files._fetch_canonical_message({"canonical_message_id": 77})
+
+    assert msg is not None
+    assert msg.id == 77
+    assert sleeps == [3]
+    assert len(client.invoke_calls) == 2
+    assert all(isinstance(rpc, raw.functions.channels.GetMessages) and threshold == 0
+               for rpc, threshold in client.invoke_calls)

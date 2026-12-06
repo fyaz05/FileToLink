@@ -438,3 +438,88 @@ async def test_executor_decrements_queue_count_if_shutdown_happens_during_flood_
     await asyncio.wait_for(limiter.request_executor(), timeout=2.0)
 
     assert limiter.user_queue_counts == {}
+
+
+async def test_executor_does_not_replay_batch_when_final_status_edit_floods(limiter, monkeypatch):
+    """Regression: FloodPremiumWait on the post-delivery status edit re-ran process_batch."""
+    from types import SimpleNamespace
+    from typing import cast
+
+    from pyrogram.client import Client
+    from pyrogram.enums import ChatType, MessageMediaType
+    from pyrogram.types import Message
+
+    from Thunder.bot.plugins import stream
+    from Thunder.utils import flood_wait
+    from Thunder.utils.messages import MSG_PROCESSING_RESULT
+
+    sleeps = []
+
+    async def fake_sleep(delay):
+        sleeps.append(delay)
+
+    class BatchMessage:
+        id = 10
+        chat = SimpleNamespace(id=50, type=ChatType.PRIVATE, title=None)
+        from_user = SimpleNamespace(id=Var.OWNER_ID, first_name="Owner")
+
+        def __init__(self):
+            self.replies = []
+
+        async def reply_text(self, text=None, **_kwargs):
+            self.replies.append(text)
+            return self
+
+    class FlakyStatus:
+        id = 99
+
+        def __init__(self):
+            self.final_attempts = 0
+
+        async def edit_text(self, text, **_kwargs):
+            if text == MSG_PROCESSING_RESULT.format(processed=1, total=1, failed=0):
+                self.final_attempts += 1
+                raise FloodPremiumWait(value=2)
+
+    class BatchBot:
+        async def get_messages(self, _chat_id, batch_ids):
+            return [Message(id=mid, media=MessageMediaType.DOCUMENT) for mid in batch_ids]
+
+    async def fake_process_single(*_args, **_kwargs):
+        return {"online_link": "https://example.invalid/file"}
+
+    real_sleep = asyncio.sleep
+    monkeypatch.setattr(stream, "process_single", fake_process_single)
+    monkeypatch.setattr(flood_wait.asyncio, "sleep", fake_sleep)
+
+    msg = BatchMessage()
+    status = FlakyStatus()
+    done = asyncio.Event()
+
+    async def run_batch():
+        await stream.process_batch(
+            cast(Client, BatchBot()),
+            cast(Message, msg),
+            100,
+            1,
+            cast(Message, status),
+            False,
+        )
+        done.set()
+
+    await limiter.add_to_queue(run_batch, Var.OWNER_ID)
+    task = asyncio.create_task(limiter.request_executor())
+    try:
+        await asyncio.wait_for(done.wait(), timeout=2.0)
+        await real_sleep(0)
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    assert len(msg.replies) == 1
+    assert status.final_attempts == 2
+    assert sleeps == [2]
+    assert limiter.user_queue_counts == {}

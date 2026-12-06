@@ -2,8 +2,8 @@
 from typing import cast
 
 import pytest
+from pyrogram import raw
 from pyrogram.client import Client
-from pyrogram.enums import MessageMediaType
 from pyrogram.errors import (
     FileReferenceEmpty,
     FileReferenceExpired,
@@ -11,9 +11,10 @@ from pyrogram.errors import (
     FloodPremiumWait,
     FloodWait,
 )
-from pyrogram.types import Document, Message
+from pyrogram.file_id import FileId
+from pyrogram.types import Message
 
-from Thunder.server.exceptions import StreamRetryable, StreamThrottled
+from Thunder.server.exceptions import FileNotFound, StreamRetryable, StreamThrottled
 from Thunder.utils import flood_wait
 from Thunder.utils.custom_dl import ByteStreamer
 from Thunder.utils.flood_wait import FloodBudget
@@ -22,16 +23,55 @@ MB = 1024 * 1024
 FLOOD_SECONDS = 7
 
 
-def make_media_message(message_id: int = 42, file_ref: str = "ref-1") -> Message:
-    return Message(
+def make_raw_channel_messages(
+    message_id: int = 42,
+    file_ref: bytes = b"ref-1",
+    doc_id: int = 100,
+) -> raw.types.messages.ChannelMessages:
+    raw_msg = raw.types.Message(
         id=message_id,
-        media=MessageMediaType.DOCUMENT,
-        document=Document(file_id=file_ref, file_unique_id=f"uid-{message_id}"),
+        date=1700000000,
+        peer_id=raw.types.PeerChannel(channel_id=1963752582),
+        message="",
+        entities=[],
+        restriction_reason=[],
+        media=raw.types.MessageMediaDocument(
+            document=raw.types.Document(
+                id=doc_id,
+                access_hash=200,
+                file_reference=file_ref,
+                date=1700000000,
+                mime_type="application/octet-stream",
+                size=1024,
+                dc_id=2,
+                attributes=[raw.types.DocumentAttributeFilename(file_name="test.bin")],
+            )
+        ),
+    )
+    return raw.types.messages.ChannelMessages(
+        pts=1,
+        count=1,
+        messages=[raw_msg],
+        chats=[
+            raw.types.Channel(
+                id=1963752582,
+                title="BIN",
+                photo=raw.types.ChatPhotoEmpty(),
+                date=1700000000,
+                usernames=[],
+                restriction_reason=[],
+            )
+        ],
+        topics=[],
+        users=[],
     )
 
 
 class FloodingClient:
     """Yields labelled chunks; each index stands for one 1 MiB Telegram chunk."""
+
+    me = None
+    is_bot = True
 
     def __init__(
         self,
@@ -41,6 +81,7 @@ class FloodingClient:
         *,
         error_factory=None,
         fetch_errors=(),
+        fetch_doc_ids=(),
         stream_errors=(),
     ):
         self.total_chunks = total_chunks
@@ -48,22 +89,39 @@ class FloodingClient:
         self.flood_after_limit = flood_after_limit
         self.error_factory = error_factory or (lambda: FloodWait(value=FLOOD_SECONDS))
         self.fetch_errors = list(fetch_errors)
+        self.fetch_doc_ids = list(fetch_doc_ids)
         self.stream_errors = list(stream_errors)
         self.limit_flooded = False
         self.closed = False
         self.calls = []
+        self.invoke_calls = []
         self.get_message_calls = []
         self.stream_targets = []
         self.fetch_count = 0
+        self.message_cache = {}
 
-    async def get_messages(self, chat_id, message_id):
-        self.get_message_calls.append((chat_id, message_id))
+    async def resolve_peer(self, chat_id):
+        channel_id = abs(int(chat_id)) - 10**12 if int(chat_id) < -10**12 else abs(int(chat_id))
+        return raw.types.InputPeerChannel(channel_id=channel_id, access_hash=12345)
+
+    async def invoke(self, rpc, sleep_threshold=None):
+        self.invoke_calls.append((rpc, sleep_threshold))
+        msg_id = rpc.id[0].id
+        self.get_message_calls.append((rpc.channel.channel_id, msg_id))
         self.fetch_count += 1
         if self.fetch_errors:
             err = self.fetch_errors.pop(0)
             if err is not None:
                 raise err
-        return make_media_message(message_id, file_ref=f"ref-{self.fetch_count}")
+        doc_id = self.fetch_doc_ids.pop(0) if self.fetch_doc_ids else 100
+        return make_raw_channel_messages(
+            msg_id,
+            file_ref=f"ref-{self.fetch_count}".encode(),
+            doc_id=doc_id,
+        )
+
+    async def get_messages(self, *_args, **_kwargs):
+        raise AssertionError("ByteStreamer.get_message must call invoke(sleep_threshold=0), not get_messages()")
 
     async def stream_media(self, target, offset=0, limit=0):
         self.calls.append((offset, limit))
@@ -231,8 +289,8 @@ async def test_file_reference_error_refreshes_message_and_resumes(sleeps, ref_er
     assert got == ["chunk-0", "chunk-1", "chunk-2", "chunk-3"]
     assert len(client.get_message_calls) == 2
     assert client.calls == [(0, 0), (2, 0)]
-    assert client.stream_targets[0].document.file_id == "ref-1"
-    assert client.stream_targets[1].document.file_id == "ref-2"
+    assert FileId.decode(client.stream_targets[0].document.file_id).file_reference == b"ref-1"
+    assert FileId.decode(client.stream_targets[1].document.file_id).file_reference == b"ref-2"
 
 
 async def test_a_refresh_cannot_multiply_the_flood_budget(sleeps):
@@ -291,7 +349,7 @@ async def test_caller_resolved_message_shares_budget_and_refreshes_by_id(sleeps)
 
     assert len(client.get_message_calls) == 3, "initial fetch + retry + refresh via target.id"
     assert sleeps == [200]
-    assert client.stream_targets[1].document.file_id == "ref-3"
+    assert FileId.decode(client.stream_targets[1].document.file_id).file_reference == b"ref-3"
 
 
 async def test_file_reference_exhaustion_is_retryable_not_missing(sleeps):
@@ -310,18 +368,56 @@ async def test_file_reference_exhaustion_is_retryable_not_missing(sleeps):
     assert len(client.calls) == 3
 
 
+async def test_get_message_uses_raw_invoke_with_zero_sleep_threshold(sleeps):
+    """Regression: Client.get_messages passes sleep_threshold=-1, hiding waits from FloodBudget."""
+    client = FloodingClient(4, fetch_errors=[FloodWait(value=5)])
+
+    msg = await streamer_for(client).get_message(42)
+
+    assert msg.id == 42
+    assert sleeps == [5]
+    assert len(client.invoke_calls) == 2
+    for rpc, threshold in client.invoke_calls:
+        assert isinstance(rpc, raw.functions.channels.GetMessages)
+        assert isinstance(rpc.channel, raw.types.InputChannel)
+        assert threshold == 0
+
+
+@pytest.mark.parametrize(
+    ("fail_at", "expected_chunks"),
+    [
+        (0, []),
+        (2, ["chunk-0", "chunk-1"]),
+    ],
+    ids=["before-first-chunk", "mid-stream"],
+)
+async def test_file_reference_refresh_rejects_swapped_media(sleeps, fail_at, expected_chunks):
+    """Regression: a refreshed message with a different file_unique_id must not splice bytes."""
+    client = FloodingClient(
+        4,
+        fetch_doc_ids=[100, 200],
+        stream_errors=[(fail_at, FileReferenceExpired())],
+    )
+    got = []
+
+    async def drain():
+        async for chunk in streamer_for(client).stream_file(42):
+            got.append(chunk)
+
+    with pytest.raises(FileNotFound):
+        await drain()
+
+    assert got == expected_chunks
+    assert len(client.calls) == 1
+
+
 async def test_exhausted_budget_is_not_reported_as_a_missing_file(sleeps):
     """Regression: FileNotFound here would be served as a 404 for a file that exists."""
-    client = FloodingClient(4)
-    client.get_messages = _flooding_fetch
+    client = FloodingClient(4, fetch_errors=[FloodWait(value=400)])
 
     with pytest.raises(StreamThrottled):
         async for _ in streamer_for(client).stream_file(42):
             pass
-
-
-async def _flooding_fetch(chat_id, message_id):
-    raise FloodWait(value=400)
 
 
 async def test_closing_the_stream_early_closes_the_inner_one(sleeps):

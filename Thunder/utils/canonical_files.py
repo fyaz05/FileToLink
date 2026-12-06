@@ -13,7 +13,7 @@ from pyrogram.types import Message
 
 from Thunder.bot import StreamBot
 from Thunder.utils.database import db
-from Thunder.utils.file_properties import first_message, get_fname, get_media, get_uniqid, mime_from_media
+from Thunder.utils.file_properties import fetch_message, get_fname, get_media, get_uniqid, mime_from_media
 from Thunder.utils.flood_wait import with_flood_retry
 from Thunder.utils.logger import logger
 from Thunder.vars import Var
@@ -246,10 +246,9 @@ async def _fetch_canonical_message(record: dict[str, Any]) -> Message | None:
         return None
 
     try:
-        message = first_message(await with_flood_retry(lambda: StreamBot.get_messages(
-            chat_id=int(Var.BIN_CHANNEL),
-            message_ids=int(canonical_message_id)
-        )))
+        message = await with_flood_retry(
+            lambda: fetch_message(StreamBot, int(Var.BIN_CHANNEL), int(canonical_message_id))
+        )
     except Exception as e:
         logger.warning(
             f"Error fetching canonical message {canonical_message_id}: {e}",
