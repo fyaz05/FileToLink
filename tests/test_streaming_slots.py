@@ -15,6 +15,7 @@ from Thunder.bot import multi_clients, work_loads
 from Thunder.server import stream_routes as sr
 from Thunder.server.exceptions import FileNotFound, StreamRetryable, StreamThrottled
 from Thunder.utils.flood_wait import FloodBudget
+from Thunder.vars import Var
 
 FILE_SIZE = 64 * 1024
 CHUNK = 16 * 1024
@@ -380,6 +381,19 @@ async def test_content_disposition_has_ascii_and_utf8_filenames(server):
     assert "\r" not in header
     assert "\n" not in header
     assert '"clip"' not in header
+
+
+async def test_canonical_media_needs_no_bot_token(server, monkeypatch):
+    """Contract guard: TOKEN_* gates bot link generation, never media delivery."""
+    base, _ = server
+    monkeypatch.setattr(Var, "TOKEN_ENABLED", True, raising=False)
+    root = base.rsplit("/", 1)[0]
+    async with aiohttp.ClientSession() as session:
+        async with session.get(f"{root}/f/{'a' * 20}/video.mp4") as response:
+            assert response.status == 200
+            body = await response.read()
+    assert len(body) == FILE_SIZE
+    await wait_for_release()
 
 
 async def test_zero_byte_stream_before_headers_returns_500_with_cors(server):

@@ -238,12 +238,23 @@ doctor - [Admin] Re-check the configuration without restarting
 
 ### Token System
 
-Enable controlled access with tokens:
+`TOKEN_ENABLED` controls who may generate links through the bot. It does not
+protect the generated media URLs: anyone who has a link can stream or download
+the file (see [Media Link Access](#media-link-access)).
 
 1. Set `TOKEN_ENABLED=True` in your `config.env`.
 2. Users receive automatic tokens on first use.
 3. Admins can grant permanent authorization with `/authorize` to bypass tokens.
-4. Tokens include activation links for secure access.
+4. Tokens include activation links.
+
+### Media Link Access
+
+Media URLs (`/f/...` and `/watch/...`) have no authentication: possession of the
+URL is the only capability. `TOKEN_ENABLED`, `/authorize` and the URL shortener
+apply to link generation inside the bot, not to media delivery. Media responses
+are permanent (`Cache-Control: public, max-age=31536000`) and readable from any
+origin (`Access-Control-Allow-Origin: *`), so treat every link as a secret and
+share it only with the intended recipients.
 
 ### URL Shortening
 
@@ -572,6 +583,12 @@ sudo systemctl reload nginx
 ```
 
 Your reverse proxy now streams files securely behind Cloudflare!
+
+> **Caching note:** media URLs share a path and differ only by the
+> `?disposition=inline|attachment` query, which changes `Content-Disposition`.
+> Any CDN or proxy cache in front of the bot must key on the full URL including
+> the query string (Cloudflare does by default). If yours ignores query strings,
+> disable caching for media paths or configure the cache key.
 
 </details>
 
