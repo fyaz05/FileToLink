@@ -1,6 +1,7 @@
 """HTTP downloads, Range streaming, and player pages."""
 
 import gzip
+import hashlib
 import re
 import secrets
 import time
@@ -41,6 +42,11 @@ PATTERN_HASH_FIRST = re.compile(
 VALID_HASH_REGEX = re.compile(r'^[a-zA-Z0-9_-]+$')
 VALID_PUBLIC_HASH_REGEX = re.compile(rf'^[0-9a-f]{{{PUBLIC_HASH_LENGTH}}}$')
 VALID_DISPOSITIONS = {"inline", "attachment"}
+
+MEDIA_CACHE_CONTROL = "public, max-age=31536000"
+MEDIA_ALLOW_HEADERS = "Range, Content-Type, If-None-Match, If-Range, *"
+MEDIA_EXPOSE_HEADERS = (
+    "Content-Length, Content-Range, Content-Disposition, ETag, Accept-Ranges")
 
 CORS_HEADERS = {
     "Access-Control-Allow-Origin": "*",
@@ -220,41 +226,97 @@ def _resolve_filename(file_info: dict, mime_type: str) -> str:
     return f"file_{secrets.token_hex(4)}.{ext}"
 
 
+def _media_etag(unique_id: str, disposition: str) -> tuple[str, str]:
+    """Return the opaque ETag value and its quoted header form.
+
+    The content-scoped unique ID (not the message ID) keeps the validator
+    stable across routes and BIN re-copies; the disposition is part of the
+    selected representation because it changes Content-Disposition.
+    """
+    value = hashlib.sha256(f"{unique_id}:{disposition}".encode()).hexdigest()
+    return value, f'"{value}"'
+
+
+def _if_none_match_matches(request: web.Request, etag_value: str) -> bool:
+    """Weak comparison, as RFC 9110 §13.1.2 requires for If-None-Match."""
+    etags = request.if_none_match
+    if not etags:
+        return False
+    return any(tag.value == "*" or tag.value == etag_value for tag in etags)
+
+
+def _not_modified_response(etag: str) -> web.Response:
+    # No body and no representation headers: aiohttp keeps whatever is set
+    # explicitly on a 304, so do not reuse the media header dict.
+    return web.Response(
+        status=304,
+        headers={
+            "ETag": etag,
+            "Cache-Control": MEDIA_CACHE_CONTROL,
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Expose-Headers": MEDIA_EXPOSE_HEADERS,
+        },
+    )
+
+
+def build_content_disposition(disposition: str, filename: str) -> str:
+    """Emit both the ASCII fallback and the RFC 5987 UTF-8 form."""
+    ascii_name = filename.encode("ascii", "replace").decode("ascii")
+    ascii_name = "".join(
+        ch for ch in ascii_name if ch >= " " and ch != "\x7f")
+    ascii_name = ascii_name.replace("\\", "_").replace("/", "_").replace('"', "'").strip()
+    if not ascii_name:
+        ascii_name = "file"
+    return (f'{disposition}; filename="{ascii_name}"; '
+            f"filename*=UTF-8''{quote(filename, safe='')}")
+
+
 async def _serve_media_response(
     request: web.Request,
     *,
     file_info: dict,
     streamer: ByteStreamer,
     media_ref: int | Message,
+    unique_id: str,
     budget: FloodBudget | None = None,
 ):
     file_size = int(file_info.get('file_size', 0) or 0)
     if file_size <= 0:
         raise FileNotFound("File size is reported as zero or unavailable.")
 
+    mime_type = file_info.get('mime_type') or 'application/octet-stream'
+    filename = _resolve_filename(file_info, mime_type)
+    disposition = get_content_disposition(request.query)
+    etag_value, etag = _media_etag(unique_id, disposition)
+
+    # If-None-Match is evaluated before Range (RFC 9110 §13.2.2), so a
+    # matching validator wins even over a malformed or unsatisfiable Range.
+    if _if_none_match_matches(request, etag_value):
+        return _not_modified_response(etag)
+
     # Range handling is GET-only (RFC 9110 §14.2): HEAD always describes the
     # full representation and never carries Content-Range.
     range_header = "" if request.method == "HEAD" else request.headers.get("Range", "")
+    if range_header:
+        if_range = request.headers.get("If-Range")
+        # Strong comparison only; a weak or date-form If-Range never matches.
+        if if_range is not None and if_range.strip() != etag:
+            range_header = ""
     selection = parse_range_header(range_header, file_size)
     start, end = selection.start, selection.end
     content_length = end - start + 1
 
-    mime_type = file_info.get('mime_type') or 'application/octet-stream'
-    filename = _resolve_filename(file_info, mime_type)
-    disposition = get_content_disposition(request.query)
-
     headers = {
         "Content-Type": mime_type,
         "Content-Length": str(content_length),
-        "Content-Disposition": (
-            f"{disposition}; filename*=UTF-8''{quote(filename, safe='')}"),
+        "Content-Disposition": build_content_disposition(disposition, filename),
         "Accept-Ranges": "bytes",
-        "Cache-Control": "public, max-age=31536000",
+        "Cache-Control": MEDIA_CACHE_CONTROL,
+        "ETag": etag,
         "Connection": "keep-alive",
         "Access-Control-Allow-Origin": "*",
-        "Access-Control-Allow-Headers": "Range, Content-Type, *",
-        "Access-Control-Expose-Headers": (
-            "Content-Length, Content-Range, Content-Disposition"),
+        "Access-Control-Allow-Headers": MEDIA_ALLOW_HEADERS,
+        "Access-Control-Expose-Headers": MEDIA_EXPOSE_HEADERS,
         "X-Content-Type-Options": "nosniff"
     }
 
@@ -589,7 +651,7 @@ async def canonical_media_delivery(request: web.Request):
     try:
         secure_hash = validate_public_hash(request.match_info["secure_hash"])
         file_record = await _load_canonical_record(secure_hash)
-        _resolve_unique_id(file_record)
+        unique_id = _resolve_unique_id(file_record)
         media_ref = int(file_record["canonical_message_id"])
     except (InvalidHash, FileNotFound) as e:
         logger.debug(f"Canonical client error: {type(e).__name__} - {e}", exc_info=True)
@@ -603,6 +665,12 @@ async def canonical_media_delivery(request: web.Request):
             text=f"An unexpected server error occurred: {error_id}",
             headers=CORS_HEADERS) from e
 
+    disposition = get_content_disposition(request.query)
+    etag_value, etag = _media_etag(unique_id, disposition)
+    # Revalidation must not depend on stream capacity.
+    if _if_none_match_matches(request, etag_value):
+        return _not_modified_response(etag)
+
     record = file_record
     return await _deliver_media(
         request,
@@ -612,6 +680,7 @@ async def canonical_media_delivery(request: web.Request):
             file_info=record,
             streamer=streamer,
             media_ref=media_ref,
+            unique_id=unique_id,
         ),
     )
 
@@ -631,6 +700,7 @@ async def media_delivery(request: web.Request):
             file_info=file_info,
             streamer=streamer,
             media_ref=target,
+            unique_id=unique_id,
             budget=budget,
         )
 
