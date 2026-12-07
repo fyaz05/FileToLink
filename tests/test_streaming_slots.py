@@ -301,6 +301,7 @@ async def test_canonical_lookup_outage_returns_503(server, path, monkeypatch):
             assert response.status == 503
             assert response.headers["Retry-After"] == str(sr.OVERLOAD_RETRY_AFTER_SECONDS)
             assert response.headers["Access-Control-Allow-Origin"] == "*"
+            assert "Retry-After" in response.headers["Access-Control-Expose-Headers"]
             assert "secret" not in body
     assert any("PyMongoError" in msg for msg, _ in logged)
     assert all("secret" not in msg for msg, _ in logged)
@@ -352,6 +353,7 @@ async def test_conditional_get_returns_304_without_opening_a_stream(server):
         async with session.get(canonical, headers={"If-None-Match": etag}) as response:
             assert response.status == 304
             assert response.headers["ETag"] == etag
+            assert "ETag" in response.headers["Access-Control-Expose-Headers"]
             assert "Content-Range" not in response.headers
             assert "Content-Disposition" not in response.headers
             assert "Content-Type" not in response.headers
@@ -510,6 +512,16 @@ async def test_content_disposition_has_ascii_and_utf8_filenames(server):
     assert "\r" not in header
     assert "\n" not in header
     assert '"clip"' not in header
+
+
+async def test_options_advertises_conditional_headers(server):
+    base, _ = server
+    async with aiohttp.ClientSession() as session:
+        async with session.options(base) as response:
+            assert response.status == 200
+            allowed = response.headers["Access-Control-Allow-Headers"]
+            assert "If-None-Match" in allowed
+            assert "If-Range" in allowed
 
 
 async def test_canonical_media_needs_no_bot_token(server, monkeypatch):
