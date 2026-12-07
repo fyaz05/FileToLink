@@ -29,6 +29,7 @@
   - [Commands Reference](#commands-reference)
 - [Advanced Feature Setup](#advanced-feature-setup)
   - [Token System](#token-system)
+  - [Media Link Access](#media-link-access)
   - [URL Shortening](#url-shortening)
   - [Rate Limiting System](#rate-limiting-system)
   - [Network Speed Testing](#network-speed-testing)

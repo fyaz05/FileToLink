@@ -91,8 +91,9 @@ class TestParseRangeHeader:
             parse_range_header("bytes=2000-3000", 1000)
 
     def test_rejects_start_at_end_of_file(self):
-        with pytest.raises(web.HTTPRequestRangeNotSatisfiable):
+        with pytest.raises(web.HTTPRequestRangeNotSatisfiable) as exc:
             parse_range_header("bytes=5-", 5)
+        assert exc.value.headers["Content-Range"] == "bytes */5"
 
     def test_rejects_reversed_range(self):
         with pytest.raises(web.HTTPRequestRangeNotSatisfiable):

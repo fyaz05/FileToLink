@@ -46,6 +46,7 @@ class FakeStreamer:
             "file_size": FILE_SIZE,
             "mime_type": "application/octet-stream",
             "file_unique_id": "abcdef123456",
+            "file_name": "video.mp4",
         }
 
     async def stream_file(self, media_ref, offset=0, limit=0, budget=None):
@@ -182,10 +183,14 @@ async def test_range_end_is_clamped_to_file_size(server):
     await wait_for_release()
 
 
-async def test_head_ignores_range(server):
+@pytest.mark.parametrize(
+    "range_value",
+    ["bytes=0-99", "bytes=abc-def", "items=0-1", "bytes=0-1,3-4"],
+)
+async def test_head_ignores_range(server, range_value):
     base, _ = server
     async with aiohttp.ClientSession() as session:
-        async with session.head(base, headers={"Range": "bytes=0-99"}) as response:
+        async with session.head(base, headers={"Range": range_value}) as response:
             assert response.status == 200
             assert response.headers["Content-Length"] == str(FILE_SIZE)
             assert "Content-Range" not in response.headers
@@ -328,6 +333,18 @@ async def test_conditional_get_returns_304_without_opening_a_stream(server):
         async with session.head(canonical, headers={"If-None-Match": etag}) as response:
             assert response.status == 304
 
+        # If-None-Match uses weak comparison and * matches any representation.
+        async with session.get(canonical, headers={"If-None-Match": f"W/{etag}"}) as response:
+            assert response.status == 304
+        async with session.get(canonical, headers={"If-None-Match": "*"}) as response:
+            assert response.status == 304
+
+        # Conditional evaluation precedes Range: no 400 for a malformed Range.
+        async with session.get(
+            canonical, headers={"If-None-Match": etag, "Range": "bytes=abc-def"}
+        ) as response:
+            assert response.status == 304
+
     assert holder["streamer"].stream_calls == []
     assert work_loads[0] == 0
 
@@ -364,6 +381,36 @@ async def test_if_range_controls_range_processing(server):
             body = await response.read()
             assert response.status == 200
             assert len(body) == FILE_SIZE
+
+
+async def test_head_with_range_matches_plain_head_headers(server):
+    base, _ = server
+    ignored = {"Date", "Server", "Connection"}
+    async with aiohttp.ClientSession() as session:
+        async with session.head(base) as plain:
+            assert plain.status == 200
+            plain_headers = {k: v for k, v in plain.headers.items() if k not in ignored}
+        async with session.head(base, headers={"Range": "bytes=0-99"}) as ranged:
+            assert ranged.status == 200
+            assert "Content-Range" not in ranged.headers
+            ranged_headers = {k: v for k, v in ranged.headers.items() if k not in ignored}
+    assert ranged_headers == plain_headers
+    await wait_for_release()
+
+
+async def test_etag_is_stable_across_canonical_and_legacy_routes(server):
+    base, _ = server
+    root = base.rsplit("/", 1)[0]
+    canonical = f"{root}/f/{'a' * 20}/video.mp4"
+    async with aiohttp.ClientSession() as session:
+        async with session.get(base) as response:
+            legacy_etag = response.headers["ETag"]
+            await response.read()
+        async with session.get(canonical) as response:
+            canonical_etag = response.headers["ETag"]
+            await response.read()
+    assert legacy_etag == canonical_etag
+    await wait_for_release()
 
 
 async def test_content_disposition_has_ascii_and_utf8_filenames(server):

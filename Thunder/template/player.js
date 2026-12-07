@@ -152,11 +152,15 @@
     else customElements.whenDefined("movi-player").then(() => setTimeout(addTrackButtons, 0));
 
     // A blocked CDN or a failed integrity check never upgrades the element;
-    // reveal the download fallback instead of leaving an empty screen.
+    // reveal the download fallback instead of leaving an empty screen. A slow
+    // load that eventually succeeds hides it again.
     const fallbackTimer = setTimeout(() => {
       if (playerFallback) playerFallback.hidden = false;
-    }, 5000);
-    customElements.whenDefined("movi-player").then(() => clearTimeout(fallbackTimer));
+    }, 8000);
+    customElements.whenDefined("movi-player").then(() => {
+      clearTimeout(fallbackTimer);
+      if (playerFallback) playerFallback.hidden = true;
+    });
   }
 
   // ── External players ─────────────────────────────────────────────────────

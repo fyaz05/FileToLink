@@ -51,8 +51,8 @@ MEDIA_EXPOSE_HEADERS = (
 CORS_HEADERS = {
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
-    "Access-Control-Allow-Headers": "Range, Content-Type, *",
-    "Access-Control-Expose-Headers": "Content-Length, Content-Range, Content-Disposition",
+    "Access-Control-Allow-Headers": MEDIA_ALLOW_HEADERS,
+    "Access-Control-Expose-Headers": MEDIA_EXPOSE_HEADERS,
 }
 
 streamers = {}
