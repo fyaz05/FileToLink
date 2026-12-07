@@ -36,7 +36,6 @@ SECURE_HASH_LENGTH = 6
 MAX_CONCURRENT_PER_CLIENT = 8
 OVERLOAD_RETRY_AFTER_SECONDS = 2
 RANGE_SPEC_REGEX = re.compile(r"^(?P<start>[0-9]*)-(?P<end>[0-9]*)$")
-MAX_RANGE_DIGITS = 19
 PATTERN_HASH_FIRST = re.compile(
     rf"^([a-zA-Z0-9_-]{{{SECURE_HASH_LENGTH}}})(\d+)(?:/.*)?$")
 VALID_HASH_REGEX = re.compile(r'^[a-zA-Z0-9_-]+$')
@@ -44,7 +43,7 @@ VALID_PUBLIC_HASH_REGEX = re.compile(rf'^[0-9a-f]{{{PUBLIC_HASH_LENGTH}}}$')
 VALID_DISPOSITIONS = {"inline", "attachment"}
 
 MEDIA_CACHE_CONTROL = "public, max-age=31536000"
-MEDIA_ALLOW_HEADERS = "Range, Content-Type, If-None-Match, If-Range, *"
+MEDIA_ALLOW_HEADERS = "Range, Content-Type, If-None-Match, If-Range"
 MEDIA_EXPOSE_HEADERS = (
     "Content-Length, Content-Range, Content-Disposition, ETag, Accept-Ranges")
 
@@ -97,27 +96,29 @@ async def _load_canonical_record(secure_hash: str) -> dict:
     except PyMongoError as e:
         # pymongo messages can embed URI credentials; log the type only.
         logger.error(f"Canonical lookup failed for {secure_hash}: {type(e).__name__}")
-        raise web.HTTPServiceUnavailable(
-            text="File index is temporarily unavailable. Please retry shortly.",
-            headers={**CORS_HEADERS, "Retry-After": str(OVERLOAD_RETRY_AFTER_SECONDS)},
-        ) from e
+        raise _unavailable(
+            "File index is temporarily unavailable. Please retry shortly.") from e
     if not record:
         raise FileNotFound("Canonical file not found")
     return record
+
+
+def _unavailable(
+    text: str,
+    retry_after: int | float = OVERLOAD_RETRY_AFTER_SECONDS,
+) -> web.HTTPServiceUnavailable:
+    return web.HTTPServiceUnavailable(
+        text=text,
+        headers={**CORS_HEADERS, "Retry-After": str(max(1, round(retry_after)))},
+    )
 
 
 def select_optimal_client() -> tuple[int, ByteStreamer]:
     if not work_loads:
         # Transient, like the saturated case below: a 500 implies a broken
         # origin when the right answer is to retry.
-        raise web.HTTPServiceUnavailable(
-            text=("No available clients to handle the request. "
-                  "Please try again later."),
-            headers={
-                **CORS_HEADERS,
-                "Retry-After": str(OVERLOAD_RETRY_AFTER_SECONDS),
-            },
-        )
+        raise _unavailable(
+            "No available clients to handle the request. Please try again later.")
 
     available_clients = [
         (cid, load) for cid, load in work_loads.items()
@@ -126,15 +127,9 @@ def select_optimal_client() -> tuple[int, ByteStreamer]:
     if not available_clients:
         loads = list(work_loads.values())
         load_range = f"~{min(loads)}–{max(loads)}" if min(loads) != max(loads) else f"~{min(loads)}"
-        raise web.HTTPServiceUnavailable(
-            text=(
-                "All Telegram clients are currently at capacity "
-                f"({load_range} active streams). Please retry shortly."
-            ),
-            headers={
-                **CORS_HEADERS,
-                "Retry-After": str(OVERLOAD_RETRY_AFTER_SECONDS),
-            },
+        raise _unavailable(
+            "All Telegram clients are currently at capacity "
+            f"({load_range} active streams). Please retry shortly."
         )
 
     client_id = min(available_clients, key=lambda x: x[1])[0]
@@ -160,12 +155,7 @@ def _unsatisfiable_range(file_size: int) -> web.HTTPRequestRangeNotSatisfiable:
 
 
 def parse_range_header(range_header: str, file_size: int) -> RangeSelection:
-    """Resolve a Range header against file_size.
-
-    Unknown units, multi-range sets and positions too long to parse are
-    ignored (200 full body). A syntactically broken bytes= spec is rejected.
-    An end past the file size is clamped (RFC 9110 §14.1.2).
-    """
+    """Resolve Range; end is clamped, unknown units/multi-ranges/oversized numbers are ignored."""
     full = RangeSelection(0, file_size - 1, False)
     if not range_header:
         return full
@@ -183,29 +173,28 @@ def parse_range_header(range_header: str, file_size: int) -> RangeSelection:
     if not start_str and not end_str:
         raise web.HTTPBadRequest(text=f"Invalid range header: {range_header}", headers=CORS_HEADERS)
 
-    # CPython caps decimal int() at 4300 digits; oversized positions are
-    # treated as unparseable instead of failing the request with a 500.
-    if len(start_str) > MAX_RANGE_DIGITS or len(end_str) > MAX_RANGE_DIGITS:
-        return full
-
     if start_str:
-        start = int(start_str)
-        end = min(int(end_str), file_size - 1) if end_str else file_size - 1
+        try:
+            start = int(start_str)
+            end = min(int(end_str), file_size - 1) if end_str else file_size - 1
+        except ValueError:
+            # CPython caps decimal int() at 4300 digits; ignore rather than 500.
+            return full
         if start >= file_size or start > end:
             raise _unsatisfiable_range(file_size)
         return RangeSelection(start, end, True)
 
-    suffix_len = int(end_str)
+    try:
+        suffix_len = int(end_str)
+    except ValueError:
+        return full
     if suffix_len <= 0:
         raise _unsatisfiable_range(file_size)
     return RangeSelection(max(file_size - suffix_len, 0), file_size - 1, True)
 
 
 def _retryable(e: StreamRetryable, text: str) -> web.HTTPServiceUnavailable:
-    return web.HTTPServiceUnavailable(
-        text=text,
-        headers={**CORS_HEADERS, "Retry-After": str(max(1, round(e.retry_after)))},
-    )
+    return _unavailable(text, e.retry_after)
 
 
 def _resolve_unique_id(file_info: dict) -> str:
@@ -549,7 +538,7 @@ async def canonical_media_preview(request: web.Request):
             content_type='text/html',
             headers={
                 "Access-Control-Allow-Origin": "*",
-                "Access-Control-Allow-Headers": "Range, Content-Type, *",
+                "Access-Control-Allow-Headers": MEDIA_ALLOW_HEADERS,
                 "X-Content-Type-Options": "nosniff",
             }
         )
@@ -580,7 +569,7 @@ async def media_preview(request: web.Request):
             content_type='text/html',
             headers={
                 "Access-Control-Allow-Origin": "*",
-                "Access-Control-Allow-Headers": "Range, Content-Type, *",
+                "Access-Control-Allow-Headers": MEDIA_ALLOW_HEADERS,
                 "X-Content-Type-Options": "nosniff",
             }
         )
@@ -664,12 +653,6 @@ async def canonical_media_delivery(request: web.Request):
         raise web.HTTPInternalServerError(
             text=f"An unexpected server error occurred: {error_id}",
             headers=CORS_HEADERS) from e
-
-    disposition = get_content_disposition(request.query)
-    etag_value, etag = _media_etag(unique_id, disposition)
-    # Revalidation must not depend on stream capacity.
-    if _if_none_match_matches(request, etag_value):
-        return _not_modified_response(etag)
 
     record = file_record
     return await _deliver_media(

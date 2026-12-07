@@ -192,12 +192,17 @@ async def test_player_cdn_is_pinned():
     assert "moviplayer.com/dist" not in page
 
 
+MOVI_SRI = "sha384-MiadXwbnxmwu8zgutuLZHSnaqFF26QjXlnmi3y5MvCedBkHThmEs5+F+ZeRx9m+y"
+
+
 async def test_player_cdn_is_integrity_pinned():
     page = await render_template.render_media_page("clip.mp4", URL_WITH_AMPERSAND, mime_type="video/mp4")
 
     # A tampered or corrupted CDN asset must fail closed instead of executing.
-    assert 'integrity="sha384-' in page
+    # Recompute this pin together with the movi-player version.
+    assert f'integrity="{MOVI_SRI}"' in page
     assert 'crossorigin="anonymous"' in page
+    assert 'id="moviPlayerScript"' in page
 
 
 async def test_video_page_has_a_download_fallback_when_the_player_fails_to_load():
@@ -208,6 +213,8 @@ async def test_video_page_has_a_download_fallback_when_the_player_fails_to_load(
     assert match, "player fallback missing"
     fallback = match.group(0)
     assert "hidden" in fallback
+    assert 'role="status"' in fallback
+    assert 'aria-live="polite"' in fallback
     assert "Inline playback could not load" in fallback
     assert "https://example.invalid/f/abc123/clip.mp4" in html.unescape(fallback)
 

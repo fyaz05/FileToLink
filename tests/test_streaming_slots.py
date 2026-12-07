@@ -288,8 +288,10 @@ async def test_canonical_route_behaviours_and_errors(server):
 
 
 @pytest.mark.parametrize("path", ["/f/{hash}/video.mp4", "/watch/f/{hash}/video.mp4"])
-async def test_canonical_lookup_outage_returns_503(server, path):
+async def test_canonical_lookup_outage_returns_503(server, path, monkeypatch):
     base, holder = server
+    logged = []
+    monkeypatch.setattr(sr.logger, "error", lambda msg, *a, **kw: logged.append(msg))
     holder["lookup_error"] = PyMongoError("mongodb://user:secret@host")
     root = base.rsplit("/", 1)[0]
     async with aiohttp.ClientSession() as session:
@@ -299,6 +301,8 @@ async def test_canonical_lookup_outage_returns_503(server, path):
             assert response.headers["Retry-After"] == str(sr.OVERLOAD_RETRY_AFTER_SECONDS)
             assert response.headers["Access-Control-Allow-Origin"] == "*"
             assert "secret" not in body
+    assert any("PyMongoError" in msg for msg in logged)
+    assert all("secret" not in msg for msg in logged)
     assert work_loads[0] == 0
 
 
@@ -346,7 +350,29 @@ async def test_conditional_get_returns_304_without_opening_a_stream(server):
             assert response.status == 304
 
     assert holder["streamer"].stream_calls == []
+    await wait_for_release()
     assert work_loads[0] == 0
+
+
+async def test_conditional_get_respects_capacity(server):
+    """A 304 is only valid when the unconditioned response would be 2xx."""
+    base, _ = server
+    root = base.rsplit("/", 1)[0]
+    canonical = f"{root}/f/{'a' * 20}/video.mp4"
+    async with aiohttp.ClientSession() as session:
+        async with session.get(canonical) as response:
+            etag = response.headers["ETag"]
+            await response.read()
+    await wait_for_release()
+
+    work_loads[0] = sr.MAX_CONCURRENT_PER_CLIENT
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(canonical, headers={"If-None-Match": etag}) as response:
+                assert response.status == 503
+                await response.read()
+    finally:
+        work_loads[0] = 0
 
 
 async def test_if_range_controls_range_processing(server):

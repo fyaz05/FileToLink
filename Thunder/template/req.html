@@ -27,7 +27,7 @@
     <!-- Pinned deliberately: this is the primary playback path, so an upstream
          release must never reach users unreviewed. The SRI hash must be
          recomputed from the exact bytes of the pinned file when it changes. -->
-    <script type="module"
+    <script type="module" id="moviPlayerScript"
             src="https://cdn.jsdelivr.net/npm/movi-player@0.4.1/dist/element.js"
             integrity="sha384-MiadXwbnxmwu8zgutuLZHSnaqFF26QjXlnmi3y5MvCedBkHThmEs5+F+ZeRx9m+y"
             crossorigin="anonymous"></script>
@@ -79,7 +79,7 @@
                 <movi-player id="player" src="{{ stream_url }}" title="{{ file_name }}"
                              controls playsinline fallback="native"
                              theme="dark" themecolor="#ff5533"></movi-player>
-                <div class="player-fallback" id="playerFallback" hidden>
+                <div class="player-fallback" id="playerFallback" role="status" aria-live="polite" hidden>
                     <p>Inline playback could not load. You can still download the file.</p>
                     <a class="cmd-btn primary" href="{{ download_url }}" download="{{ file_name }}">Download</a>
                 </div>

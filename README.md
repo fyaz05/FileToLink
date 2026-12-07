@@ -250,12 +250,13 @@ the file (see [Media Link Access](#media-link-access)).
 
 ### Media Link Access
 
-Media URLs (`/f/...` and `/watch/...`) have no authentication: possession of the
-URL is the only capability. `TOKEN_ENABLED`, `/authorize` and the URL shortener
-apply to link generation inside the bot, not to media delivery. Media responses
-are permanent (`Cache-Control: public, max-age=31536000`) and readable from any
-origin (`Access-Control-Allow-Origin: *`), so treat every link as a secret and
-share it only with the intended recipients.
+Media URLs (`/f/...`, `/watch/...`, and the legacy `/<hash><message-id>/...`
+form) have no authentication: possession of the URL is the only capability.
+`TOKEN_ENABLED`, `/authorize` and the URL shortener apply to link generation
+inside the bot, not to media delivery. Media responses are permanent
+(`Cache-Control: public, max-age=31536000`) and readable from any origin
+(`Access-Control-Allow-Origin: *`), so treat every link as a secret and share
+it only with the intended recipients.
 
 ### URL Shortening
 

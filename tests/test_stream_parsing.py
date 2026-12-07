@@ -112,6 +112,10 @@ class TestParseRangeHeader:
     def test_oversized_numbers_are_ignored(self):
         assert parse_range_header(f"bytes={'9' * 5000}-", 1000) == (0, 999, False)
 
+    def test_twenty_digit_start_still_gets_range_semantics(self):
+        with pytest.raises(web.HTTPRequestRangeNotSatisfiable):
+            parse_range_header(f"bytes={'9' * 20}-", 1000)
+
     def test_rejects_malformed_spec(self):
         with pytest.raises(web.HTTPBadRequest):
             parse_range_header("bytes=abc-def", 1000)

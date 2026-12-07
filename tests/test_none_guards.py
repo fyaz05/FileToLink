@@ -1158,7 +1158,9 @@ async def test_database_lookup_error_log_omits_the_exception_message(monkeypatch
 
     with pytest.raises(ServerSelectionTimeoutError):
         await database.db.get_file_by_hash("a" * 20)
+    assert logged == [], "the caller owns the log when the error is re-raised"
 
+    assert await database.db.get_file_by_hash("a" * 20, raise_on_error=False) is None
     assert len(logged) == 1
     message, kwargs = logged[0]
     assert "secret" not in message

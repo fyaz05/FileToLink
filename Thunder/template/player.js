@@ -90,13 +90,24 @@
   themeToggle?.addEventListener("click", toggleTheme);
 
   // ── Playback failures ────────────────────────────────────────────────────
+  const PLAYER_FALLBACK_DELAY_MS = 8000;
+  let playbackFailed = false;
+  const revealFallback = () => {
+    if (playerFallback) playerFallback.hidden = false;
+  };
+
   // fallback="native" keeps a working surface, so this is a notice.
   player?.addEventListener("nativefallback", () => {
     showToast("This browser handles the file natively; some tracks may be unavailable.");
   });
   player?.addEventListener("error", () => {
+    playbackFailed = true;
+    revealFallback();
     showToast("Playback failed. Try an external player below.", "error");
   });
+
+  // A failed CDN fetch or integrity check never defines the element.
+  document.getElementById("moviPlayerScript")?.addEventListener("error", revealFallback);
 
   // ── Track buttons ────────────────────────────────────────────────────────
   /**
@@ -148,19 +159,15 @@
 
   // The player builds its chrome once the source is known, so wait for it.
   if (player) {
-    if (customElements.get("movi-player")) addTrackButtons();
-    else customElements.whenDefined("movi-player").then(() => setTimeout(addTrackButtons, 0));
-
-    // A blocked CDN or a failed integrity check never upgrades the element;
-    // reveal the download fallback instead of leaving an empty screen. A slow
-    // load that eventually succeeds hides it again.
-    const fallbackTimer = setTimeout(() => {
-      if (playerFallback) playerFallback.hidden = false;
-    }, 8000);
-    customElements.whenDefined("movi-player").then(() => {
+    const fallbackTimer = setTimeout(revealFallback, PLAYER_FALLBACK_DELAY_MS);
+    const onPlayerReady = () => {
       clearTimeout(fallbackTimer);
-      if (playerFallback) playerFallback.hidden = true;
-    });
+      // Keep the fallback visible if playback already failed after loading.
+      if (!playbackFailed && playerFallback) playerFallback.hidden = true;
+      addTrackButtons();
+    };
+    if (customElements.get("movi-player")) onPlayerReady();
+    else customElements.whenDefined("movi-player").then(() => setTimeout(onPlayerReady, 0));
   }
 
   // ── External players ─────────────────────────────────────────────────────
