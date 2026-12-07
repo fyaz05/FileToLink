@@ -192,6 +192,34 @@ async def test_player_cdn_is_pinned():
     assert "moviplayer.com/dist" not in page
 
 
+async def test_player_cdn_is_integrity_pinned():
+    page = await render_template.render_media_page("clip.mp4", URL_WITH_AMPERSAND, mime_type="video/mp4")
+
+    # A tampered or corrupted CDN asset must fail closed instead of executing.
+    assert 'integrity="sha384-' in page
+    assert 'crossorigin="anonymous"' in page
+
+
+async def test_video_page_has_a_download_fallback_when_the_player_fails_to_load():
+    page = await render_template.render_media_page("clip.mp4", URL_WITH_AMPERSAND, mime_type="video/mp4")
+
+    match = re.search(
+        r'<div class="player-fallback" id="playerFallback"[^>]*>.*?</div>', page, re.DOTALL)
+    assert match, "player fallback missing"
+    fallback = match.group(0)
+    assert "hidden" in fallback
+    assert "Inline playback could not load" in fallback
+    assert "https://example.invalid/f/abc123/clip.mp4" in html.unescape(fallback)
+
+
+async def test_html_autoescaping_covers_markup_contexts():
+    page = await render_template.render_media_page(
+        "<script>alert(1)</script>.mp4", URL_WITH_AMPERSAND, mime_type="video/mp4")
+
+    assert "<script>alert(1)</script>" not in page
+    assert "&lt;script&gt;" in page
+
+
 async def test_assets_are_served_locally_not_from_the_cdn():
     page = await render_template.render_media_page("clip.mp4", URL_WITH_AMPERSAND, mime_type="video/mp4")
 

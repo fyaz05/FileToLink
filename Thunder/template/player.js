@@ -14,6 +14,7 @@
   const TOAST_VISIBLE_MS = 2000;
 
   const player = document.getElementById("player");
+  const playerFallback = document.getElementById("playerFallback");
   const copyBtn = document.getElementById("copyBtn");
   const downloadBtn = document.getElementById("downloadBtn");
   const playersToggle = document.getElementById("playersToggle");
@@ -149,6 +150,13 @@
   if (player) {
     if (customElements.get("movi-player")) addTrackButtons();
     else customElements.whenDefined("movi-player").then(() => setTimeout(addTrackButtons, 0));
+
+    // A blocked CDN or a failed integrity check never upgrades the element;
+    // reveal the download fallback instead of leaving an empty screen.
+    const fallbackTimer = setTimeout(() => {
+      if (playerFallback) playerFallback.hidden = false;
+    }, 5000);
+    customElements.whenDefined("movi-player").then(() => clearTimeout(fallbackTimer));
   }
 
   // ── External players ─────────────────────────────────────────────────────
