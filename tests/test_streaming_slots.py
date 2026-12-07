@@ -164,6 +164,50 @@ async def test_range_request_releases_slot(server):
     assert work_loads[0] == 0
 
 
+async def test_range_end_is_clamped_to_file_size(server):
+    base, _ = server
+    async with aiohttp.ClientSession() as session:
+        async with session.get(
+            base, headers={"Range": f"bytes=0-{FILE_SIZE + 100}"}
+        ) as response:
+            body = await response.read()
+            assert response.status == 206
+            assert response.headers["Content-Range"] == f"bytes 0-{FILE_SIZE - 1}/{FILE_SIZE}"
+    assert len(body) == FILE_SIZE
+    await wait_for_release()
+
+
+async def test_head_ignores_range(server):
+    base, _ = server
+    async with aiohttp.ClientSession() as session:
+        async with session.head(base, headers={"Range": "bytes=0-99"}) as response:
+            assert response.status == 200
+            assert response.headers["Content-Length"] == str(FILE_SIZE)
+            assert "Content-Range" not in response.headers
+            await response.read()
+    await wait_for_release()
+
+
+async def test_multi_range_is_ignored(server):
+    base, _ = server
+    async with aiohttp.ClientSession() as session:
+        async with session.get(base, headers={"Range": "bytes=0-1,3-4"}) as response:
+            body = await response.read()
+            assert response.status == 200
+            assert "Content-Range" not in response.headers
+    assert len(body) == FILE_SIZE
+    await wait_for_release()
+
+
+async def test_malformed_range_is_rejected(server):
+    base, _ = server
+    async with aiohttp.ClientSession() as session:
+        async with session.get(base, headers={"Range": "bytes=abc-def"}) as response:
+            assert response.status == 400
+            await response.read()
+    await wait_for_release()
+
+
 @pytest.mark.parametrize(
     ("mode", "expected_retry_after"),
     [

@@ -66,24 +66,58 @@ class TestValidatePublicHash:
 
 class TestParseRangeHeader:
     def test_no_range_returns_whole_file(self):
-        assert parse_range_header("", 1000) == (0, 999)
+        assert parse_range_header("", 1000) == (0, 999, False)
 
     def test_explicit_range(self):
-        assert parse_range_header("bytes=100-199", 1000) == (100, 199)
+        assert parse_range_header("bytes=100-199", 1000) == (100, 199, True)
 
     def test_open_ended_range(self):
-        assert parse_range_header("bytes=500-", 1000) == (500, 999)
+        assert parse_range_header("bytes=500-", 1000) == (500, 999, True)
 
     def test_suffix_range(self):
-        assert parse_range_header("bytes=-100", 1000) == (900, 999)
+        assert parse_range_header("bytes=-100", 1000) == (900, 999, True)
 
-    def test_rejects_non_bytes_unit(self):
-        with pytest.raises(web.HTTPBadRequest):
-            parse_range_header("items=0-10", 1000)
+    def test_suffix_longer_than_file_covers_it(self):
+        assert parse_range_header("bytes=-5000", 1000) == (0, 999, True)
+
+    def test_end_past_file_size_is_clamped(self):
+        assert parse_range_header("bytes=0-999", 5) == (0, 4, True)
+
+    def test_unit_is_case_insensitive(self):
+        assert parse_range_header("BYTES=0-1", 1000) == (0, 1, True)
 
     def test_rejects_start_past_end_of_file(self):
         with pytest.raises(web.HTTPRequestRangeNotSatisfiable):
             parse_range_header("bytes=2000-3000", 1000)
+
+    def test_rejects_start_at_end_of_file(self):
+        with pytest.raises(web.HTTPRequestRangeNotSatisfiable):
+            parse_range_header("bytes=5-", 5)
+
+    def test_rejects_reversed_range(self):
+        with pytest.raises(web.HTTPRequestRangeNotSatisfiable):
+            parse_range_header("bytes=3-1", 5)
+
+    def test_rejects_zero_length_suffix(self):
+        with pytest.raises(web.HTTPRequestRangeNotSatisfiable):
+            parse_range_header("bytes=-0", 1000)
+
+    def test_unknown_unit_is_ignored(self):
+        assert parse_range_header("items=0-10", 1000) == (0, 999, False)
+
+    def test_multi_range_is_ignored(self):
+        assert parse_range_header("bytes=0-1,3-4", 1000) == (0, 999, False)
+
+    def test_oversized_numbers_are_ignored(self):
+        assert parse_range_header(f"bytes={'9' * 5000}-", 1000) == (0, 999, False)
+
+    def test_rejects_malformed_spec(self):
+        with pytest.raises(web.HTTPBadRequest):
+            parse_range_header("bytes=abc-def", 1000)
+
+    def test_rejects_empty_spec(self):
+        with pytest.raises(web.HTTPBadRequest):
+            parse_range_header("bytes=-", 1000)
 
 
 class TestContentDisposition:
