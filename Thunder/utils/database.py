@@ -337,7 +337,8 @@ class Database:
         try:
             return await self.files_col.find_one({"public_hash": public_hash})
         except Exception as e:
-            logger.error(f"Error getting file by hash {public_hash}: {e}", exc_info=True)
+            # pymongo messages can embed URI credentials; log the type only.
+            logger.error(f"Error getting file by hash {public_hash}: {type(e).__name__}")
             if raise_on_error:
                 raise
             return None

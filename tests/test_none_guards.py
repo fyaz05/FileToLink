@@ -1122,3 +1122,45 @@ async def test_confirmed_stale_canonical_record_still_replaces_record(monkeypatc
     canonical_files._cache_by_unique_id.clear()
     canonical_files._cache_by_hash.clear()
     canonical_files._cache_by_message_id.clear()
+
+
+async def test_failed_canonical_lookup_is_not_cached(monkeypatch):
+    from pymongo.errors import PyMongoError
+
+    from Thunder.utils import canonical_files
+
+    async def boom(public_hash, *, raise_on_error=True):
+        raise PyMongoError("db down")
+
+    canonical_files._cache_by_hash.clear()
+    monkeypatch.setattr(canonical_files.db, "get_file_by_hash", boom)
+    with pytest.raises(PyMongoError):
+        await canonical_files.get_file_by_hash("a" * 20)
+    assert canonical_files._cache_by_hash == {}
+
+
+async def test_database_lookup_error_log_omits_the_exception_message(monkeypatch):
+    from pymongo.errors import ServerSelectionTimeoutError
+
+    from Thunder.utils import database
+
+    logged = []
+
+    def capture(message, *args, **kwargs):
+        logged.append((message, kwargs))
+
+    class BrokenCollection:
+        async def find_one(self, query):
+            raise ServerSelectionTimeoutError("mongodb://user:secret@host")
+
+    monkeypatch.setattr(database.db, "files_col", BrokenCollection())
+    monkeypatch.setattr(database.logger, "error", capture)
+
+    with pytest.raises(ServerSelectionTimeoutError):
+        await database.db.get_file_by_hash("a" * 20)
+
+    assert len(logged) == 1
+    message, kwargs = logged[0]
+    assert "secret" not in message
+    assert "ServerSelectionTimeoutError" in message
+    assert kwargs.get("exc_info") is not True

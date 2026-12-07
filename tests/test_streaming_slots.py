@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import aiohttp
 import pytest
 from aiohttp import web
+from pymongo.errors import PyMongoError
 
 from Thunder.bot import multi_clients, work_loads
 from Thunder.server import stream_routes as sr
@@ -85,7 +86,10 @@ async def server(monkeypatch):
         },
     }
 
-    async def fake_get_file_by_hash(secure_hash, raise_on_error=False):
+    async def fake_get_file_by_hash(secure_hash, raise_on_error=True):
+        error = holder.get("lookup_error")
+        if isinstance(error, BaseException):
+            raise error
         return holder["canonical_record"]
 
     monkeypatch.setattr(sr, "get_file_by_hash", fake_get_file_by_hash)
@@ -275,6 +279,31 @@ async def test_canonical_route_behaviours_and_errors(server):
             assert response.status == 404
     await wait_for_release()
     assert work_loads[0] == 0
+
+
+@pytest.mark.parametrize("path", ["/f/{hash}/video.mp4", "/watch/f/{hash}/video.mp4"])
+async def test_canonical_lookup_outage_returns_503(server, path):
+    base, holder = server
+    holder["lookup_error"] = PyMongoError("mongodb://user:secret@host")
+    root = base.rsplit("/", 1)[0]
+    async with aiohttp.ClientSession() as session:
+        async with session.get(f"{root}{path.format(hash='a' * 20)}") as response:
+            body = await response.text()
+            assert response.status == 503
+            assert response.headers["Retry-After"] == str(sr.OVERLOAD_RETRY_AFTER_SECONDS)
+            assert response.headers["Access-Control-Allow-Origin"] == "*"
+            assert "secret" not in body
+    assert work_loads[0] == 0
+
+
+async def test_canonical_preview_missing_record_returns_404(server):
+    base, holder = server
+    holder["canonical_record"] = None
+    root = base.rsplit("/", 1)[0]
+    async with aiohttp.ClientSession() as session:
+        async with session.get(f"{root}/watch/f/{'a' * 20}/video.mp4") as response:
+            assert response.status == 404
+            await response.read()
 
 
 async def test_zero_byte_stream_before_headers_returns_500_with_cors(server):

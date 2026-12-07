@@ -11,6 +11,7 @@ from typing import NamedTuple
 from urllib.parse import quote, unquote
 
 from aiohttp import web
+from pymongo.errors import PyMongoError
 from pyrogram.types import Message
 
 from Thunder import StartTime, __version__
@@ -81,6 +82,22 @@ def validate_public_hash(public_hash: str) -> str:
     if len(secure_hash) != PUBLIC_HASH_LENGTH or not VALID_PUBLIC_HASH_REGEX.match(secure_hash):
         raise InvalidHash("Invalid canonical file hash")
     return secure_hash
+
+
+async def _load_canonical_record(secure_hash: str) -> dict:
+    """Look up a canonical record, keeping outages distinct from true misses."""
+    try:
+        record = await get_file_by_hash(secure_hash)
+    except PyMongoError as e:
+        # pymongo messages can embed URI credentials; log the type only.
+        logger.error(f"Canonical lookup failed for {secure_hash}: {type(e).__name__}")
+        raise web.HTTPServiceUnavailable(
+            text="File index is temporarily unavailable. Please retry shortly.",
+            headers={**CORS_HEADERS, "Retry-After": str(OVERLOAD_RETRY_AFTER_SECONDS)},
+        ) from e
+    if not record:
+        raise FileNotFound("Canonical file not found")
+    return record
 
 
 def select_optimal_client() -> tuple[int, ByteStreamer]:
@@ -454,9 +471,7 @@ async def media_options(request: web.Request):
 async def canonical_media_preview(request: web.Request):
     try:
         secure_hash = validate_public_hash(request.match_info["secure_hash"])
-        file_record = await get_file_by_hash(secure_hash, raise_on_error=False)
-        if not file_record:
-            raise FileNotFound("Canonical file not found")
+        file_record = await _load_canonical_record(secure_hash)
 
         file_name = file_record.get("file_name") or f"file_{secure_hash}"
         src = f"{Var.URL.rstrip('/')}/f/{secure_hash}/{quote_media_name(file_name)}"
@@ -481,6 +496,8 @@ async def canonical_media_preview(request: web.Request):
     except (InvalidHash, FileNotFound) as e:
         logger.debug(f"Canonical preview error: {type(e).__name__} - {e}", exc_info=True)
         raise web.HTTPNotFound(text="Resource not found", headers=CORS_HEADERS) from e
+    except web.HTTPException:
+        raise
     except Exception as e:
         error_id = secrets.token_hex(6)
         logger.error(f"Canonical preview error {error_id}: {e}", exc_info=True)
@@ -571,14 +588,14 @@ async def _deliver_media(
 async def canonical_media_delivery(request: web.Request):
     try:
         secure_hash = validate_public_hash(request.match_info["secure_hash"])
-        file_record = await get_file_by_hash(secure_hash, raise_on_error=False)
-        if not file_record:
-            raise FileNotFound("Canonical file not found")
+        file_record = await _load_canonical_record(secure_hash)
         _resolve_unique_id(file_record)
         media_ref = int(file_record["canonical_message_id"])
     except (InvalidHash, FileNotFound) as e:
         logger.debug(f"Canonical client error: {type(e).__name__} - {e}", exc_info=True)
         raise web.HTTPNotFound(text="Resource not found", headers=CORS_HEADERS) from e
+    except web.HTTPException:
+        raise
     except Exception as e:
         error_id = secrets.token_hex(6)
         logger.error(f"Canonical server error {error_id}: {e}", exc_info=True)
