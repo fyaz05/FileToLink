@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import aiohttp
 import pytest
 from aiohttp import web
+from bson.errors import InvalidBSON
 from pymongo.errors import PyMongoError
 
 from Thunder.bot import multi_clients, work_loads
@@ -88,7 +89,7 @@ async def server(monkeypatch):
         },
     }
 
-    async def fake_get_file_by_hash(secure_hash, raise_on_error=True):
+    async def fake_get_file_by_hash(secure_hash):
         error = holder.get("lookup_error")
         if isinstance(error, BaseException):
             raise error
@@ -291,7 +292,7 @@ async def test_canonical_route_behaviours_and_errors(server):
 async def test_canonical_lookup_outage_returns_503(server, path, monkeypatch):
     base, holder = server
     logged = []
-    monkeypatch.setattr(sr.logger, "error", lambda msg, *a, **kw: logged.append(msg))
+    monkeypatch.setattr(sr.logger, "error", lambda msg, *a, **kw: logged.append((msg, kw)))
     holder["lookup_error"] = PyMongoError("mongodb://user:secret@host")
     root = base.rsplit("/", 1)[0]
     async with aiohttp.ClientSession() as session:
@@ -301,8 +302,25 @@ async def test_canonical_lookup_outage_returns_503(server, path, monkeypatch):
             assert response.headers["Retry-After"] == str(sr.OVERLOAD_RETRY_AFTER_SECONDS)
             assert response.headers["Access-Control-Allow-Origin"] == "*"
             assert "secret" not in body
-    assert any("PyMongoError" in msg for msg in logged)
-    assert all("secret" not in msg for msg in logged)
+    assert any("PyMongoError" in msg for msg, _ in logged)
+    assert all("secret" not in msg for msg, _ in logged)
+    assert all(kw.get("exc_info") is not True for _, kw in logged)
+    assert work_loads[0] == 0
+
+
+async def test_canonical_record_decode_error_returns_500(server, monkeypatch):
+    base, holder = server
+    logged = []
+    monkeypatch.setattr(sr.logger, "error", lambda msg, *a, **kw: logged.append((msg, kw)))
+    holder["lookup_error"] = InvalidBSON("corrupt record")
+    root = base.rsplit("/", 1)[0]
+    async with aiohttp.ClientSession() as session:
+        async with session.get(f"{root}/f/{'a' * 20}/video.mp4") as response:
+            body = await response.text()
+            assert response.status == 500
+            assert "corrupt record" not in body
+    assert any("InvalidBSON" in msg for msg, _ in logged)
+    assert all("corrupt record" not in msg for msg, _ in logged)
     assert work_loads[0] == 0
 
 
@@ -323,6 +341,11 @@ async def test_conditional_get_returns_304_without_opening_a_stream(server):
     async with aiohttp.ClientSession() as session:
         async with session.get(canonical) as response:
             etag = response.headers["ETag"]
+            await response.read()
+
+        # A non-matching validator must fall through to the full response.
+        async with session.get(canonical, headers={"If-None-Match": '"other"'}) as response:
+            assert response.status == 200
             await response.read()
 
         holder["streamer"].stream_calls.clear()
@@ -373,6 +396,39 @@ async def test_conditional_get_respects_capacity(server):
                 await response.read()
     finally:
         work_loads[0] = 0
+
+
+async def test_disposition_is_part_of_the_etag(server):
+    base, _ = server
+    root = base.rsplit("/", 1)[0]
+    canonical = f"{root}/f/{'a' * 20}/video.mp4"
+    async with aiohttp.ClientSession() as session:
+        async with session.get(canonical) as response:
+            attachment_etag = response.headers["ETag"]
+            await response.read()
+        async with session.get(f"{canonical}?disposition=inline") as response:
+            inline_etag = response.headers["ETag"]
+            assert response.headers["Content-Disposition"].startswith("inline;")
+            await response.read()
+        # An attachment validator must not revalidate the inline representation.
+        async with session.get(
+            f"{canonical}?disposition=inline",
+            headers={"If-None-Match": attachment_etag},
+        ) as response:
+            assert response.status == 200
+            await response.read()
+    assert attachment_etag != inline_etag
+    await wait_for_release()
+
+
+async def test_unsatisfiable_range_returns_416(server):
+    base, _ = server
+    async with aiohttp.ClientSession() as session:
+        async with session.get(base, headers={"Range": f"bytes={FILE_SIZE}-"}) as response:
+            assert response.status == 416
+            assert response.headers["Content-Range"] == f"bytes */{FILE_SIZE}"
+            await response.read()
+    await wait_for_release()
 
 
 async def test_if_range_controls_range_processing(server):

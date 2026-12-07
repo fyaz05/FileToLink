@@ -93,6 +93,8 @@
   const PLAYER_FALLBACK_DELAY_MS = 8000;
   let playbackFailed = false;
   const revealFallback = () => {
+    // The host fills .screen, so hide it or the fallback is clipped below.
+    if (player) player.hidden = true;
     if (playerFallback) playerFallback.hidden = false;
   };
 
@@ -105,9 +107,17 @@
     revealFallback();
     showToast("Playback failed. Try an external player below.", "error");
   });
+  // Error overlays that never emit "error" (e.g. WebAssembly unavailable).
+  player?.addEventListener("errordisplay", (event) => {
+    if (event.detail?.canRetry) return;
+    playbackFailed = true;
+    revealFallback();
+  });
 
-  // A failed CDN fetch or integrity check never defines the element.
+  // A failed CDN fetch or integrity check never defines the element. The
+  // inline onerror flag also covers failures that happen before this runs.
   document.getElementById("moviPlayerScript")?.addEventListener("error", revealFallback);
+  if (window.__moviPlayerLoadFailed) revealFallback();
 
   // ── Track buttons ────────────────────────────────────────────────────────
   /**
@@ -162,8 +172,10 @@
     const fallbackTimer = setTimeout(revealFallback, PLAYER_FALLBACK_DELAY_MS);
     const onPlayerReady = () => {
       clearTimeout(fallbackTimer);
-      // Keep the fallback visible if playback already failed after loading.
-      if (!playbackFailed && playerFallback) playerFallback.hidden = true;
+      if (!playbackFailed) {
+        if (player) player.hidden = false;
+        if (playerFallback) playerFallback.hidden = true;
+      }
       addTrackButtons();
     };
     if (customElements.get("movi-player")) onPlayerReady();

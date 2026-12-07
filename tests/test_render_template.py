@@ -200,9 +200,11 @@ async def test_player_cdn_is_integrity_pinned():
 
     # A tampered or corrupted CDN asset must fail closed instead of executing.
     # Recompute this pin together with the movi-player version.
-    assert f'integrity="{MOVI_SRI}"' in page
-    assert 'crossorigin="anonymous"' in page
-    assert 'id="moviPlayerScript"' in page
+    match = re.search(r'<script[^>]*id="moviPlayerScript"[^>]*>', page)
+    assert match, "movi script tag missing"
+    tag = match.group(0)
+    assert f'integrity="{MOVI_SRI}"' in tag
+    assert 'crossorigin="anonymous"' in tag
 
 
 async def test_video_page_has_a_download_fallback_when_the_player_fails_to_load():

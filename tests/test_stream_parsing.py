@@ -6,6 +6,7 @@ from Thunder.bot import work_loads
 from Thunder.server.exceptions import InvalidHash
 from Thunder.server.stream_routes import (
     MAX_CONCURRENT_PER_CLIENT,
+    build_content_disposition,
     get_content_disposition,
     parse_media_request,
     parse_range_header,
@@ -116,6 +117,9 @@ class TestParseRangeHeader:
         with pytest.raises(web.HTTPRequestRangeNotSatisfiable):
             parse_range_header(f"bytes={'9' * 20}-", 1000)
 
+    def test_missing_equals_is_ignored(self):
+        assert parse_range_header("bytes0-1", 1000) == (0, 999, False)
+
     def test_rejects_malformed_spec(self):
         with pytest.raises(web.HTTPBadRequest):
             parse_range_header("bytes=abc-def", 1000)
@@ -123,6 +127,28 @@ class TestParseRangeHeader:
     def test_rejects_empty_spec(self):
         with pytest.raises(web.HTTPBadRequest):
             parse_range_header("bytes=-", 1000)
+
+
+class TestBuildContentDisposition:
+    def test_ascii_name_appears_in_both_forms(self):
+        assert build_content_disposition("attachment", "clip.mp4") == (
+            "attachment; filename=\"clip.mp4\"; filename*=UTF-8''clip.mp4")
+
+    def test_non_ascii_keeps_the_utf8_form(self):
+        header = build_content_disposition("inline", "naïve.mp4")
+        assert 'filename="na?ve.mp4"' in header
+        assert "filename*=UTF-8''na%C3%AFve.mp4" in header
+
+    def test_controls_and_path_separators_are_removed(self):
+        header = build_content_disposition("attachment", 'a"b\\c/d\r\n.mp4')
+        assert "\r" not in header
+        assert "\n" not in header
+        assert "a'b_c_d.mp4" in header
+
+    def test_empty_name_falls_back(self):
+        header = build_content_disposition("attachment", "\r\n")
+        assert 'filename="file"' in header
+        assert "filename*=UTF-8''file" in header
 
 
 class TestContentDisposition:

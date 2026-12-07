@@ -146,15 +146,11 @@ async def get_file_by_unique_id(file_unique_id: str) -> dict[str, Any] | None:
     return _remember(record) if record else None
 
 
-async def get_file_by_hash(
-    public_hash: str,
-    *,
-    raise_on_error: bool = True
-) -> dict[str, Any] | None:
+async def get_file_by_hash(public_hash: str) -> dict[str, Any] | None:
     cached = _cache_get(_cache_by_hash, public_hash)
     if cached:
         return cached
-    record = await db.get_file_by_hash(public_hash, raise_on_error=raise_on_error)
+    record = await db.get_file_by_hash(public_hash)
     return _remember(record) if record else None
 
 

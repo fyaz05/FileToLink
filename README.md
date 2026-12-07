@@ -92,7 +92,7 @@ User Uploads File → Telegram Bot → Forwards to Channel → Generates Direct 
 
 #### Security & Control
 
-- 🔐 **Token Authentication** - Secure user access with a time-limited token system.
+- 🔐 **Token-Gated Links** - Time-limited tokens control who can generate links through the bot.
 - 🛡️ **Admin Controls** - Full suite of commands for user and bot management.
 - 👤 **User Authentication** - Require users to join a specific channel before they can use the bot.
 - ✅ **Channel/Group Support** - Fully functional in private chats, groups, and channels.
@@ -253,10 +253,10 @@ the file (see [Media Link Access](#media-link-access)).
 Media URLs (`/f/...`, `/watch/...`, and the legacy `/<hash><message-id>/...`
 form) have no authentication: possession of the URL is the only capability.
 `TOKEN_ENABLED`, `/authorize` and the URL shortener apply to link generation
-inside the bot, not to media delivery. Media responses are permanent
-(`Cache-Control: public, max-age=31536000`) and readable from any origin
-(`Access-Control-Allow-Origin: *`), so treat every link as a secret and share
-it only with the intended recipients.
+inside the bot, not to media delivery. Download responses are long-lived
+(`Cache-Control: public, max-age=31536000`, one year) and readable from any
+origin (`Access-Control-Allow-Origin: *`); preview HTML is not cached. Treat
+every link as a secret and share it only with the intended recipients.
 
 ### URL Shortening
 

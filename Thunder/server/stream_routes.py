@@ -12,6 +12,7 @@ from typing import NamedTuple
 from urllib.parse import quote, unquote
 
 from aiohttp import web
+from bson.errors import BSONError
 from pymongo.errors import PyMongoError
 from pyrogram.types import Message
 
@@ -45,7 +46,7 @@ VALID_DISPOSITIONS = {"inline", "attachment"}
 MEDIA_CACHE_CONTROL = "public, max-age=31536000"
 MEDIA_ALLOW_HEADERS = "Range, Content-Type, If-None-Match, If-Range"
 MEDIA_EXPOSE_HEADERS = (
-    "Content-Length, Content-Range, Content-Disposition, ETag, Accept-Ranges")
+    "Content-Length, Content-Range, Content-Disposition, ETag, Accept-Ranges, Retry-After")
 
 CORS_HEADERS = {
     "Access-Control-Allow-Origin": "*",
@@ -89,6 +90,16 @@ def validate_public_hash(public_hash: str) -> str:
     return secure_hash
 
 
+def _unavailable(
+    text: str,
+    retry_after: int | float = OVERLOAD_RETRY_AFTER_SECONDS,
+) -> web.HTTPServiceUnavailable:
+    return web.HTTPServiceUnavailable(
+        text=text,
+        headers={**CORS_HEADERS, "Retry-After": str(max(1, round(retry_after)))},
+    )
+
+
 async def _load_canonical_record(secure_hash: str) -> dict:
     """Look up a canonical record, keeping outages distinct from true misses."""
     try:
@@ -98,19 +109,14 @@ async def _load_canonical_record(secure_hash: str) -> dict:
         logger.error(f"Canonical lookup failed for {secure_hash}: {type(e).__name__}")
         raise _unavailable(
             "File index is temporarily unavailable. Please retry shortly.") from e
+    except BSONError as e:
+        # A corrupt stored record is not retryable, and its message may embed data.
+        logger.error(f"Canonical record decode failed for {secure_hash}: {type(e).__name__}")
+        raise web.HTTPInternalServerError(
+            text="Stored file record is invalid.", headers=CORS_HEADERS) from e
     if not record:
         raise FileNotFound("Canonical file not found")
     return record
-
-
-def _unavailable(
-    text: str,
-    retry_after: int | float = OVERLOAD_RETRY_AFTER_SECONDS,
-) -> web.HTTPServiceUnavailable:
-    return web.HTTPServiceUnavailable(
-        text=text,
-        headers={**CORS_HEADERS, "Retry-After": str(max(1, round(retry_after)))},
-    )
 
 
 def select_optimal_client() -> tuple[int, ByteStreamer]:
@@ -165,13 +171,11 @@ def parse_range_header(range_header: str, file_size: int) -> RangeSelection:
         return full
 
     match = RANGE_SPEC_REGEX.fullmatch(spec.strip())
-    if not match:
+    if not match or not any(match.groups()):
         raise web.HTTPBadRequest(text=f"Invalid range header: {range_header}", headers=CORS_HEADERS)
 
     start_str = match.group("start")
     end_str = match.group("end")
-    if not start_str and not end_str:
-        raise web.HTTPBadRequest(text=f"Invalid range header: {range_header}", headers=CORS_HEADERS)
 
     if start_str:
         try:
@@ -250,14 +254,13 @@ def _not_modified_response(etag: str) -> web.Response:
 
 def build_content_disposition(disposition: str, filename: str) -> str:
     """Emit both the ASCII fallback and the RFC 5987 UTF-8 form."""
-    ascii_name = filename.encode("ascii", "replace").decode("ascii")
-    ascii_name = "".join(
-        ch for ch in ascii_name if ch >= " " and ch != "\x7f")
-    ascii_name = ascii_name.replace("\\", "_").replace("/", "_").replace('"', "'").strip()
+    clean = "".join(ch for ch in filename if ch >= " " and ch != "\x7f")
+    clean = clean.replace("\\", "_").replace("/", "_") or "file"
+    ascii_name = clean.encode("ascii", "replace").decode("ascii").replace('"', "'").strip()
     if not ascii_name:
         ascii_name = "file"
     return (f'{disposition}; filename="{ascii_name}"; '
-            f"filename*=UTF-8''{quote(filename, safe='')}")
+            f"filename*=UTF-8''{quote(clean, safe='')}")
 
 
 async def _serve_media_response(
@@ -273,8 +276,6 @@ async def _serve_media_response(
     if file_size <= 0:
         raise FileNotFound("File size is reported as zero or unavailable.")
 
-    mime_type = file_info.get('mime_type') or 'application/octet-stream'
-    filename = _resolve_filename(file_info, mime_type)
     disposition = get_content_disposition(request.query)
     etag_value, etag = _media_etag(unique_id, disposition)
 
@@ -283,6 +284,8 @@ async def _serve_media_response(
     if _if_none_match_matches(request, etag_value):
         return _not_modified_response(etag)
 
+    mime_type = file_info.get('mime_type') or 'application/octet-stream'
+    filename = _resolve_filename(file_info, mime_type)
     # Range handling is GET-only (RFC 9110 §14.2): HEAD always describes the
     # full representation and never carries Content-Range.
     range_header = "" if request.method == "HEAD" else request.headers.get("Range", "")
@@ -654,13 +657,12 @@ async def canonical_media_delivery(request: web.Request):
             text=f"An unexpected server error occurred: {error_id}",
             headers=CORS_HEADERS) from e
 
-    record = file_record
     return await _deliver_media(
         request,
         "canonical",
         lambda streamer: _serve_media_response(
             request,
-            file_info=record,
+            file_info=file_record,
             streamer=streamer,
             media_ref=media_ref,
             unique_id=unique_id,
