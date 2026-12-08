@@ -103,8 +103,8 @@
     showToast("This browser handles the file natively; some tracks may be unavailable.");
   });
   player?.addEventListener("error", () => {
-    playbackFailed = true;
-    revealFallback();
+    // Keep the player (and its Retry control) visible; errordisplay decides
+    // whether the failure is terminal.
     showToast("Playback failed. Try an external player below.", "error");
   });
   // Error overlays that never emit "error" (e.g. WebAssembly unavailable).
@@ -172,9 +172,15 @@
     const fallbackTimer = setTimeout(revealFallback, PLAYER_FALLBACK_DELAY_MS);
     const onPlayerReady = () => {
       clearTimeout(fallbackTimer);
-      if (!playbackFailed) {
-        if (player) player.hidden = false;
+      // A startup failure can be published during upgrade, before listeners
+      // attach, so inspect the element state as well as our own flag.
+      const startupFailed = Boolean(player.errorTitle);
+      if (!playbackFailed && !startupFailed) {
+        player.hidden = false;
         if (playerFallback) playerFallback.hidden = true;
+      } else {
+        playbackFailed = true;
+        revealFallback();
       }
       addTrackButtons();
     };

@@ -542,6 +542,7 @@ async def canonical_media_preview(request: web.Request):
             headers={
                 "Access-Control-Allow-Origin": "*",
                 "Access-Control-Allow-Headers": MEDIA_ALLOW_HEADERS,
+                "Cache-Control": "no-store",
                 "X-Content-Type-Options": "nosniff",
             }
         )
@@ -573,6 +574,7 @@ async def media_preview(request: web.Request):
             headers={
                 "Access-Control-Allow-Origin": "*",
                 "Access-Control-Allow-Headers": MEDIA_ALLOW_HEADERS,
+                "Cache-Control": "no-store",
                 "X-Content-Type-Options": "nosniff",
             }
         )

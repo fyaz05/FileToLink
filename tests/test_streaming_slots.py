@@ -524,6 +524,26 @@ async def test_options_advertises_conditional_headers(server):
             assert "If-Range" in allowed
 
 
+async def test_preview_pages_are_not_cached(server, monkeypatch):
+    base, _ = server
+    root = base.rsplit("/", 1)[0]
+
+    async def fake_render_page(message_id, secure_hash):
+        return "<html>preview</html>"
+
+    monkeypatch.setattr(sr, "render_page", fake_render_page)
+
+    async with aiohttp.ClientSession() as session:
+        async with session.get(f"{root}/watch/f/{'a' * 20}/video.mp4") as response:
+            assert response.status == 200
+            assert response.headers["Cache-Control"] == "no-store"
+            await response.read()
+        async with session.get(f"{root}/watch/1234567890abcdef") as response:
+            assert response.status == 200
+            assert response.headers["Cache-Control"] == "no-store"
+            await response.read()
+
+
 async def test_canonical_media_needs_no_bot_token(server, monkeypatch):
     """Contract guard: TOKEN_* gates bot link generation, never media delivery."""
     base, _ = server
