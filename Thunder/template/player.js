@@ -115,10 +115,9 @@
     revealFallback();
   });
 
-  // A failed CDN fetch or integrity check never defines the element. The
-  // inline onerror flag also covers failures that happen before this runs.
+  // A failed CDN fetch or integrity check never defines the element; the
+  // module is deferred after this script, so the listener is already attached.
   document.getElementById("moviPlayerScript")?.addEventListener("error", revealFallback);
-  if (window.__moviPlayerLoadFailed) revealFallback();
 
   // ── Track buttons ────────────────────────────────────────────────────────
   /**

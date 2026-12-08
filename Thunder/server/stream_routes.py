@@ -208,7 +208,7 @@ def _resolve_unique_id(file_info: dict) -> str:
     return unique_id
 
 
-def _resolve_filename(file_info: dict, mime_type: str) -> str:
+def _resolve_filename(file_info: dict, mime_type: str, unique_id: str) -> str:
     filename = file_info.get("file_name")
     if filename:
         return filename
@@ -216,7 +216,8 @@ def _resolve_filename(file_info: dict, mime_type: str) -> str:
     ext = mime_type.split('/')[-1] if '/' in mime_type else 'bin'
     ext_map = {'jpeg': 'jpg', 'mpeg': 'mp3', 'octet-stream': 'bin'}
     ext = ext_map.get(ext, ext)
-    return f"file_{secrets.token_hex(4)}.{ext}"
+    # Deterministic: the ETag does not cover a random name.
+    return f"file_{unique_id[:8]}.{ext}"
 
 
 def _media_etag(unique_id: str, disposition: str) -> tuple[str, str]:
@@ -285,7 +286,7 @@ async def _serve_media_response(
         return _not_modified_response(etag)
 
     mime_type = file_info.get('mime_type') or 'application/octet-stream'
-    filename = _resolve_filename(file_info, mime_type)
+    filename = _resolve_filename(file_info, mime_type, unique_id)
     # Range handling is GET-only (RFC 9110 §14.2): HEAD always describes the
     # full representation and never carries Content-Range.
     range_header = "" if request.method == "HEAD" else request.headers.get("Range", "")

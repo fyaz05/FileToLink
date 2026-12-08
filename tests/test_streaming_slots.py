@@ -544,6 +544,21 @@ async def test_preview_pages_are_not_cached(server, monkeypatch):
             await response.read()
 
 
+async def test_missing_file_name_gets_a_deterministic_fallback(server):
+    base, holder = server
+    del holder["canonical_record"]["file_name"]
+    root = base.rsplit("/", 1)[0]
+    canonical = f"{root}/f/{'a' * 20}/video.mp4"
+    names = []
+    async with aiohttp.ClientSession() as session:
+        for _ in range(2):
+            async with session.get(canonical) as response:
+                names.append(response.headers["Content-Disposition"])
+                await response.read()
+    assert names[0] == names[1]
+    await wait_for_release()
+
+
 async def test_canonical_media_needs_no_bot_token(server, monkeypatch):
     """Contract guard: TOKEN_* gates bot link generation, never media delivery."""
     base, _ = server

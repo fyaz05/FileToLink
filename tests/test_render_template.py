@@ -205,8 +205,10 @@ async def test_player_cdn_is_integrity_pinned():
     tag = match.group(0)
     assert f'integrity="{MOVI_SRI}"' in tag
     assert 'crossorigin="anonymous"' in tag
-    # async keeps a pending module fetch from delaying player.js (fallback timer).
-    assert re.search(r"\basync\b", tag)
+    # Deferred order: player.js must run (and attach listeners) before the
+    # module can upgrade the element.
+    assert page.index('id="moviPlayerScript"') > page.index("/assets/player.js")
+    assert not re.search(r"\basync\b", tag)
 
 
 async def test_video_page_has_a_download_fallback_when_the_player_fails_to_load():
