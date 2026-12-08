@@ -107,7 +107,8 @@
     // whether the failure is terminal.
     showToast("Playback failed. Try an external player below.", "error");
   });
-  // Error overlays that never emit "error" (e.g. WebAssembly unavailable).
+  // Error overlays that never emit "error". Retryable ones keep the
+  // player (and its Retry control); only terminal ones reveal the fallback.
   player?.addEventListener("errordisplay", (event) => {
     if (event.detail?.canRetry) return;
     playbackFailed = true;
@@ -172,15 +173,11 @@
     const fallbackTimer = setTimeout(revealFallback, PLAYER_FALLBACK_DELAY_MS);
     const onPlayerReady = () => {
       clearTimeout(fallbackTimer);
-      // A startup failure can be published during upgrade, before listeners
-      // attach, so inspect the element state as well as our own flag.
-      const startupFailed = Boolean(player.errorTitle);
-      if (!playbackFailed && !startupFailed) {
+      if (playbackFailed) {
+        revealFallback();
+      } else {
         player.hidden = false;
         if (playerFallback) playerFallback.hidden = true;
-      } else {
-        playbackFailed = true;
-        revealFallback();
       }
       addTrackButtons();
     };
