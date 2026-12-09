@@ -488,6 +488,7 @@ class TestPlugins:
         (CuttLyPlugin, FakeResponse(payload={"url": {"status": 2, "shortLink": ""}})),
         (CuttLyPlugin, FakeResponse(payload={"url": "bad"})),
         (GenericShortenerPlugin, FakeResponse(payload={"shortenedUrl": ""})),
+        (GenericShortenerPlugin, FakeResponse(payload=[])),
         (GenericShortenerPlugin, FakeResponse(json_error=True)),
     ])
     async def test_error_payloads_fall_back_to_the_original(self, plugin_class, response):
