@@ -53,9 +53,13 @@ async def drain():
 async def close():
     calls.append("database")
 
+async def close_shortener():
+    calls.append("shortener")
+
 entry.rate_limiter.shutdown = shutdown
 entry.cleanup_clients = cleanup_clients
 entry.drain_background_touch_tasks = drain
+entry.close_shortener = close_shortener
 entry.db.close = close
 entry.StreamBot = Client()
 
@@ -70,7 +74,7 @@ async def main():
     task = asyncio.create_task(worker(), name="keepalive_task")
     await asyncio.sleep(0)
     await entry.cleanup_services({"app_runner": Runner(), "background_tasks": [task]})
-    assert calls == ["runner", "limiter", "task", "clients", "primary", "touches", "database"], calls
+    assert calls == ["runner", "limiter", "task", "clients", "primary", "touches", "shortener", "database"], calls
     assert task.cancelled()
     print("CLEANUP_OK")
 
