@@ -10,8 +10,10 @@ import queue
 import stat
 import sys
 import tempfile
+from functools import lru_cache
 from logging.handlers import QueueHandler, QueueListener, RotatingFileHandler
 from pathlib import Path
+from urllib.parse import unquote
 
 from Thunder.utils.config_values import clean_env_str, load_config_env
 
@@ -31,30 +33,35 @@ logging.logProcesses = False
 log_queue = queue.Queue(maxsize=10000)
 
 
-def _database_secrets() -> set[str]:
-    """Credential fragments from DATABASE_URL that must never reach a log line."""
-    uri = os.getenv("DATABASE_URL", "").strip()
+@lru_cache(maxsize=4)
+def _database_secrets(uri: str) -> frozenset[str]:
+    """Credential fragments of one connection string."""
     _scheme, separator, rest = uri.partition("://")
     if not separator:
-        return set()
-    userinfo, at, _host = rest.rpartition("@")
+        return frozenset()
+    # Isolate the authority first: "@" may legitimately appear in the path
+    # or query (for example ?appName=bot@prod).
+    authority = rest.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    userinfo, at, _host = authority.rpartition("@")
     if not at or not userinfo:
-        return set()
+        return frozenset()
     user, colon, password = userinfo.partition(":")
     if not colon:
         # A bare username is not a credential; redacting it would mangle
         # ordinary words such as "admin" in every log line.
-        return set()
+        return frozenset()
     secrets = {userinfo}
     # Very short passwords would redact half the log; userinfo still covers them.
-    if len(password) >= 4:
-        secrets.add(password)
-    return secrets
+    for candidate in (password, unquote(password)):
+        if len(candidate) >= 4:
+            secrets.add(candidate)
+    return frozenset(secrets)
 
 
 def redact_secrets(text: str) -> str:
     """Hide configured database credentials, including inside tracebacks."""
-    for secret in sorted(_database_secrets(), key=len, reverse=True):
+    secrets = _database_secrets(os.getenv("DATABASE_URL", "").strip())
+    for secret in sorted(secrets, key=len, reverse=True):
         text = text.replace(secret, "***")
     return text
 

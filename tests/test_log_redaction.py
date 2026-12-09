@@ -37,6 +37,20 @@ def test_a_bare_username_is_not_treated_as_a_secret(monkeypatch):
     assert redact_secrets(text) == text
 
 
+def test_an_at_sign_outside_the_authority_is_not_mistaken_for_credentials(monkeypatch):
+    monkeypatch.setenv(
+        "DATABASE_URL", "mongodb://alice:s3cretpass@db.example:27017/thunder?appName=bot@prod")
+    text = redact_secrets(
+        "failed for mongodb://alice:s3cretpass@db.example:27017/thunder?appName=bot@prod")
+    assert "s3cretpass" not in text
+    assert "bot@prod" in text, "a query value is not part of the authority"
+
+
+def test_the_percent_decoded_password_is_redacted_too(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "mongodb://alice:s3cret%40pass@db.example:27017/thunder")
+    assert "s3cret@pass" not in redact_secrets("auth failed for s3cret@pass")
+
+
 def test_formatter_redacts_credentials_from_tracebacks(monkeypatch):
     monkeypatch.setenv("DATABASE_URL", URI)
     formatter = RedactingFormatter("%(message)s")
