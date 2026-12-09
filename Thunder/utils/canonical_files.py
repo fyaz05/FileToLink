@@ -381,8 +381,10 @@ async def _renew_claim_loop(
                 file_unique_id, owner, ttl_seconds=_INGEST_CLAIM_TTL_SECONDS)
         except Exception as e:
             # Driver errors can embed the connection URI; log the type only.
+            # The pre-write check is authoritative, so keep the lease alive
+            # for the next tick instead of giving up on a transient error.
             logger.error(f"Failed to renew ingest claim for {file_unique_id}: {type(e).__name__}")
-            return
+            continue
         if not renewed:
             return
 

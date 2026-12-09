@@ -256,17 +256,25 @@ class TestClaimLifecycle:
             release.set()
             await asyncio.wait_for(finished.wait(), timeout=1)
 
-    async def test_a_failed_renewal_ends_the_renewer(self, monkeypatch):
-        async def boom(_uid, _owner, ttl_seconds=None):
-            raise RuntimeError("database gone")
+    async def test_a_failed_renewal_retries_on_the_next_tick(self, monkeypatch):
+        attempts = []
+        retried = asyncio.Event()
 
-        monkeypatch.setattr(canonical_files.db, "renew_file_ingest_claim", boom)
+        async def flaky(_uid, _owner, ttl_seconds=None):
+            attempts.append(ttl_seconds)
+            if len(attempts) == 1:
+                raise RuntimeError("database gone")
+            retried.set()
+            return True
+
+        monkeypatch.setattr(canonical_files.db, "renew_file_ingest_claim", flaky)
         stop = asyncio.Event()
+        task = asyncio.create_task(
+            canonical_files._renew_claim_loop("uid-1", "owner-a", stop, interval=0.01))
 
-        await asyncio.wait_for(
-            canonical_files._renew_claim_loop("uid-1", "owner-a", stop, interval=0.01),
-            timeout=1,
-        )
+        await asyncio.wait_for(retried.wait(), timeout=1)
+        stop.set()
+        await asyncio.wait_for(task, timeout=1)
 
     async def test_renewal_calls_renew_until_stopped(self, monkeypatch):
         calls = []
