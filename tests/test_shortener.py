@@ -115,8 +115,24 @@ class TestPluginSelection:
         system = ShortenerSystem()
         assert system._get_plugin_class(domain) is expected
 
+    @pytest.mark.parametrize(("domain", "expected"), [
+        ("https://Cutt.ly/", CuttLyPlugin),
+        ("https://sub.cutt.ly/", CuttLyPlugin),
+        ("https://mycutt.ly/", GenericShortenerPlugin),
+        ("https://cutt.ly.evil.example/", GenericShortenerPlugin),
+    ])
+    def test_provider_matching_is_host_exact_and_case_insensitive(self, domain, expected):
+        system = ShortenerSystem()
+        assert system._get_plugin_class(domain) is expected
+
 
 class TestInitialize:
+    async def test_the_real_session_constructs_and_closes(self):
+        from curl_cffi.requests import AsyncSession
+
+        session = AsyncSession(impersonate="chrome")
+        await session.close()
+
     async def test_disabled_system_stays_unready(self, monkeypatch):
         # Credentials AND a known plugin are supplied, so if the flag check
         # were removed the system would initialise; only the flag can stop it.
@@ -193,6 +209,16 @@ class TestInitialize:
         created = install_session(monkeypatch)
         system = ShortenerSystem()
         await system.aclose()
+
+        assert await system.initialize() is False
+        assert created == []
+
+    async def test_begin_close_blocks_new_work_without_awaiting(self, monkeypatch):
+        enable_shortener(monkeypatch)
+        created = install_session(monkeypatch)
+        system = ShortenerSystem()
+
+        system.begin_close()
 
         assert await system.initialize() is False
         assert created == []
@@ -284,6 +310,34 @@ class TestShortUrl:
         await close_task
         assert order == ["request", "close"]
 
+    async def test_concurrent_requests_are_not_serialized(self):
+        second_started = asyncio.Event()
+
+        class OverlapSession(FakeSession):
+            def __init__(self):
+                super().__init__()
+                self.count = 0
+
+            async def request(self, *args, **kwargs):
+                self.count += 1
+                if self.count == 1:
+                    await second_started.wait()
+                else:
+                    second_started.set()
+                return FakeResponse(payload={"shortenedUrl": "https://sh.example/x"})
+
+        system, _session = make_system(GenericShortenerPlugin, FakeResponse())
+        session = OverlapSession()
+        system.plugin.session = session
+
+        results = await asyncio.wait_for(
+            asyncio.gather(system.short_url(ORIGINAL), system.short_url(ORIGINAL)),
+            timeout=1,
+        )
+
+        assert results == ["https://sh.example/x"] * 2
+        assert session.count == 2
+
     async def test_a_cancelled_request_releases_the_lock(self):
         entered = asyncio.Event()
 
@@ -370,13 +424,34 @@ class TestModuleSystem:
 
     async def test_concurrent_shorten_calls_share_one_session(self, monkeypatch):
         enable_shortener(monkeypatch)
-        created = install_session(monkeypatch)
+        monkeypatch.setattr(Var, "URL_SHORTENER_SITE", "sh.example", raising=False)
+        created = install_session(
+            monkeypatch, response=FakeResponse(payload={"shortenedUrl": "https://s.example/x"}))
         monkeypatch.setattr(shortener, "_system", ShortenerSystem())
 
         results = await asyncio.gather(*(shortener.shorten(ORIGINAL) for _ in range(5)))
 
-        assert results == [ORIGINAL] * 5
+        assert results == ["https://s.example/x"] * 5
         assert len(created) == 1
+
+
+class TestNormalizeLink:
+    @pytest.mark.parametrize(("value", "expected"), [
+        (123, ""),
+        (None, ""),
+        ("", ""),
+        ("api.php: error", ""),
+        ("v1.2 failed", ""),
+        ("javascript:foo.bar", ""),
+        ("https://host:badport/x", ""),
+        ("https://.", ""),
+        ("https://user:pass@evil.com/x", ""),
+        ("HTTP://ouo.io/abc", "HTTP://ouo.io/abc"),
+        ("cutt.ly/x", "https://cutt.ly/x"),
+        ("https://ouo.io/x\nerror", "https://ouo.io/x"),
+    ])
+    def test_only_real_http_urls_survive(self, value, expected):
+        assert shortener._normalize_link(value) == expected
 
 
 class TestBuildLinks:
@@ -449,6 +524,7 @@ class TestPlugins:
         assert sent_method == method
         assert sent_url.startswith(url_prefix)
         assert kwargs["timeout"] == shortener.REQUEST_TIMEOUT_SECONDS
+        assert kwargs["allow_redirects"] is False
         for name, value in headers.items():
             assert kwargs["headers"][name] == value
 
@@ -508,6 +584,12 @@ class TestPlugins:
             FakeResponse(payload={"url": {"status": 7, "shortLink": "cutt.ly/x"}}))
         assert await plugin.shorten(ORIGINAL, "k") == "https://cutt.ly/x"
 
+    async def test_bitly_accepts_201_created(self):
+        plugin = BitlyPlugin()
+        plugin.session = FakeSession(
+            FakeResponse(status_code=201, payload={"link": "https://bit.ly/x"}))
+        assert await plugin.shorten(ORIGINAL, "k") == "https://bit.ly/x"
+
     async def test_cuttly_falls_back_on_http_error(self):
         plugin = CuttLyPlugin()
         plugin.session = FakeSession(FakeResponse(status_code=500))
@@ -527,6 +609,15 @@ class TestPlugins:
 
         assert plugin.session.calls[0][1].startswith("https://sh.example/api")
         assert "https://https://" not in plugin.session.calls[0][1]
+
+    async def test_generic_refuses_an_invalid_host(self):
+        plugin = GenericShortenerPlugin()
+        plugin.domain = "sh.example/path?x=@y"
+        session = FakeSession(FakeResponse(payload={"shortenedUrl": "https://s.example/x"}))
+        plugin.session = session
+
+        assert await plugin.shorten(ORIGINAL, "k") == ORIGINAL
+        assert session.calls == []
 
     async def test_linkvertise_builds_every_https_domain_with_the_quoted_key(self, monkeypatch):
         expected = {"link-to.net", "up-to-down.net", "direct-link.net", "file-link.net"}
