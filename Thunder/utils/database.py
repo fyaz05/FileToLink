@@ -445,7 +445,10 @@ class Database:
         *,
         ttl_seconds: int = 60
     ) -> bool:
-        """Extend a held claim; False means another owner holds it now."""
+        """Extend a held claim; False means another owner holds it now.
+
+        Raises on driver errors (the caller decides whether that means loss).
+        """
         expires_at = datetime.datetime.now(datetime.UTC) + datetime.timedelta(seconds=ttl_seconds)
         try:
             result = await self.file_ingest_locks_col.update_one(
@@ -458,7 +461,10 @@ class Database:
             raise
 
     async def release_file_ingest_claim(self, file_unique_id: str, owner: str) -> bool:
-        """Delete a claim only if this owner still holds it."""
+        """Delete a claim only if this owner still holds it.
+
+        Returns False when another owner holds it or the driver errors.
+        """
         try:
             result = await self.file_ingest_locks_col.delete_one(
                 {"_id": file_unique_id, "owner": owner}

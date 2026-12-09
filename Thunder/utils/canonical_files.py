@@ -365,11 +365,10 @@ async def file_ingest_lock(file_unique_id: str):
 async def _renew_claim_loop(
     file_unique_id: str,
     owner: str,
-    lost: asyncio.Event,
     stop: asyncio.Event,
     interval: float = _INGEST_CLAIM_RENEW_SECONDS
 ) -> None:
-    """Keep a claim alive; exit and flag loss when it cannot be renewed."""
+    """Keep a claim alive until stopped or taken over."""
     while not stop.is_set():
         try:
             await asyncio.wait_for(stop.wait(), timeout=interval)
@@ -383,29 +382,26 @@ async def _renew_claim_loop(
         except Exception as e:
             # Driver errors can embed the connection URI; log the type only.
             logger.error(f"Failed to renew ingest claim for {file_unique_id}: {type(e).__name__}")
-            lost.set()
             return
         if not renewed:
-            lost.set()
             return
 
 
 @asynccontextmanager
 async def _claim_guard(file_unique_id: str, owner: str):
-    """Own a DB claim for the block and always release it before stopping."""
-    lost = asyncio.Event()
+    """Own a DB claim for the block and always release it."""
     stop = asyncio.Event()
     renewal = asyncio.create_task(
-        _renew_claim_loop(file_unique_id, owner, lost, stop),
+        _renew_claim_loop(file_unique_id, owner, stop),
         name=f"ingest_claim_renewal_{file_unique_id}",
     )
     try:
-        yield lost
+        yield
     finally:
-        # Owner-scoped release is idempotent: do it first so a second
-        # cancellation cannot skip it.
-        await db.release_file_ingest_claim(file_unique_id, owner)
+        # Stop first: a cancellation during release must not leave the
+        # renewer holding the claim for the process lifetime.
         stop.set()
+        await db.release_file_ingest_claim(file_unique_id, owner)
         # Never cancel a renewal: it may be inside a PyMongo call, and
         # cancelling one is a fatal interrupt for the driver. A bounded wait
         # is enough; a pending renewer exits on its own after its call.
@@ -417,10 +413,8 @@ async def _claim_guard(file_unique_id: str, owner: str):
                 logger.debug(f"Ingest claim renewer ended with {type(e).__name__}")
 
 
-async def _claim_still_owned(file_unique_id: str, owner: str, lost: asyncio.Event) -> bool:
-    """Awaited ownership check; the renewal flag can be one interval stale."""
-    if lost.is_set():
-        return False
+async def _claim_still_owned(file_unique_id: str, owner: str) -> bool:
+    """Awaited ownership check; the renewer's failure is not authoritative."""
     try:
         return await db.renew_file_ingest_claim(
             file_unique_id, owner, ttl_seconds=_INGEST_CLAIM_TTL_SECONDS)
@@ -460,7 +454,7 @@ async def get_or_create_canonical_file(
                     return reusable_record, None, True
                 continue
 
-            async with _claim_guard(file_unique_id, claim_owner) as lost:
+            async with _claim_guard(file_unique_id, claim_owner):
                 reusable_record, stale_record, throttled = await _get_reusable_canonical_record(file_unique_id)
                 if throttled:
                     return None, None, False
@@ -480,7 +474,7 @@ async def get_or_create_canonical_file(
                 if not record:
                     return None, stored_message, False
 
-                if not await _claim_still_owned(file_unique_id, claim_owner, lost):
+                if not await _claim_still_owned(file_unique_id, claim_owner):
                     logger.warning(
                         f"Ingest claim lost for {file_unique_id}; skipping canonical write.")
                     return None, stored_message, False

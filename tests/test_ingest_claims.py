@@ -4,10 +4,34 @@ import datetime
 from types import SimpleNamespace
 from typing import Any, cast
 
+import pytest
 from pymongo.errors import DuplicateKeyError
 
 from Thunder.utils import canonical_files
 from Thunder.utils.database import Database
+
+
+def matches(document: dict, query: dict) -> bool:
+    """Evaluate the Mongo operators the claim queries actually use."""
+    for field, condition in query.items():
+        if field == "$or":
+            if not any(matches(document, sub) for sub in condition):
+                return False
+            continue
+        value = document.get(field)
+        if not isinstance(condition, dict):
+            if value != condition:
+                return False
+            continue
+        if "$gt" in condition and not (value is not None and value > condition["$gt"]):
+            return False
+        if "$lte" in condition and not (value is not None and value <= condition["$lte"]):
+            return False
+        if "$exists" in condition and (field in document) != condition["$exists"]:
+            return False
+        if "$ne" in condition and value == condition["$ne"]:
+            return False
+    return True
 
 
 class FakeClaimCollection:
@@ -23,37 +47,28 @@ class FakeClaimCollection:
 
     async def find_one_and_update(self, filter_, update, return_document=False):
         document = self.docs.get(filter_["_id"])
-        if document is None:
-            return None
-        expires_at = document.get("expires_at")
-        if expires_at is not None and expires_at > datetime.datetime.now(datetime.UTC):
+        if document is None or not matches(document, filter_):
             return None
         document.update(update["$set"])
         return dict(document)
 
     async def update_one(self, filter_, update):
         document = self.docs.get(filter_["_id"])
-        if document is None or document.get("owner") != filter_.get("owner"):
+        if document is None or not matches(document, filter_):
             return SimpleNamespace(matched_count=0)
         document.update(update["$set"])
         return SimpleNamespace(matched_count=1)
 
     async def delete_one(self, filter_):
         document = self.docs.get(filter_["_id"])
-        if document is not None and document.get("owner") == filter_.get("owner"):
+        if document is not None and matches(document, filter_):
             del self.docs[filter_["_id"]]
             return SimpleNamespace(deleted_count=1)
         return SimpleNamespace(deleted_count=0)
 
     async def find_one(self, query, projection=None):
         document = self.docs.get(query["_id"])
-        if document is None:
-            return None
-        expiry = query.get("expires_at", {}).get("$gt")
-        if expiry is not None and not document.get("expires_at") > expiry:
-            return None
-        excluded = query.get("owner", {}).get("$ne")
-        if excluded is not None and document.get("owner") == excluded:
+        if document is None or not matches(document, query):
             return None
         return dict(document)
 
@@ -90,6 +105,20 @@ class TestClaimOwnership:
         assert second
         assert second != first
         assert collection.docs["uid-1"]["owner"] == second
+
+    async def test_a_legacy_claim_without_an_owner_is_taken_over(self):
+        database, collection = claim_database()
+        collection.docs["uid-1"] = {
+            "_id": "uid-1",
+            "expires_at": datetime.datetime.now(datetime.UTC) + datetime.timedelta(seconds=60),
+        }
+
+        assert await database.acquire_file_ingest_claim("uid-1") is None
+
+        expire(collection, "uid-1")
+        owner = await database.acquire_file_ingest_claim("uid-1")
+        assert owner
+        assert collection.docs["uid-1"]["owner"] == owner
 
     async def test_only_the_owner_can_renew(self):
         database, collection = claim_database()
@@ -129,8 +158,8 @@ class TestClaimLifecycle:
 
         monkeypatch.setattr(canonical_files.db, "release_file_ingest_claim", fake_release)
 
-        async with canonical_files._claim_guard("uid-1", "owner-a") as lost:
-            assert not lost.is_set()
+        async with canonical_files._claim_guard("uid-1", "owner-a"):
+            pass
 
         assert released == [("uid-1", "owner-a")]
         assert not [
@@ -138,13 +167,28 @@ class TestClaimLifecycle:
             if task.get_name().startswith("ingest_claim_renewal")
         ]
 
+    async def test_guard_releases_when_the_body_raises(self, monkeypatch):
+        released = []
+
+        async def fake_release(uid, owner):
+            released.append((uid, owner))
+            return True
+
+        monkeypatch.setattr(canonical_files.db, "release_file_ingest_claim", fake_release)
+
+        with pytest.raises(RuntimeError):
+            async with canonical_files._claim_guard("uid-1", "owner-a"):
+                raise RuntimeError("boom")
+
+        assert released == [("uid-1", "owner-a")]
+
     async def test_guard_does_not_cancel_an_in_flight_renewal(self, monkeypatch):
         started = asyncio.Event()
         release = asyncio.Event()
         finished = asyncio.Event()
         cancelled = []
 
-        async def slow_renewer(_uid, _owner, _lost, _stop):
+        async def slow_renewer(_uid, _owner, _stop):
             started.set()
             try:
                 await release.wait()
@@ -170,48 +214,45 @@ class TestClaimLifecycle:
             release.set()
             await asyncio.wait_for(finished.wait(), timeout=1)
 
-    async def test_renewal_failure_flags_the_claim_as_lost(self, monkeypatch):
+    async def test_a_failed_renewal_ends_the_renewer(self, monkeypatch):
         async def boom(_uid, _owner, ttl_seconds=None):
             raise RuntimeError("database gone")
 
         monkeypatch.setattr(canonical_files.db, "renew_file_ingest_claim", boom)
-        lost = asyncio.Event()
         stop = asyncio.Event()
 
         await asyncio.wait_for(
-            canonical_files._renew_claim_loop("uid-1", "owner-a", lost, stop, interval=0.01),
+            canonical_files._renew_claim_loop("uid-1", "owner-a", stop, interval=0.01),
             timeout=1,
         )
 
-        assert lost.is_set()
-
-    async def test_renewal_keeps_a_slow_claim_alive(self, monkeypatch):
+    async def test_renewal_calls_renew_until_stopped(self, monkeypatch):
+        calls = []
         renewed = asyncio.Event()
 
         async def fake_renew(_uid, _owner, ttl_seconds=None):
+            calls.append(ttl_seconds)
             renewed.set()
             return True
 
         monkeypatch.setattr(canonical_files.db, "renew_file_ingest_claim", fake_renew)
-        lost = asyncio.Event()
         stop = asyncio.Event()
         task = asyncio.create_task(
-            canonical_files._renew_claim_loop("uid-1", "owner-a", lost, stop, interval=0.01))
+            canonical_files._renew_claim_loop("uid-1", "owner-a", stop, interval=0.01))
 
         await asyncio.wait_for(renewed.wait(), timeout=1)
         stop.set()
         await asyncio.wait_for(task, timeout=1)
-        assert not lost.is_set()
+        assert calls[0] == canonical_files._INGEST_CLAIM_TTL_SECONDS
 
     async def test_the_pre_write_check_detects_a_takeover(self, monkeypatch):
         async def fake_renew(_uid, owner, ttl_seconds=None):
             return owner == "owner-a"
 
         monkeypatch.setattr(canonical_files.db, "renew_file_ingest_claim", fake_renew)
-        lost = asyncio.Event()
 
-        assert await canonical_files._claim_still_owned("uid-1", "owner-a", lost) is True
-        assert await canonical_files._claim_still_owned("uid-1", "owner-b", lost) is False
+        assert await canonical_files._claim_still_owned("uid-1", "owner-a") is True
+        assert await canonical_files._claim_still_owned("uid-1", "owner-b") is False
 
     async def test_a_stale_owner_never_writes_the_canonical_record(self, monkeypatch):
         created = []
