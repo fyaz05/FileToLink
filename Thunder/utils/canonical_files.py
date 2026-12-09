@@ -24,6 +24,7 @@ _CACHE_MAX_ITEMS = 4096
 _INGEST_CLAIM_TTL_SECONDS = 60
 _INGEST_CLAIM_RENEW_SECONDS = _INGEST_CLAIM_TTL_SECONDS / 3
 _INGEST_CLAIM_WAIT_SECONDS = 15
+_CLAIM_RENEWER_JOIN_SECONDS = 1
 _INGEST_CLAIM_POLL_SECONDS = 0.5
 _MAX_INGEST_RETRIES = 10
 _CACHE_PRUNE_INTERVAL = 50
@@ -405,11 +406,15 @@ async def _claim_guard(file_unique_id: str, owner: str):
         # cancellation cannot skip it.
         await db.release_file_ingest_claim(file_unique_id, owner)
         stop.set()
-        renewal.cancel()
-        try:
-            await renewal
-        except asyncio.CancelledError:
-            pass
+        # Never cancel a renewal: it may be inside a PyMongo call, and
+        # cancelling one is a fatal interrupt for the driver. A bounded wait
+        # is enough; a pending renewer exits on its own after its call.
+        done, _pending = await asyncio.wait({renewal}, timeout=_CLAIM_RENEWER_JOIN_SECONDS)
+        if renewal in done and not renewal.cancelled():
+            try:
+                renewal.result()
+            except Exception as e:
+                logger.debug(f"Ingest claim renewer ended with {type(e).__name__}")
 
 
 async def _claim_still_owned(file_unique_id: str, owner: str, lost: asyncio.Event) -> bool:

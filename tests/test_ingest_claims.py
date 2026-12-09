@@ -138,6 +138,38 @@ class TestClaimLifecycle:
             if task.get_name().startswith("ingest_claim_renewal")
         ]
 
+    async def test_guard_does_not_cancel_an_in_flight_renewal(self, monkeypatch):
+        started = asyncio.Event()
+        release = asyncio.Event()
+        finished = asyncio.Event()
+        cancelled = []
+
+        async def slow_renewer(_uid, _owner, _lost, _stop):
+            started.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                cancelled.append(True)
+                raise
+            finished.set()
+
+        async def fake_release(_uid, _owner):
+            return True
+
+        monkeypatch.setattr(canonical_files, "_renew_claim_loop", slow_renewer)
+        monkeypatch.setattr(canonical_files.db, "release_file_ingest_claim", fake_release)
+        monkeypatch.setattr(canonical_files, "_CLAIM_RENEWER_JOIN_SECONDS", 0.01)
+
+        try:
+            async with canonical_files._claim_guard("uid-1", "owner-a"):
+                await started.wait()
+
+            assert not finished.is_set()
+            assert cancelled == []
+        finally:
+            release.set()
+            await asyncio.wait_for(finished.wait(), timeout=1)
+
     async def test_renewal_failure_flags_the_claim_as_lost(self, monkeypatch):
         async def boom(_uid, _owner, ttl_seconds=None):
             raise RuntimeError("database gone")
