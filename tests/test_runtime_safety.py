@@ -717,6 +717,41 @@ print(f"CLOSED={','.join(closed)}")
     assert "CLOSED=database" in result.stdout, result.stdout
 
 
+def test_the_loop_joins_the_default_executor_before_closing(tmp_path):
+    pytest.importorskip("pyrogram")
+    pytest.importorskip("warpcrypto")
+    code = r'''
+import Thunder.__main__ as entry
+calls = []
+loop = entry.LOOP
+real_close = loop.close
+
+async def fake_asyncgens():
+    calls.append("asyncgens")
+
+async def fake_executor(timeout=None):
+    calls.append(("executor", timeout))
+
+def fake_close():
+    calls.append("close")
+
+loop.shutdown_asyncgens = fake_asyncgens
+loop.shutdown_default_executor = fake_executor
+loop.close = fake_close
+entry._close_loop(loop)
+loop.close = real_close
+loop.close()
+print(calls)
+print(entry.THREAD_JOIN_TIMEOUT)
+'''
+    result = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=runtime_env(),
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr[-500:]
+    calls, timeout = result.stdout.splitlines()
+    assert calls == f"['asyncgens', ('executor', {timeout}), 'close']"
+    assert timeout == "30"  # DYNO is removed from the subprocess environment
+
+
 async def test_send_with_flood_retry_stops_after_three_attempts(monkeypatch):
     from pyrogram.errors import FloodWait
 
