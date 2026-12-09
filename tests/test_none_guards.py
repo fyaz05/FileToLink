@@ -65,7 +65,6 @@ class FakeClient:
         self.me = None
         self.requested = []
         self.memberships = []
-        self.fetched = []
         self.sent = []
 
     async def get_chat(self, chat_id):
@@ -75,10 +74,6 @@ class FakeClient:
     async def get_chat_member(self, chat_id, user_id):
         self.memberships.append((chat_id, user_id))
         return None
-
-    async def get_messages(self, chat_id, message_ids):
-        self.fetched.append((chat_id, message_ids))
-        return []
 
     async def send_message(self, **kwargs):
         self.sent.append(kwargs)
@@ -402,7 +397,14 @@ async def test_a_channel_post_without_a_chat_id_is_ignored(monkeypatch, chat):
 
 
 @pytest.mark.parametrize("chat", NO_CHAT, ids=NO_CHAT_IDS)
-async def test_a_batch_without_a_chat_id_is_ignored(chat):
+async def test_a_batch_without_a_chat_id_is_ignored(monkeypatch, chat):
+    fetched = []
+
+    async def fake_fetch_messages(*args, **kwargs):
+        fetched.append((args, kwargs))
+        return []
+
+    monkeypatch.setattr(stream, "fetch_messages", fake_fetch_messages)
     bot = FakeClient()
     status = FakeStatus()
     msg = FakeMessage(chat=chat, from_user=User(id=5, first_name="Ada"))
@@ -410,7 +412,7 @@ async def test_a_batch_without_a_chat_id_is_ignored(chat):
         as_client(bot), as_message(msg), 1, 2, as_message(status), False)
     assert status.edits == []
     assert status.deleted is True
-    assert bot.fetched == []
+    assert fetched == []
     assert bot.sent == []
     assert msg.replies == []
 

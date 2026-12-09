@@ -481,9 +481,13 @@ async def test_executor_does_not_replay_batch_when_final_status_edit_floods(limi
                 self.final_attempts += 1
                 raise FloodPremiumWait(value=2)
 
+    async def fake_fetch_messages(_bot, _chat_id, batch_ids):
+        return [Message(id=mid, media=MessageMediaType.DOCUMENT) for mid in batch_ids]
+
+    monkeypatch.setattr(stream, "fetch_messages", fake_fetch_messages)
+
     class BatchBot:
-        async def get_messages(self, _chat_id, batch_ids):
-            return [Message(id=mid, media=MessageMediaType.DOCUMENT) for mid in batch_ids]
+        pass
 
     async def fake_process_single(*_args, **_kwargs):
         return {"online_link": "https://example.invalid/file"}

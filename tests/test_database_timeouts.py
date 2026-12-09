@@ -109,3 +109,11 @@ async def test_a_timed_out_operation_leaves_the_next_one_with_a_fresh_budget():
     with db_timeout(1):
         assert await operation("fast") == "ok"
     assert [name for name, _timeout in calls] == ["slow", "fast"]
+
+
+def test_pymongo_has_the_csot_support_requirements_ask_for():
+    import pymongo
+
+    major, minor = (int(part) for part in pymongo.version_tuple[:2])
+    assert (major, minor) >= (4, 20)
+    assert callable(pymongo.timeout)

@@ -9,8 +9,14 @@ import minijinja
 from Thunder.bot import StreamBot
 from Thunder.server.exceptions import InvalidHash
 from Thunder.utils.bot_utils import quote_media_name
-from Thunder.utils.file_properties import first_message, get_fname, get_fsize, get_mime_type, get_uniqid
-from Thunder.utils.flood_wait import with_flood_retry
+from Thunder.utils.file_properties import (
+    fetch_message,
+    get_fname,
+    get_fsize,
+    get_mime_type,
+    get_uniqid,
+)
+from Thunder.utils.flood_wait import DEFAULT_MAX_FLOOD_WAIT_SECONDS, with_flood_retry
 from Thunder.utils.human_readable import humanbytes
 from Thunder.utils.logger import logger
 from Thunder.vars import Var
@@ -116,8 +122,10 @@ async def render_media_page(
 
 async def render_page(message_id: int, secure_hash: str) -> str:
     try:
-        message = first_message(await with_flood_retry(
-            lambda: StreamBot.get_messages(chat_id=int(Var.BIN_CHANNEL), message_ids=message_id)))
+        message = await with_flood_retry(
+            lambda: fetch_message(StreamBot, int(Var.BIN_CHANNEL), message_id),
+            max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
+        )
 
         if not message:
             raise InvalidHash("Message not found")

@@ -1,7 +1,19 @@
 """get_messages returns a bare Message for one id and a list for several."""
+from pathlib import Path
+from typing import cast
+
+import pytest
+from pyrogram import raw
+from pyrogram.client import Client
+from pyrogram.errors import FloodWait
 from pyrogram.types import Message
 
-from Thunder.utils.file_properties import as_messages, first_message
+from Thunder.utils.file_properties import (
+    as_messages,
+    fetch_message,
+    fetch_messages,
+    first_message,
+)
 
 
 def message(message_id):
@@ -34,3 +46,58 @@ def test_as_messages_keeps_a_list_and_drops_non_messages():
     assert as_messages([first, None, second]) == [first, second]
     assert as_messages([]) == []
     assert as_messages(None) == []
+
+
+class RecordingClient:
+    """Only what fetch_messages touches: peer resolution and a raw invoke."""
+
+    is_bot = True
+
+    def __init__(self, result=None, error=None):
+        self.result = result
+        self.error = error
+        self.invokes = []
+
+    async def resolve_peer(self, chat_id):
+        return raw.types.InputPeerChannel(channel_id=abs(chat_id), access_hash=1)
+
+    async def invoke(self, rpc, sleep_threshold=None):
+        self.invokes.append((rpc, sleep_threshold))
+        if self.error:
+            raise self.error
+        return self.result
+
+
+def channel_messages(count=0):
+    return raw.types.messages.ChannelMessages(
+        pts=1,
+        count=count,
+        messages=[raw.types.MessageEmpty(id=i) for i in range(count)],
+        chats=[],
+        topics=[],
+        users=[],
+    )
+
+
+async def test_fetch_messages_uses_one_multi_id_invoke_with_threshold_zero():
+    fake = RecordingClient(channel_messages(2))
+    messages = await fetch_messages(cast(Client, fake), -100123, [1, 2])
+    rpc, threshold = fake.invokes[0]
+    assert isinstance(rpc, raw.functions.channels.GetMessages)
+    assert [m.id for m in rpc.id] == [1, 2]
+    assert threshold == 0
+    assert [message.empty for message in messages] == [True, True]
+
+
+async def test_fetch_message_surfaces_a_flood_wait():
+    fake = RecordingClient(error=FloodWait(value=42))
+    with pytest.raises(FloodWait):
+        await fetch_message(cast(Client, fake), -100123, 5)
+    assert fake.invokes[0][1] == 0
+
+
+def test_no_runtime_code_still_calls_client_get_messages():
+    """get_messages hardcodes sleep_threshold=-1; use fetch_messages instead."""
+    root = Path(__file__).resolve().parent.parent / "Thunder"
+    offenders = [str(path) for path in root.rglob("*.py") if ".get_messages(" in path.read_text(encoding="utf-8")]
+    assert offenders == []

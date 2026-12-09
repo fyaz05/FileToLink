@@ -188,6 +188,32 @@ async def test_with_flood_retry_also_sleeps_out_a_premium_wait(sleeps):
     assert sleeps == [4]
 
 
+async def test_a_wait_over_the_budget_is_raised_instead_of_slept(sleeps):
+    calls = []
+
+    async def call():
+        calls.append(1)
+        raise FloodWait(value=3600)
+
+    with pytest.raises(FloodWait):
+        await flood_wait.with_flood_retry(call, max_wait=300)
+    assert calls == [1], "no retry after an unbounded wait"
+    assert sleeps == [], "a wait over the budget must never be slept"
+
+
+async def test_a_wait_within_the_budget_is_slept(sleeps):
+    calls = []
+
+    async def call():
+        calls.append(1)
+        if len(calls) == 1:
+            raise FloodWait(value=5)
+        return "ok"
+
+    assert await flood_wait.with_flood_retry(call, max_wait=5) == "ok"
+    assert sleeps == [5]
+
+
 async def test_with_flood_retry_rejects_non_positive_attempts():
     async def noop():
         return None
