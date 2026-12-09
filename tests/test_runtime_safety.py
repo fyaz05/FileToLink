@@ -653,14 +653,16 @@ def test_cleanup_budget_scales_with_host(tmp_path, dyno, expected_budget):
     pytest.importorskip("warpcrypto")
     code = (
         "import Thunder.__main__ as entry; "
-        "print(entry.CLEANUP_BUDGET_SECONDS, entry.REQUEST_DRAIN_SECONDS, entry.WEB_SHUTDOWN_TIMEOUT)"
+        "print(entry.CLEANUP_BUDGET_SECONDS, entry.REQUEST_DRAIN_SECONDS, "
+        "entry.WEB_SHUTDOWN_TIMEOUT, entry.THREAD_JOIN_TIMEOUT)"
     )
     env = runtime_env(**({"DYNO": dyno} if dyno else {}))
     result = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=env,
                             capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr[-500:]
-    budget, drain, web = (int(value) for value in result.stdout.split())
+    budget, drain, web, thread_join = (int(value) for value in result.stdout.split())
     assert budget == expected_budget
+    assert thread_join == (2 if dyno else 30)
     assert 0 < drain < budget
     assert 0 < web < budget
     if dyno:
@@ -721,9 +723,12 @@ def test_the_loop_joins_the_default_executor_before_closing(tmp_path):
     pytest.importorskip("pyrogram")
     pytest.importorskip("warpcrypto")
     code = r'''
+import asyncio
 import Thunder.__main__ as entry
 calls = []
-loop = entry.LOOP
+# A plain loop: uvloop's Loop is a cdef class without __dict__, so its
+# methods cannot be replaced on Linux.
+loop = asyncio.new_event_loop()
 real_close = loop.close
 
 async def fake_asyncgens():

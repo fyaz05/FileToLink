@@ -57,7 +57,7 @@ try:
     from Thunder.utils.logger import logger
     from Thunder.utils.messages import MSG_ADMIN_RESTART_DONE
     from Thunder.utils.rate_limiter import rate_limiter, request_executor
-    from Thunder.utils.shortener import close_shortener
+    from Thunder.utils.shortener import begin_close_shortener, close_shortener
     from Thunder.utils.tokens import cleanup_expired_tokens
     from Thunder.vars import CORRECTIONS, Var
 except ConfigError as config_error:
@@ -299,7 +299,10 @@ async def _cleanup_services(resources: dict) -> None:
         await step("primary storage cleanup", lambda: close_client_storage(StreamBot), reserve_db=True)
 
     await step("canonical touch task cleanup", drain_background_touch_tasks)
-    await step("shortener cleanup", close_shortener, reserve_db=True)
+    # Mark closed before the budgeted step: an exhausted budget cancels the
+    # coroutine before its first line, and no new request may use the session.
+    begin_close_shortener()
+    await step("shortener cleanup", close_shortener)
     await step("database cleanup", close_database, reserve_db=True)
 
     if interrupted:
@@ -586,16 +589,16 @@ def _close_loop(loop: asyncio.AbstractEventLoop) -> None:
     """Join async generators and executor threads before closing the loop."""
     try:
         loop.run_until_complete(loop.shutdown_asyncgens())
-    except (Exception, KeyboardInterrupt):
+    except (Exception, KeyboardInterrupt, asyncio.CancelledError):
         pass
     try:
         # loop.close() shuts the executor down but does not wait for its threads.
         loop.run_until_complete(loop.shutdown_default_executor(THREAD_JOIN_TIMEOUT))
-    except (Exception, KeyboardInterrupt):
+    except (Exception, KeyboardInterrupt, asyncio.CancelledError):
         pass
     try:
         loop.close()
-    except (Exception, KeyboardInterrupt):
+    except (Exception, KeyboardInterrupt, asyncio.CancelledError):
         pass
 
 
