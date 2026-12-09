@@ -189,9 +189,10 @@ class ShortenerSystem:
                 if session is not None:
                     try:
                         await session.close()
-                    except Exception as e:
+                    except Exception as close_error:
                         logger.debug(
-                            f"Failed to close shortener session after init failure: {type(e).__name__}"
+                            "Failed to close shortener session after init failure: "
+                            f"{type(close_error).__name__}"
                         )
                 logger.error(f"Failed to initialize ShortenerSystem: {e}", exc_info=True)
                 return False

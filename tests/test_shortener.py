@@ -40,9 +40,10 @@ class FakeResponse:
 class FakeSession:
     """Records calls and returns a prepared response (or raises)."""
 
-    def __init__(self, response=None, raises=None):
+    def __init__(self, response=None, raises=None, close_raises=None):
         self.response = response or FakeResponse()
         self.raises = raises
+        self.close_raises = close_raises
         self.calls = []
         self.close_count = 0
         self.kwargs: dict[str, Any] = {}
@@ -55,14 +56,16 @@ class FakeSession:
 
     async def close(self):
         self.close_count += 1
+        if self.close_raises:
+            raise self.close_raises
 
 
-def install_session(monkeypatch, *, response=None, raises=None):
+def install_session(monkeypatch, *, response=None, raises=None, close_raises=None):
     """Replace the real curl_cffi session with a recording fake."""
     created = []
 
     def factory(**kwargs):
-        session = FakeSession(response=response, raises=raises)
+        session = FakeSession(response=response, raises=raises, close_raises=close_raises)
         session.kwargs = kwargs
         created.append(session)
         return session
@@ -149,6 +152,23 @@ class TestInitialize:
         system = ShortenerSystem()
         assert await system.initialize() is False
         assert system.ready is False
+
+    @pytest.mark.parametrize("close_raises", [None, RuntimeError("close failed")])
+    async def test_a_failed_plugin_creation_closes_the_created_session(
+            self, monkeypatch, close_raises):
+        enable_shortener(monkeypatch)
+        created = install_session(monkeypatch, close_raises=close_raises)
+        system = ShortenerSystem()
+
+        class BrokenPlugin(GenericShortenerPlugin):
+            def __init__(self):
+                raise RuntimeError("plugin broken")
+
+        monkeypatch.setattr(system, "_get_plugin_class", lambda _domain: BrokenPlugin)
+
+        assert await system.initialize() is False
+        assert system.ready is False
+        assert created[0].close_count == 1
 
     async def test_a_closed_system_never_initializes_again(self, monkeypatch):
         enable_shortener(monkeypatch)
@@ -322,6 +342,19 @@ class TestPlugins:
                 assert "k&y" not in url
             else:
                 assert encoded_key in url, type(plugin).__name__
+
+    @pytest.mark.parametrize(("plugin", "response", "expected"), [
+        (BitlyPlugin(), FakeResponse(payload={"link": "https://bit.ly/x"}), "https://bit.ly/x"),
+        (OuoIoPlugin(), FakeResponse(text="https://ouo.io/x"), "https://ouo.io/x"),
+        (CuttLyPlugin(), FakeResponse(payload={"url": {"status": 7, "shortLink": "https://cutt.ly/x"}}),
+         "https://cutt.ly/x"),
+        (GenericShortenerPlugin(), FakeResponse(payload={"shortenedUrl": "https://short.example/x"}),
+         "https://short.example/x"),
+    ])
+    async def test_providers_return_the_short_link(self, plugin, response, expected):
+        plugin.session = FakeSession(response)
+        plugin.domain = "short.example"
+        assert await plugin.shorten(ORIGINAL, "k") == expected
 
     @pytest.mark.parametrize(("plugin", "response"), [
         (OuoIoPlugin(), FakeResponse(text="invalid API key")),
