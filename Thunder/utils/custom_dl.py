@@ -52,9 +52,17 @@ def _advance_window(chunk_offset: int, chunk_limit: int, yielded_chunks: int) ->
     return chunk_offset, chunk_limit, done
 
 
-async def _wait_for_flood(e: FloodWait | FloodPremiumWait, budget: FloodBudget, context: str) -> None:
-    """Sleep out `e` after charging it to `budget`; raise StreamThrottled when the budget is spent."""
+async def _wait_for_flood(
+    e: FloodWait | FloodPremiumWait,
+    budget: FloodBudget,
+    context: str,
+    max_wait: float | None = None,
+) -> None:
+    """Sleep out `e` after charging it to `budget`; raise StreamThrottled when either cap is spent."""
     wait = flood_wait_seconds(e)
+    if max_wait is not None and wait > max_wait:
+        # Keep the wait value: the route turns it into Retry-After.
+        raise StreamThrottled(wait) from e
     if not budget.claim(wait):
         raise StreamThrottled(wait) from e
     logger.debug(f"{type(e).__name__}: {context}, sleep {wait}s")
@@ -68,14 +76,20 @@ class ByteStreamer:
         self.client = client
         self.chat_id = int(Var.BIN_CHANNEL)
 
-    async def get_message(self, message_id: int, budget: FloodBudget | None = None) -> Message:
+    async def get_message(
+        self,
+        message_id: int,
+        budget: FloodBudget | None = None,
+        *,
+        max_flood_wait: float | None = None,
+    ) -> Message:
         budget = budget or FloodBudget()
         while True:
             try:
                 message = await fetch_message(self.client, self.chat_id, message_id)
                 break
             except FLOOD_WAIT_ERRORS as e:
-                await _wait_for_flood(e, budget, "get_message")
+                await _wait_for_flood(e, budget, "get_message", max_flood_wait)
             except Exception as e:
                 logger.debug(f"Error fetching message {message_id}: {e}", exc_info=True)
                 raise FileNotFound(f"Message {message_id} not found") from e
@@ -90,6 +104,7 @@ class ByteStreamer:
         offset: int = 0,
         limit: int = 0,
         budget: FloodBudget | None = None,
+        max_flood_wait: float | None = None,
     ) -> AsyncGenerator[bytes]:
         chunk_offset = offset // CHUNK_SIZE
         chunk_limit = 0
@@ -100,7 +115,7 @@ class ByteStreamer:
         # that resolved the target itself passes the budget it already spent from.
         budget = budget or FloodBudget()
         if isinstance(media_ref, int):
-            target = await self.get_message(media_ref, budget)
+            target = await self.get_message(media_ref, budget, max_flood_wait=max_flood_wait)
             raw_id = media_ref
         else:
             target = media_ref
@@ -129,7 +144,7 @@ class ByteStreamer:
                 )
                 if done:
                     return
-                await _wait_for_flood(e, budget, "stream_file")
+                await _wait_for_flood(e, budget, "stream_file", max_flood_wait)
             except FILE_REFERENCE_ERRORS as e:
                 chunk_offset, chunk_limit, done = _advance_window(
                     chunk_offset, chunk_limit, yielded_chunks
@@ -139,7 +154,8 @@ class ByteStreamer:
                 if refresh_id is not None and file_ref_retries < MAX_FILE_REF_RETRIES:
                     file_ref_retries += 1
                     logger.debug(f"{type(e).__name__}: refreshing message {refresh_id}")
-                    refreshed = await self.get_message(refresh_id, budget)
+                    refreshed = await self.get_message(
+                        refresh_id, budget, max_flood_wait=max_flood_wait)
                     if get_uniqid(refreshed) != expected_unique_id:
                         raise FileNotFound(
                             f"Media changed during stream for message {refresh_id}"

@@ -11,6 +11,7 @@ import pytest
 from aiohttp import web
 from bson.errors import InvalidBSON
 from pymongo.errors import PyMongoError
+from pyrogram.errors import FloodWait
 
 from Thunder.bot import multi_clients, work_loads
 from Thunder.server import stream_routes as sr
@@ -33,7 +34,7 @@ class FakeStreamer:
         self.stream_calls = []
         self.message = SimpleNamespace(id=1)
 
-    async def get_message(self, message_id, budget=None):
+    async def get_message(self, message_id, budget=None, *, max_flood_wait=None):
         self.get_message_calls.append((message_id, budget))
         if self.mode == "throttled_fetch":
             raise StreamThrottled(240)
@@ -50,7 +51,7 @@ class FakeStreamer:
             "file_name": "video.mp4",
         }
 
-    async def stream_file(self, media_ref, offset=0, limit=0, budget=None):
+    async def stream_file(self, media_ref, offset=0, limit=0, budget=None, max_flood_wait=None):
         self.stream_calls.append((media_ref, offset, limit, budget))
         try:
             if self.mode == "throttled_stream_start":
@@ -59,6 +60,8 @@ class FakeStreamer:
                 raise StreamRetryable(1.6, "Telegram file reference kept expiring")
             if self.mode == "missing_stream_start":
                 raise FileNotFound("Message 1 not found")
+            if self.mode == "stall":
+                await asyncio.Event().wait()
             if self.mode == "empty":
                 return
             chunks = 2 if self.mode == "short" else FILE_SIZE // CHUNK
@@ -69,6 +72,8 @@ class FakeStreamer:
                     raise StreamThrottled(60)
                 self.yielded += 1
                 yield b"x" * CHUNK
+                if self.mode == "stall_after_one" and index == 0:
+                    await asyncio.Event().wait()
         finally:
             self.closed = True
 
@@ -522,6 +527,48 @@ async def test_options_advertises_conditional_headers(server):
             allowed = response.headers["Access-Control-Allow-Headers"]
             assert "If-None-Match" in allowed
             assert "If-Range" in allowed
+
+
+async def test_a_stalled_first_chunk_is_bounded_and_returns_503(server, monkeypatch):
+    base, holder = server
+    monkeypatch.setattr(Var, "OPERATION_SETUP_DEADLINE", 1)
+    holder["streamer"] = FakeStreamer("stall")
+    async with aiohttp.ClientSession() as session:
+        async with session.get(base) as response:
+            assert response.status == 503
+            assert "Retry-After" in response.headers
+            await response.read()
+    await wait_for_release()
+    assert holder["streamer"].closed is True
+
+
+async def test_a_stalled_stream_after_the_first_chunk_aborts_the_connection(server, monkeypatch):
+    base, holder = server
+    monkeypatch.setattr(Var, "STREAM_IDLE_TIMEOUT", 0.3)
+    holder["streamer"] = FakeStreamer("stall_after_one")
+    async with aiohttp.ClientSession() as session:
+        async with session.get(base) as response:
+            assert response.status == 200
+            with pytest.raises((aiohttp.ClientPayloadError, aiohttp.ServerDisconnectedError,
+                                ConnectionResetError)):
+                await response.read()
+    await wait_for_release()
+    assert holder["streamer"].closed is True
+
+
+async def test_a_watch_page_flood_returns_503_with_retry_after(server, monkeypatch):
+    base, _ = server
+    root = base.rsplit("/", 1)[0]
+
+    async def throttled(*_args, **_kwargs):
+        raise FloodWait(value=42)
+
+    monkeypatch.setattr(sr, "render_page", throttled)
+    async with aiohttp.ClientSession() as session:
+        async with session.get(f"{root}/watch/1234567890abcdef") as response:
+            assert response.status == 503
+            assert response.headers["Retry-After"] == "42"
+            await response.read()
 
 
 async def test_preview_pages_are_not_cached(server, monkeypatch):
