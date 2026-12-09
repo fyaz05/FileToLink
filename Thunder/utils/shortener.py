@@ -8,8 +8,8 @@ import asyncio
 from abc import ABC, abstractmethod
 from base64 import b64encode
 from random import choice, random
-from typing import Any, Literal
-from urllib.parse import quote
+from typing import Any
+from urllib.parse import quote, urlparse
 
 from curl_cffi.requests import AsyncSession
 
@@ -20,8 +20,33 @@ REQUEST_TIMEOUT_SECONDS = 10
 CHALLENGE_HEADER = "cf-mitigated"
 
 
-def _looks_like_link(value: str) -> bool:
-    return value.startswith(("http://", "https://"))
+def _normalize_link(value: str) -> str:
+    """Return the first token as an http(s) URL, or an empty string."""
+    text = (value or "").strip()
+    if not text:
+        return ""
+    token = text.split()[0]
+    if not token.startswith(("http://", "https://")):
+        # A scheme-less value is only a host if it looks like one.
+        if "." not in token.split("/")[0]:
+            return ""
+        token = f"https://{token}"
+    try:
+        parsed = urlparse(token)
+    except ValueError:
+        return ""
+    if parsed.scheme in {"http", "https"} and parsed.netloc:
+        return token
+    return ""
+
+
+def _json_dict(response) -> dict:
+    """A JSON object payload, or an empty dict for errors and other types."""
+    try:
+        payload = response.json()
+    except Exception:
+        return {}
+    return payload if isinstance(payload, dict) else {}
 
 
 class ShortenerPlugin(ABC):
@@ -38,7 +63,7 @@ class ShortenerPlugin(ABC):
     async def shorten(self, url: str, api_key: str) -> str:
         pass
 
-    async def _request(self, method: Literal["GET", "POST"], url: str, **kwargs):
+    async def _request(self, method: str, url: str, **kwargs):
         kwargs.setdefault("timeout", REQUEST_TIMEOUT_SECONDS)
         response = await self.session.request(method, url, **kwargs)
         if str(response.headers.get(CHALLENGE_HEADER, "")).lower() == "challenge":
@@ -56,11 +81,12 @@ class LinkvertisePlugin(ShortenerPlugin):
 
     async def shorten(self, url: str, api_key: str) -> str:
         encoded_url = quote(b64encode(url.encode("utf-8")))
+        key = quote(api_key, safe="")
         return choice([
-            f"https://link-to.net/{api_key}/{random() * 1000}/dynamic?r={encoded_url}",
-            f"https://up-to-down.net/{api_key}/{random() * 1000}/dynamic?r={encoded_url}",
-            f"https://direct-link.net/{api_key}/{random() * 1000}/dynamic?r={encoded_url}",
-            f"https://file-link.net/{api_key}/{random() * 1000}/dynamic?r={encoded_url}",
+            f"https://link-to.net/{key}/{random() * 1000}/dynamic?r={encoded_url}",
+            f"https://up-to-down.net/{key}/{random() * 1000}/dynamic?r={encoded_url}",
+            f"https://direct-link.net/{key}/{random() * 1000}/dynamic?r={encoded_url}",
+            f"https://file-link.net/{key}/{random() * 1000}/dynamic?r={encoded_url}",
         ])
 
 
@@ -77,7 +103,7 @@ class BitlyPlugin(ShortenerPlugin):
             headers={"Authorization": f"Bearer {api_key}"},
         )
         if response.status_code == 200:
-            return (response.json() or {}).get("link") or url
+            return _normalize_link(_json_dict(response).get("link", "")) or url
         return url
 
 
@@ -93,9 +119,7 @@ class OuoIoPlugin(ShortenerPlugin):
             f"https://ouo.io/api/{quote(api_key, safe='')}?s={quote(url, safe='')}",
         )
         if response.status_code == 200:
-            text = (response.text or "").strip()
-            if _looks_like_link(text):
-                return text
+            return _normalize_link(response.text) or url
         return url
 
 
@@ -111,9 +135,9 @@ class CuttLyPlugin(ShortenerPlugin):
             headers={"X-API-Key": api_key},
         )
         if response.status_code == 200:
-            payload = (response.json() or {}).get("url") or {}
-            if payload.get("status") == 7 and payload.get("shortLink"):
-                return payload["shortLink"]
+            payload = _json_dict(response).get("url")
+            if isinstance(payload, dict) and payload.get("status") == 7:
+                return _normalize_link(payload.get("shortLink", "")) or url
         return url
 
 
@@ -130,7 +154,7 @@ class GenericShortenerPlugin(ShortenerPlugin):
             f"https://{host}/api?api={quote(api_key, safe='')}&url={quote(url, safe='')}",
         )
         if response.status_code == 200:
-            return (response.json() or {}).get("shortenedUrl") or url
+            return _normalize_link(_json_dict(response).get("shortenedUrl", "")) or url
         return url
 
 
@@ -140,15 +164,18 @@ class ShortenerSystem:
         self.plugin: ShortenerPlugin | None = None
         self.ready = False
         self._closed = False
-        self._init_lock = asyncio.Lock()
         self._lock = asyncio.Lock()
 
     def _get_plugin_class(self, domain: str) -> type[ShortenerPlugin]:
-        for plugin_class in ShortenerPlugin.__subclasses__():
+        # Order matters only for the explicit providers; Generic matches all.
+        for plugin_class in (LinkvertisePlugin, BitlyPlugin, OuoIoPlugin, CuttLyPlugin):
             if plugin_class.matches(domain):
                 return plugin_class
-
         return GenericShortenerPlugin
+
+    def begin_close(self) -> None:
+        """Mark the system closed synchronously, before any awaited close."""
+        self._closed = True
 
     async def initialize(self) -> bool:
         if self._closed:
@@ -166,8 +193,8 @@ class ShortenerSystem:
         if not (site and api_key):
             return False
 
-        async with self._init_lock:
-            # Another caller may have initialized while this one waited.
+        async with self._lock:
+            # Another caller may have initialized or closed while this one waited.
             if self._closed:
                 return False
             if self.ready:
@@ -206,25 +233,34 @@ class ShortenerSystem:
             if self._closed or plugin is None:
                 return url
             try:
-                return await plugin.shorten(url, Var.URL_SHORTENER_API_KEY)
+                result = await plugin.shorten(url, Var.URL_SHORTENER_API_KEY)
             except Exception as e:
                 # Provider errors can embed the request URL (and its API key).
                 logger.error(f"Shortener {type(plugin).__name__} failed: {type(e).__name__}")
                 return url
+            return result if isinstance(result, str) and result else url
 
     async def aclose(self) -> None:
         """Close the owned session once; later shorten calls return the input."""
-        self._closed = True
+        self.begin_close()
         # Wait for an in-flight request so the session is not closed under it.
         async with self._lock:
             self.ready = False
-            session, self.session = self.session, None
             self.plugin = None
-        if session is not None:
-            try:
-                await session.close()
-            except Exception as e:
-                logger.error(f"Failed to close shortener session: {type(e).__name__}")
+            session = self.session
+            if session is None:
+                return
+        try:
+            await session.close()
+        except asyncio.CancelledError:
+            # Keep the reference: a later aclose() retries the idempotent close.
+            raise
+        except Exception as e:
+            logger.error(f"Failed to close shortener session: {type(e).__name__}")
+            return
+        async with self._lock:
+            if self.session is session:
+                self.session = None
 
 
 _system = ShortenerSystem()
@@ -234,6 +270,10 @@ async def shorten(url: str) -> str:
     if not _system.ready:
         await _system.initialize()
     return await _system.short_url(url)
+
+
+def begin_close_shortener() -> None:
+    _system.begin_close()
 
 
 async def close_shortener() -> None:
