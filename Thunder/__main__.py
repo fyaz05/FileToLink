@@ -586,7 +586,14 @@ async def schedule_token_cleanup():
 
 
 def _close_loop(loop: asyncio.AbstractEventLoop) -> None:
-    """Join async generators and executor threads before closing the loop."""
+    """Join async generators and executor threads before closing the loop.
+
+    The executor timeout is best-effort: uvloop awaits worker shutdown without
+    honoring it (only its trailing thread join is bounded), and non-daemon
+    threads still delay interpreter exit.
+    """
+    if loop.is_closed():
+        return
     try:
         loop.run_until_complete(loop.shutdown_asyncgens())
     except (Exception, KeyboardInterrupt, asyncio.CancelledError):

@@ -757,6 +757,28 @@ print(entry.THREAD_JOIN_TIMEOUT)
     assert timeout == "30"  # DYNO is removed from the subprocess environment
 
 
+def test_close_loop_really_closes_a_loop_with_executor_work(tmp_path):
+    pytest.importorskip("pyrogram")
+    pytest.importorskip("warpcrypto")
+    code = r'''
+import asyncio
+import Thunder.__main__ as entry
+loop = asyncio.new_event_loop()
+
+async def main():
+    await asyncio.to_thread(lambda: None)
+
+loop.run_until_complete(main())
+entry._close_loop(loop)
+entry._close_loop(loop)  # already closed: must be a quiet no-op
+print("CLOSED", loop.is_closed())
+'''
+    result = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=runtime_env(),
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr[-500:]
+    assert "CLOSED True" in result.stdout
+
+
 async def test_send_with_flood_retry_stops_after_three_attempts(monkeypatch):
     from pyrogram.errors import FloodWait
 
