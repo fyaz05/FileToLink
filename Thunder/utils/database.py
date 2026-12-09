@@ -397,9 +397,12 @@ class Database:
         file_unique_id: str,
         *,
         ttl_seconds: int = 60
-    ) -> bool:
+    ) -> str | None:
+        """Claim ingest for a file; returns the owner token, or None if held."""
         now = datetime.datetime.now(datetime.UTC)
+        owner = uuid.uuid4().hex
         claim_fields = {
+            "owner": owner,
             "created_at": now,
             "expires_at": now + datetime.timedelta(seconds=ttl_seconds)
         }
@@ -408,7 +411,7 @@ class Database:
                 "_id": file_unique_id,
                 **claim_fields
             })
-            return True
+            return owner
         except DuplicateKeyError:
             try:
                 result = await self.file_ingest_locks_col.find_one_and_update(
@@ -424,7 +427,7 @@ class Database:
                     },
                     return_document=False
                 )
-                return bool(result)
+                return owner if result else None
             except Exception as e:
                 logger.error(f"Error updating ingest claim for {file_unique_id}: {e}", exc_info=True)
                 raise
@@ -432,23 +435,52 @@ class Database:
             logger.error(f"Error acquiring ingest claim for {file_unique_id}: {e}", exc_info=True)
             raise
 
-    async def release_file_ingest_claim(self, file_unique_id: str) -> bool:
+    async def renew_file_ingest_claim(
+        self,
+        file_unique_id: str,
+        owner: str,
+        *,
+        ttl_seconds: int = 60
+    ) -> bool:
+        """Extend a held claim; False means another owner holds it now."""
+        expires_at = datetime.datetime.now(datetime.UTC) + datetime.timedelta(seconds=ttl_seconds)
         try:
-            await self.file_ingest_locks_col.delete_one({"_id": file_unique_id})
-            return True
+            result = await self.file_ingest_locks_col.update_one(
+                {"_id": file_unique_id, "owner": owner},
+                {"$set": {"expires_at": expires_at}}
+            )
+            return result.matched_count == 1
+        except Exception as e:
+            logger.error(f"Error renewing ingest claim for {file_unique_id}: {e}", exc_info=True)
+            raise
+
+    async def release_file_ingest_claim(self, file_unique_id: str, owner: str) -> bool:
+        """Delete a claim only if this owner still holds it."""
+        try:
+            result = await self.file_ingest_locks_col.delete_one(
+                {"_id": file_unique_id, "owner": owner}
+            )
+            if result.deleted_count == 0:
+                logger.debug(f"Ingest claim for {file_unique_id} was no longer owned.")
+            return result.deleted_count > 0
         except Exception as e:
             logger.error(f"Error releasing ingest claim for {file_unique_id}: {e}", exc_info=True)
             return False
 
-    async def is_file_ingest_claim_active(self, file_unique_id: str) -> bool:
+    async def is_file_ingest_claim_active(
+        self,
+        file_unique_id: str,
+        *,
+        exclude_owner: str | None = None
+    ) -> bool:
+        query: dict[str, Any] = {
+            "_id": file_unique_id,
+            "expires_at": {"$gt": datetime.datetime.now(datetime.UTC)}
+        }
+        if exclude_owner is not None:
+            query["owner"] = {"$ne": exclude_owner}
         try:
-            claim = await self.file_ingest_locks_col.find_one(
-                {
-                    "_id": file_unique_id,
-                    "expires_at": {"$gt": datetime.datetime.now(datetime.UTC)}
-                },
-                {"_id": 1}
-            )
+            claim = await self.file_ingest_locks_col.find_one(query, {"_id": 1})
             return bool(claim)
         except Exception as e:
             logger.error(f"Error checking ingest claim for {file_unique_id}: {e}", exc_info=True)
