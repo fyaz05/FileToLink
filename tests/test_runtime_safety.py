@@ -687,9 +687,13 @@ async def slow():
 async def close():
     closed.append("database")
 
+async def close_shortener():
+    pass
+
 entry.rate_limiter.shutdown = slow
 entry.cleanup_clients = slow
 entry.db.close = close
+entry.close_shortener = close_shortener
 entry.drain_background_touch_tasks = lambda: asyncio.sleep(0)
 
 async def run():

@@ -57,6 +57,7 @@ try:
     from Thunder.utils.logger import logger
     from Thunder.utils.messages import MSG_ADMIN_RESTART_DONE
     from Thunder.utils.rate_limiter import rate_limiter, request_executor
+    from Thunder.utils.shortener import close_shortener
     from Thunder.utils.tokens import cleanup_expired_tokens
     from Thunder.vars import CORRECTIONS, Var
 except ConfigError as config_error:
@@ -295,6 +296,7 @@ async def _cleanup_services(resources: dict) -> None:
         await step("primary storage cleanup", lambda: close_client_storage(StreamBot), reserve_db=True)
 
     await step("canonical touch task cleanup", drain_background_touch_tasks)
+    await step("shortener cleanup", close_shortener, reserve_db=True)
     await step("database cleanup", close_database, reserve_db=True)
 
     if interrupted:

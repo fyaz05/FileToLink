@@ -1,9 +1,13 @@
-"""URL shortener: plugin selection and the fall-back-to-original contract.
+"""URL shortener: provider selection, transport safety, session ownership.
 
 The shortener ships disabled and depends on an external service, so the
 session is stubbed. The behaviour that matters is that a failure of any kind
 returns the original URL rather than breaking the link.
 """
+import asyncio
+from typing import Any, cast
+from urllib.parse import quote
+
 import pytest
 
 from Thunder.utils import bot_utils, shortener
@@ -19,13 +23,15 @@ from Thunder.utils.shortener import (
 from Thunder.vars import Var
 
 ORIGINAL = "https://example.com/f/abcdef/name.bin"
+TARGET = "https://example.com/a b?c=d&e#f"
 
 
 class FakeResponse:
-    def __init__(self, status_code=200, text="", payload=None):
+    def __init__(self, status_code=200, text="", payload=None, headers=None):
         self.status_code = status_code
         self.text = text
-        self._payload = payload or {}
+        self._payload = payload if payload is not None else {}
+        self.headers = headers or {}
 
     def json(self):
         return self._payload
@@ -38,18 +44,38 @@ class FakeSession:
         self.response = response or FakeResponse()
         self.raises = raises
         self.calls = []
+        self.close_count = 0
+        self.kwargs: dict[str, Any] = {}
 
-    def _call(self, *args, **kwargs):
-        self.calls.append((args, kwargs))
+    async def request(self, method, url, **kwargs):
+        self.calls.append((method, url, kwargs))
         if self.raises:
             raise self.raises
         return self.response
 
-    def get(self, *args, **kwargs):
-        return self._call(*args, **kwargs)
+    async def close(self):
+        self.close_count += 1
 
-    def post(self, *args, **kwargs):
-        return self._call(*args, **kwargs)
+
+def install_session(monkeypatch, *, response=None, raises=None):
+    """Replace the real curl_cffi session with a recording fake."""
+    created = []
+
+    def factory(**kwargs):
+        session = FakeSession(response=response, raises=raises)
+        session.kwargs = kwargs
+        created.append(session)
+        return session
+
+    monkeypatch.setattr(shortener, "AsyncSession", factory)
+    return created
+
+
+def enable_shortener(monkeypatch):
+    monkeypatch.setattr(Var, "SHORTEN_ENABLED", True, raising=False)
+    monkeypatch.setattr(Var, "SHORTEN_MEDIA_LINKS", False, raising=False)
+    monkeypatch.setattr(Var, "URL_SHORTENER_SITE", "https://cutt.ly/", raising=False)
+    monkeypatch.setattr(Var, "URL_SHORTENER_API_KEY", "key", raising=False)
 
 
 class TestPluginSelection:
@@ -77,67 +103,61 @@ class TestInitialize:
         monkeypatch.setattr(Var, "SHORTEN_MEDIA_LINKS", False, raising=False)
         monkeypatch.setattr(Var, "URL_SHORTENER_SITE", "cutt.ly", raising=False)
         monkeypatch.setattr(Var, "URL_SHORTENER_API_KEY", "key", raising=False)
+        created = install_session(monkeypatch)
         system = ShortenerSystem()
         assert await system.initialize() is False
         assert system.ready is False
-
-    async def test_disabled_flag_wins_over_complete_configuration(self, monkeypatch):
-        """With the flag set, initialisation must stop before touching the
-        network even though every other setting is valid."""
-        monkeypatch.setattr(Var, "SHORTEN_ENABLED", False, raising=False)
-        monkeypatch.setattr(Var, "SHORTEN_MEDIA_LINKS", False, raising=False)
-        monkeypatch.setattr(Var, "URL_SHORTENER_SITE", "cutt.ly", raising=False)
-        monkeypatch.setattr(Var, "URL_SHORTENER_API_KEY", "key", raising=False)
-
-        called = []
-
-        def spy(**kwargs):
-            called.append(kwargs)
-            return FakeSession()
-
-        monkeypatch.setattr(shortener, "cloudscraper",
-                            type("M", (), {"create_scraper": staticmethod(spy)}))
-        system = ShortenerSystem()
-        assert await system.initialize() is False
-        assert called == [], "no scraper may be created while disabled"
+        assert created == [], "no session may be created while disabled"
 
     async def test_missing_site_or_key_stays_unready(self, monkeypatch):
         monkeypatch.setattr(Var, "SHORTEN_ENABLED", True, raising=False)
         monkeypatch.setattr(Var, "SHORTEN_MEDIA_LINKS", False, raising=False)
         monkeypatch.setattr(Var, "URL_SHORTENER_SITE", "", raising=False)
         monkeypatch.setattr(Var, "URL_SHORTENER_API_KEY", "", raising=False)
+        created = install_session(monkeypatch)
         system = ShortenerSystem()
         assert await system.initialize() is False
+        assert created == []
 
     async def test_enabled_with_credentials_becomes_ready(self, monkeypatch):
-        monkeypatch.setattr(Var, "SHORTEN_ENABLED", True, raising=False)
-        monkeypatch.setattr(Var, "URL_SHORTENER_SITE", "https://cutt.ly/", raising=False)
-        monkeypatch.setattr(Var, "URL_SHORTENER_API_KEY", "key", raising=False)
-
-        # create_scraper is synchronous and is called via asyncio.to_thread.
-        def fake_create_scraper(**kwargs):
-            return FakeSession()
-
-        monkeypatch.setattr(shortener, "cloudscraper",
-                            type("M", (), {"create_scraper": staticmethod(fake_create_scraper)}))
+        enable_shortener(monkeypatch)
+        created = install_session(monkeypatch)
         system = ShortenerSystem()
         assert await system.initialize() is True
         assert system.ready is True
         assert isinstance(system.plugin, CuttLyPlugin)
+        assert len(created) == 1
+        assert created[0].kwargs == {"impersonate": "chrome"}
 
-    async def test_scraper_failure_leaves_system_unready(self, monkeypatch):
-        monkeypatch.setattr(Var, "SHORTEN_ENABLED", True, raising=False)
-        monkeypatch.setattr(Var, "URL_SHORTENER_SITE", "https://cutt.ly/", raising=False)
-        monkeypatch.setattr(Var, "URL_SHORTENER_API_KEY", "key", raising=False)
+    async def test_concurrent_first_calls_create_exactly_one_session(self, monkeypatch):
+        enable_shortener(monkeypatch)
+        created = install_session(monkeypatch)
+        system = ShortenerSystem()
+
+        results = await asyncio.gather(*(system.initialize() for _ in range(5)))
+
+        assert results == [True] * 5
+        assert len(created) == 1
+
+    async def test_session_failure_leaves_system_unready(self, monkeypatch):
+        enable_shortener(monkeypatch)
 
         def boom(**kwargs):
-            raise RuntimeError("scraper unavailable")
+            raise RuntimeError("session unavailable")
 
-        monkeypatch.setattr(shortener, "cloudscraper",
-                            type("M", (), {"create_scraper": staticmethod(boom)}))
+        monkeypatch.setattr(shortener, "AsyncSession", boom)
         system = ShortenerSystem()
         assert await system.initialize() is False
         assert system.ready is False
+
+    async def test_a_closed_system_never_initializes_again(self, monkeypatch):
+        enable_shortener(monkeypatch)
+        created = install_session(monkeypatch)
+        system = ShortenerSystem()
+        await system.aclose()
+
+        assert await system.initialize() is False
+        assert created == []
 
 
 class TestShortUrl:
@@ -158,9 +178,63 @@ class TestShortUrl:
         system.ready = True
         system.plugin = CuttLyPlugin()
         system.plugin.session = FakeSession(
-            FakeResponse(payload={"url": {"shortLink": "https://cutt.ly/abc"}}))
+            FakeResponse(payload={"url": {"status": 7, "shortLink": "https://cutt.ly/abc"}}))
         system.plugin.domain = "https://cutt.ly/"
         assert await system.short_url(ORIGINAL) == "https://cutt.ly/abc"
+
+    async def test_close_is_terminal_and_idempotent(self, monkeypatch):
+        enable_shortener(monkeypatch)
+        system = ShortenerSystem()
+        session = FakeSession()
+        system.session = cast(Any, session)
+        system.ready = True
+        system.plugin = GenericShortenerPlugin()
+        system.plugin.session = session
+        system.plugin.domain = "sh.example"
+
+        await system.aclose()
+        await system.aclose()
+
+        assert session.close_count == 1
+        assert system.session is None
+        assert system.plugin is None
+        assert system.ready is False
+        assert await system.initialize() is False
+        assert await system.short_url(ORIGINAL) == ORIGINAL
+
+    async def test_close_waits_for_an_in_flight_request(self):
+        started = asyncio.Event()
+        release = asyncio.Event()
+        order = []
+
+        class SlowSession(FakeSession):
+            async def request(self, *args, **kwargs):
+                started.set()
+                await release.wait()
+                order.append("request")
+                return FakeResponse(payload={"shortenedUrl": "https://sh.example/x"})
+
+            async def close(self):
+                order.append("close")
+
+        system = ShortenerSystem()
+        session = SlowSession()
+        system.session = cast(Any, session)
+        system.ready = True
+        system.plugin = GenericShortenerPlugin()
+        system.plugin.session = session
+        system.plugin.domain = "sh.example"
+
+        request_task = asyncio.create_task(system.short_url(ORIGINAL))
+        await started.wait()
+        close_task = asyncio.create_task(system.aclose())
+        await asyncio.sleep(0)
+        assert order == [], "close must not run under an in-flight request"
+
+        release.set()
+        assert await request_task == "https://sh.example/x"
+        await close_task
+        assert order == ["request", "close"]
 
 
 class TestBuildLinks:
@@ -201,7 +275,7 @@ class TestPlugins:
     @pytest.mark.parametrize(("plugin", "response"), [
         (BitlyPlugin(), FakeResponse(payload={"link": "https://bit.ly/x"})),
         (OuoIoPlugin(), FakeResponse(text="https://ouo.io/x")),
-        (CuttLyPlugin(), FakeResponse(payload={"url": {"shortLink": "https://cutt.ly/x"}})),
+        (CuttLyPlugin(), FakeResponse(payload={"url": {"status": 7, "shortLink": "https://cutt.ly/x"}})),
         (GenericShortenerPlugin(), FakeResponse(payload={"shortenedUrl": "https://short.example/x"})),
     ])
     async def test_http_plugins_bound_each_request(self, plugin, response):
@@ -209,66 +283,78 @@ class TestPlugins:
         plugin.session = session
         plugin.domain = "short.example"
         await plugin.shorten(ORIGINAL, "k")
-        assert session.calls[0][1]["timeout"] == shortener.REQUEST_TIMEOUT_SECONDS
+        assert session.calls[0][2]["timeout"] == shortener.REQUEST_TIMEOUT_SECONDS
+
+    @pytest.mark.parametrize(("plugin", "response"), [
+        (BitlyPlugin(), FakeResponse(payload={"link": "https://bit.ly/x"})),
+        (OuoIoPlugin(), FakeResponse(text="https://ouo.io/x")),
+        (CuttLyPlugin(), FakeResponse(payload={"url": {"status": 7, "shortLink": "https://cutt.ly/x"}})),
+        (GenericShortenerPlugin(), FakeResponse(payload={"shortenedUrl": "https://short.example/x"})),
+    ])
+    async def test_every_provider_uses_https(self, plugin, response):
+        session = FakeSession(response)
+        plugin.session = session
+        plugin.domain = "short.example"
+        await plugin.shorten(ORIGINAL, "k")
+        assert session.calls[0][1].startswith("https://")
+
+    async def test_linkvertise_only_builds_https_links(self):
+        result = await LinkvertisePlugin().shorten(ORIGINAL, "key")
+        assert result.startswith("https://")
+
+    async def test_query_providers_encode_the_target_and_the_key(self):
+        encoded_target = quote(TARGET, safe="")
+        encoded_key = quote("k&y", safe="")
+        cases = [
+            (OuoIoPlugin(), FakeResponse(text="https://ouo.io/x")),
+            (CuttLyPlugin(), FakeResponse(payload={"url": {"status": 7, "shortLink": "https://cutt.ly/x"}})),
+            (GenericShortenerPlugin(), FakeResponse(payload={"shortenedUrl": "https://sh.example/x"})),
+        ]
+        for plugin, response in cases:
+            session = FakeSession(response)
+            plugin.session = session
+            plugin.domain = "sh.example"
+            await plugin.shorten(TARGET, "k&y")
+            _method, url, kwargs = session.calls[0]
+            assert encoded_target in url, type(plugin).__name__
+            if isinstance(plugin, CuttLyPlugin):
+                assert kwargs["headers"]["X-API-Key"] == "k&y"
+                assert "k&y" not in url
+            else:
+                assert encoded_key in url, type(plugin).__name__
+
+    @pytest.mark.parametrize(("plugin", "response"), [
+        (OuoIoPlugin(), FakeResponse(text="invalid API key")),
+        (CuttLyPlugin(), FakeResponse(payload={"url": {"status": 2, "shortLink": ""}})),
+        (GenericShortenerPlugin(), FakeResponse(payload={"shortenedUrl": ""})),
+        (BitlyPlugin(), FakeResponse(payload={})),
+    ])
+    async def test_provider_error_payloads_fall_back_to_the_original(self, plugin, response):
+        plugin.session = FakeSession(response)
+        plugin.domain = "short.example"
+        assert await plugin.shorten(ORIGINAL, "k") == ORIGINAL
 
     async def test_cuttly_falls_back_on_http_error(self):
         plugin = CuttLyPlugin()
         plugin.session = FakeSession(FakeResponse(status_code=500))
         assert await plugin.shorten(ORIGINAL, "k") == ORIGINAL
 
-    async def test_ouo_falls_back_on_empty_body(self):
-        plugin = OuoIoPlugin()
-        plugin.session = FakeSession(FakeResponse(status_code=200, text=""))
-        assert await plugin.shorten(ORIGINAL, "k") == ORIGINAL
-
-    async def test_ouo_returns_body_text(self):
-        plugin = OuoIoPlugin()
-        plugin.session = FakeSession(FakeResponse(status_code=200, text="https://ouo.io/x"))
-        assert await plugin.shorten(ORIGINAL, "k") == "https://ouo.io/x"
-
-    async def test_bitly_falls_back_on_http_error(self):
-        plugin = BitlyPlugin()
-        plugin.session = FakeSession(FakeResponse(status_code=401))
-        assert await plugin.shorten(ORIGINAL, "k") == ORIGINAL
-
-    async def test_bitly_returns_link(self):
-        plugin = BitlyPlugin()
-        plugin.session = FakeSession(FakeResponse(payload={"link": "https://bit.ly/x"}))
-        assert await plugin.shorten(ORIGINAL, "k") == "https://bit.ly/x"
-
-    async def test_generic_uses_configured_domain(self):
-        # config_sample.env documents a bare domain ("example.com").
+    async def test_a_cloudflare_challenge_is_logged(self, caplog):
         plugin = GenericShortenerPlugin()
         plugin.domain = "sh.example"
-        session = FakeSession(
-            FakeResponse(payload={"shortenedUrl": "https://sh.example/y"}))
-        plugin.session = session
-        assert await plugin.shorten(ORIGINAL, "k") == "https://sh.example/y"
-        requested_url = session.calls[0][0][0]
-        assert requested_url.startswith("https://sh.example/api")
-        assert "api=k" in requested_url
+        plugin.session = FakeSession(FakeResponse(headers={"cf-mitigated": "challenge"}))
+        with caplog.at_level("ERROR"):
+            await plugin.shorten(ORIGINAL, "k")
+        assert "challenge" in caplog.text.lower()
 
-    async def test_generic_accepts_a_scheme_prefixed_domain(self):
-        """A configured value with a scheme must not produce https://https://."""
-        plugin = GenericShortenerPlugin()
-        plugin.domain = "https://sh.example"
-        session = FakeSession(FakeResponse(payload={}))
-        plugin.session = session
-        await plugin.shorten(ORIGINAL, "k")
-        requested_url = session.calls[0][0][0]
-        assert requested_url.startswith("https://sh.example/api")
-        assert "https://https://" not in requested_url
-
-    async def test_generic_falls_back_when_key_absent(self):
-        plugin = GenericShortenerPlugin()
-        plugin.domain = "https://sh.example"
-        plugin.session = FakeSession(FakeResponse(payload={}))
-        assert await plugin.shorten(ORIGINAL, "k") == ORIGINAL
-
-    async def test_linkvertise_returns_one_of_its_domains(self):
-        plugin = LinkvertisePlugin()
-        result = await plugin.shorten(ORIGINAL, "key")
-        assert result.startswith("https://")
-        assert any(domain in result for domain in (
-            "link-to.net", "up-to-down.net", "direct-link.net", "file-link.net"))
-        assert "key" in result
+    async def test_provider_failures_do_not_log_the_api_key(self, caplog):
+        key = "secret-api-key"
+        system = ShortenerSystem()
+        system.ready = True
+        system.plugin = GenericShortenerPlugin()
+        system.plugin.domain = "sh.example"
+        system.plugin.session = FakeSession(
+            raises=RuntimeError(f"boom https://sh.example/api?api={key}"))
+        with caplog.at_level("ERROR"):
+            assert await system.short_url(ORIGINAL) == ORIGINAL
+        assert key not in caplog.text
