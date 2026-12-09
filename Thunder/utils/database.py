@@ -92,15 +92,21 @@ class Database:
         # One unique marker per invocation: concurrent probes (another bot
         # instance, /doctor during boot) must never delete each other's write.
         marker_id = f"preflight:{uuid.uuid4().hex}"
+        marker_written = False
         try:
             await collection.insert_one({"_id": marker_id})
+            marker_written = True
         finally:
-            try:
-                await collection.delete_one({"_id": marker_id})
-            except Exception as e:
-                # Best-effort cleanup: a failed delete must not mask the write
-                # result or turn a successful write into a reported failure.
-                logger.debug(f"Could not delete {PREFLIGHT_COLLECTION} marker: {e}")
+            # Only clean up a marker that may exist, and never let cleanup
+            # outlive the caller's timeout after a failed write.
+            if marker_written:
+                try:
+                    await collection.delete_one({"_id": marker_id})
+                except Exception as e:
+                    # A failed delete must not mask the write result or turn
+                    # a successful write into a reported failure.
+                    logger.debug(
+                        f"Could not delete {PREFLIGHT_COLLECTION} marker: {type(e).__name__}")
 
     def new_user(self, user_id: int) -> dict:
         try:
@@ -432,10 +438,10 @@ class Database:
                 )
                 return owner if result else None
             except Exception as e:
-                logger.error(f"Error updating ingest claim for {file_unique_id}: {e}", exc_info=True)
+                logger.error(f"Error updating ingest claim for {file_unique_id}: {type(e).__name__}")
                 raise
         except Exception as e:
-            logger.error(f"Error acquiring ingest claim for {file_unique_id}: {e}", exc_info=True)
+            logger.error(f"Error acquiring ingest claim for {file_unique_id}: {type(e).__name__}")
             raise
 
     async def renew_file_ingest_claim(
@@ -457,7 +463,7 @@ class Database:
             )
             return result.matched_count == 1
         except Exception as e:
-            logger.error(f"Error renewing ingest claim for {file_unique_id}: {e}", exc_info=True)
+            logger.error(f"Error renewing ingest claim for {file_unique_id}: {type(e).__name__}")
             raise
 
     async def release_file_ingest_claim(self, file_unique_id: str, owner: str) -> bool:
@@ -473,7 +479,7 @@ class Database:
                 logger.debug(f"Ingest claim for {file_unique_id} was no longer owned.")
             return result.deleted_count > 0
         except Exception as e:
-            logger.error(f"Error releasing ingest claim for {file_unique_id}: {e}", exc_info=True)
+            logger.error(f"Error releasing ingest claim for {file_unique_id}: {type(e).__name__}")
             return False
 
     async def is_file_ingest_claim_active(
@@ -492,7 +498,7 @@ class Database:
             claim = await self.file_ingest_locks_col.find_one(query, {"_id": 1})
             return bool(claim)
         except Exception as e:
-            logger.error(f"Error checking ingest claim for {file_unique_id}: {e}", exc_info=True)
+            logger.error(f"Error checking ingest claim for {file_unique_id}: {type(e).__name__}")
             raise
 
     async def close(self):
