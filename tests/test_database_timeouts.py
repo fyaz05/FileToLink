@@ -111,6 +111,36 @@ async def test_a_timed_out_operation_leaves_the_next_one_with_a_fresh_budget():
     assert [name for name, _timeout in calls] == ["slow", "fast"]
 
 
+async def test_writability_probe_shares_one_csot_budget():
+    from typing import cast
+
+    from pymongo.asynchronous.database import AsyncDatabase
+
+    seen = []
+
+    class Collection:
+        def with_options(self, **_kwargs):
+            return self
+
+        async def replace_one(self, *_args, **_kwargs):
+            seen.append(_csot.remaining())
+
+        async def drop(self):
+            seen.append(_csot.remaining())
+
+    class FakeDB:
+        def __getitem__(self, name):
+            return Collection()
+
+    instance = database.Database.__new__(database.Database)
+    instance.db = cast(AsyncDatabase, FakeDB())
+    await instance.verify_writable()
+
+    assert len(seen) == 2
+    assert all(value is not None for value in seen), "both commands share one context"
+    assert seen[1] <= seen[0]
+
+
 def test_pymongo_has_the_csot_support_requirements_ask_for():
     import pymongo
 

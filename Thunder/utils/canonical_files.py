@@ -178,11 +178,11 @@ async def touch_file_record(record: dict[str, Any], *, reused: bool = False) -> 
 
 
 async def _flush_touch_items() -> None:
-    if not _pending_touches:
-        return
-    items = list(_pending_touches.items())
-    _pending_touches.clear()
-    for public_hash, (_record, reused) in items:
+    # Pop one at a time: a cancellation mid-flush must leave the rest queued
+    # for the final drain instead of dropping the whole batch.
+    while _pending_touches:
+        public_hash, (_record, reused) = next(iter(_pending_touches.items()))
+        _pending_touches.pop(public_hash, None)
         try:
             await db.touch_file_record(public_hash, reused=reused)
         except Exception as e:
@@ -318,6 +318,7 @@ async def _wait_for_other_worker_canonical_record(file_unique_id: str) -> dict[s
 async def _recover_ambiguous_write(
     file_unique_id: str,
     stored_message: Message | None,
+    previous_record: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any] | None, Message | None, bool] | None:
     """Resolve a record write whose outcome is unknown; None when it cannot be.
 
@@ -336,6 +337,11 @@ async def _recover_ambiguous_write(
         # The write landed after all; the stored copy is the canonical message.
         _remember(existing)
         return existing, None, False
+    if (previous_record is not None
+            and existing.get("canonical_message_id") == previous_record.get("canonical_message_id")):
+        # The replacement did not commit: the stale record is still stored.
+        # Keep the new copy so the caller can serve it instead of the dead one.
+        return None
     schedule_touch_file_record(existing, reused=True)
     return existing, stored_message, True
 
@@ -463,7 +469,8 @@ async def get_or_create_canonical_file(
                         # The write may have committed before the CSOT expiry.
                         # If it did not, the stored copy stays orphaned rather
                         # than risk deleting the real canonical message.
-                        recovered = await _recover_ambiguous_write(file_unique_id, stored_message)
+                        recovered = await _recover_ambiguous_write(
+                            file_unique_id, stored_message, stale_record)
                         if recovered is not None:
                             return recovered
                     logger.error(f"Error creating canonical file for {file_unique_id}: {e}", exc_info=True)

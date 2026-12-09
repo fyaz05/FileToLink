@@ -98,11 +98,14 @@ class Database:
             write_concern=WriteConcern(w=1)
         )
         marker = {"_id": "preflight"}
-        await collection.replace_one(marker, {"_id": "preflight"}, upsert=True)
-        try:
-            await collection.drop()
-        except Exception as e:
-            logger.debug(f"Could not drop {PREFLIGHT_COLLECTION}: {e}")
+        # One budget for both commands: two independent 8 s bounds would
+        # outlast preflight's 12 s guard.
+        with db_timeout():
+            await collection.replace_one(marker, {"_id": "preflight"}, upsert=True)
+            try:
+                await collection.drop()
+            except Exception as e:
+                logger.debug(f"Could not drop {PREFLIGHT_COLLECTION}: {e}")
 
     def new_user(self, user_id: int) -> dict:
         try:
@@ -332,11 +335,9 @@ class Database:
             return False
 
     async def get_file_by_unique_id(self, file_unique_id: str) -> dict[str, Any] | None:
-        try:
-            return await self.files_col.find_one({"file_unique_id": file_unique_id})
-        except Exception as e:
-            logger.error(f"Error getting file by unique_id {file_unique_id}: {e}", exc_info=True)
-            return None
+        # Errors propagate: a lookup failure must not read as "no record",
+        # which would trigger a duplicate upload.
+        return await self.files_col.find_one({"file_unique_id": file_unique_id})
 
     async def get_file_by_hash(self, public_hash: str) -> dict[str, Any] | None:
         return await self.files_col.find_one({"public_hash": public_hash})
@@ -462,17 +463,19 @@ class Database:
     async def close(self):
         if not self._client:
             return
-        await self._client.close()
-        # pymongo can leave its cursor task pending; drain it, bounded.
-        current = asyncio.current_task()
-        pending = [
-            task for task in asyncio.all_tasks()
-            if task is not current and not task.done()
-            and "pymongo" in task.get_name()
-        ]
-        for task in pending:
-            task.cancel()
-        if pending:
-            await asyncio.wait(pending, timeout=2)
+        try:
+            await self._client.close()
+        finally:
+            # pymongo can leave its cursor task pending; drain it, bounded.
+            current = asyncio.current_task()
+            pending = [
+                task for task in asyncio.all_tasks()
+                if task is not current and not task.done()
+                and "pymongo" in task.get_name()
+            ]
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.wait(pending, timeout=2)
 
 db = Database(Var.DATABASE_URL, Var.DATABASE_NAME)
