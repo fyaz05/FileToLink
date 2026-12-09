@@ -8,7 +8,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
-from pymongo.errors import DuplicateKeyError
+from pymongo.errors import DuplicateKeyError, PyMongoError
 from pyrogram.types import Message
 
 from Thunder.bot import StreamBot
@@ -310,6 +310,31 @@ async def _wait_for_other_worker_canonical_record(file_unique_id: str) -> dict[s
     return None
 
 
+async def _recover_ambiguous_write(
+    file_unique_id: str,
+    stored_message: Message | None,
+) -> tuple[dict[str, Any] | None, Message | None, bool] | None:
+    """Resolve a record write whose outcome is unknown; None when it cannot be.
+
+    A timed-out write may still have committed. Re-reading by unique id tells
+    "our copy is canonical" apart from "another worker won" without copying again.
+    """
+    try:
+        existing = await db.get_file_by_unique_id(file_unique_id)
+    except Exception as e:
+        logger.warning(
+            f"Could not verify canonical write for {file_unique_id}: {type(e).__name__}")
+        return None
+    if not existing:
+        return None
+    if stored_message is not None and existing.get("canonical_message_id") == stored_message.id:
+        # The write landed after all; the stored copy is the canonical message.
+        _remember(existing)
+        return existing, None, False
+    schedule_touch_file_record(existing, reused=True)
+    return existing, stored_message, True
+
+
 def _merge_replacement_record(
     existing: dict[str, Any],
     refreshed: dict[str, Any]
@@ -429,6 +454,11 @@ async def get_or_create_canonical_file(
                             )
                     raise
                 except Exception as e:
+                    if isinstance(e, PyMongoError) and e.timeout:
+                        # The write may have committed before the CSOT expiry.
+                        recovered = await _recover_ambiguous_write(file_unique_id, stored_message)
+                        if recovered is not None:
+                            return recovered
                     logger.error(f"Error creating canonical file for {file_unique_id}: {e}", exc_info=True)
                     return None, stored_message, False
             finally:

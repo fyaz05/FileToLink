@@ -1137,3 +1137,147 @@ async def test_failed_canonical_lookup_is_not_cached(monkeypatch):
     with pytest.raises(PyMongoError):
         await canonical_files.get_file_by_hash("a" * 20)
     assert canonical_files._cache_by_hash == {}
+
+
+def _clear_canonical_caches(canonical_files) -> None:
+    canonical_files._cache_by_unique_id.clear()
+    canonical_files._cache_by_hash.clear()
+    canonical_files._cache_by_message_id.clear()
+
+
+def _ingest_source():
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        id=9,
+        chat=SimpleNamespace(id=5),
+        document=SimpleNamespace(file_unique_id="uid-1", file_size=1234, file_name="video.mp4"),
+        audio=None,
+        photo=None,
+        sticker=None,
+        animation=None,
+        video=None,
+        voice=None,
+        video_note=None,
+    )
+
+
+def _ingest_stored(message_id: int):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        id=message_id,
+        document=SimpleNamespace(
+            file_unique_id="uid-1", file_size=1234, file_name="video.mp4", mime_type="video/mp4"),
+        audio=None,
+        photo=None,
+        sticker=None,
+        animation=None,
+        video=None,
+        voice=None,
+        video_note=None,
+    )
+
+
+async def test_ambiguous_canonical_write_keeps_the_committed_copy(monkeypatch):
+    """Regression: a CSOT expiry after commit must not delete the canonical BIN copy."""
+    from pymongo.errors import ExecutionTimeout
+
+    from Thunder.utils import canonical_files
+
+    committed: dict = {}
+    released = []
+    touched = []
+
+    async def fake_get_by_uid(_uid, **_kwargs):
+        return committed.get("record")
+
+    async def fake_claim(_uid, ttl_seconds=None):
+        return True
+
+    async def fake_release(uid):
+        released.append(uid)
+
+    async def fake_create(record):
+        committed["record"] = record
+        raise ExecutionTimeout("write timed out", 50)
+
+    def fake_schedule(record, *, reused=False):
+        touched.append((record, reused))
+
+    stored = _ingest_stored(88)
+
+    async def fake_copy(_msg):
+        return as_message(stored)
+
+    _clear_canonical_caches(canonical_files)
+    monkeypatch.setattr(canonical_files.db, "get_file_by_unique_id", fake_get_by_uid)
+    monkeypatch.setattr(canonical_files.db, "acquire_file_ingest_claim", fake_claim)
+    monkeypatch.setattr(canonical_files.db, "release_file_ingest_claim", fake_release)
+    monkeypatch.setattr(canonical_files.db, "create_file_record", fake_create)
+    monkeypatch.setattr(canonical_files, "schedule_touch_file_record", fake_schedule)
+
+    record, stored_msg, reused = await canonical_files.get_or_create_canonical_file(
+        as_message(_ingest_source()), fake_copy)
+
+    assert record is committed["record"]
+    assert record["canonical_message_id"] == 88
+    assert stored_msg is None, "the stored copy is canonical and must not be deleted"
+    assert reused is False
+    assert touched == []
+    assert released == ["uid-1"]
+    _clear_canonical_caches(canonical_files)
+
+
+async def test_ambiguous_canonical_write_yields_to_another_worker(monkeypatch):
+    """When someone else's record won, return our copy for the caller to delete."""
+    from pymongo.errors import ExecutionTimeout
+
+    from Thunder.utils import canonical_files
+
+    other = {
+        "file_unique_id": "uid-1",
+        "public_hash": "0" * 20,
+        "canonical_message_id": 77,
+        "seen_count": 1,
+        "reuse_count": 0,
+    }
+    committed: dict = {}
+    touched = []
+
+    async def fake_get_by_uid(_uid, **_kwargs):
+        return committed.get("record")
+
+    async def fake_claim(_uid, ttl_seconds=None):
+        return True
+
+    async def fake_release(_uid):
+        return True
+
+    async def fake_create(_record):
+        committed["record"] = other
+        raise ExecutionTimeout("write timed out", 50)
+
+    def fake_schedule(record, *, reused=False):
+        touched.append((record, reused))
+
+    stored = _ingest_stored(88)
+
+    async def fake_copy(_msg):
+        return as_message(stored)
+
+    _clear_canonical_caches(canonical_files)
+    monkeypatch.setattr(canonical_files.db, "get_file_by_unique_id", fake_get_by_uid)
+    monkeypatch.setattr(canonical_files.db, "acquire_file_ingest_claim", fake_claim)
+    monkeypatch.setattr(canonical_files.db, "release_file_ingest_claim", fake_release)
+    monkeypatch.setattr(canonical_files.db, "create_file_record", fake_create)
+    monkeypatch.setattr(canonical_files, "schedule_touch_file_record", fake_schedule)
+
+    record, stored_msg, reused = await canonical_files.get_or_create_canonical_file(
+        as_message(_ingest_source()), fake_copy)
+
+    assert record is other
+    assert stored_msg is as_message(stored)
+    assert reused is True
+    assert touched == [(other, True)]
+    _clear_canonical_caches(canonical_files)

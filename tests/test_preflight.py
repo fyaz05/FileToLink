@@ -472,9 +472,30 @@ async def test_unreachable_database_warns_because_it_may_be_a_blip():
     assert results[0][0] == preflight.WARN
 
 
-def test_check_timeout_outlasts_pymongo_server_selection():
-    """pymongo's 10 s timeout must fire first so its rich guidance is reachable."""
-    assert preflight.CHECK_TIMEOUT_SECONDS > 10
+def test_check_timeout_outlasts_the_database_csot_bound():
+    """The driver's classified timeout must fire first so its guidance is reachable."""
+    from Thunder.utils.timeouts import DB_OPERATION_TIMEOUT_SECONDS
+
+    assert preflight.CHECK_TIMEOUT_SECONDS > DB_OPERATION_TIMEOUT_SECONDS
+
+
+async def test_a_csot_timeout_is_a_transient_warning_not_a_login_failure():
+    from pymongo.errors import ExecutionTimeout, NetworkTimeout
+
+    for error in (ExecutionTimeout("ping timed out", 50), NetworkTimeout("read timed out")):
+        status, text = (await preflight.check_database(FakeDatabase(ping_error=error)))[0]
+        assert status == preflight.WARN, type(error).__name__
+        assert "did not answer in time" in text
+        assert "login" not in text.lower()
+        assert type(error).__name__ not in text
+
+
+def test_csot_timeouts_are_described_and_classified_as_transient():
+    from pymongo.errors import ExecutionTimeout, NetworkTimeout
+
+    for error in (ExecutionTimeout("ping timed out", 50), NetworkTimeout("read timed out")):
+        assert preflight._describe(error) == "the database did not answer in time"
+        assert preflight.is_transient(error)
 
 
 def test_asyncio_timeout_is_described_without_a_class_name():

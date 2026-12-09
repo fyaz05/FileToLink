@@ -10,12 +10,20 @@ from pymongo.errors import ConfigurationError, DuplicateKeyError, InvalidURI
 
 from Thunder.utils.config_values import ConfigError
 from Thunder.utils.logger import logger
+from Thunder.utils.timeouts import (
+    DB_INDEX_TIMEOUT_SECONDS,
+    DB_OPERATION_TIMEOUT_SECONDS,
+    db_timeout,
+)
 from Thunder.vars import Var
 
 PREFLIGHT_COLLECTION = "_preflight"
 
 class Database:
     def __init__(self, uri: str, database_name: str, *args, **kwargs):
+        # CSOT bounds each operation end to end. The legacy options below are
+        # connection settings only: while CSOT is active it supersedes them.
+        kwargs.setdefault("timeoutMS", int(DB_OPERATION_TIMEOUT_SECONDS * 1000))
         kwargs.setdefault("serverSelectionTimeoutMS", 10000)
         kwargs.setdefault("connectTimeoutMS", 20000)
         try:
@@ -50,26 +58,28 @@ class Database:
 
     async def ensure_indexes(self, *, raise_on_error: bool = True) -> bool:
         try:
-            await self.banned_users_col.create_index("user_id", unique=True)
-            await self.banned_channels_col.create_index("channel_id", unique=True)
-            await self.token_col.create_index("token", unique=True)
-            await self.authorized_users_col.create_index("user_id", unique=True)
-            try:
-                await self.col.create_index("id", unique=True)
-            except DuplicateKeyError:
-                logger.warning("Duplicate users found, deduplicating...")
-                await self._deduplicate_users()
-                await self.col.create_index("id", unique=True)
-            await self.token_col.create_index("expires_at", expireAfterSeconds=0)
-            await self.token_col.create_index("activated")
-            await self.restart_message_col.create_index("message_id", unique=True)
-            await self.restart_message_col.create_index("timestamp", expireAfterSeconds=3600)
-            await self.files_col.create_index("file_unique_id", unique=True)
-            await self.files_col.create_index("public_hash", unique=True)
-            await self.files_col.create_index("canonical_message_id", unique=True)
-            await self.files_col.create_index("created_at")
-            await self.files_col.create_index("last_seen_at")
-            await self.file_ingest_locks_col.create_index("expires_at", expireAfterSeconds=0)
+            # One absolute budget for the whole build; each index gets what is left.
+            with db_timeout(DB_INDEX_TIMEOUT_SECONDS):
+                await self.banned_users_col.create_index("user_id", unique=True)
+                await self.banned_channels_col.create_index("channel_id", unique=True)
+                await self.token_col.create_index("token", unique=True)
+                await self.authorized_users_col.create_index("user_id", unique=True)
+                try:
+                    await self.col.create_index("id", unique=True)
+                except DuplicateKeyError:
+                    logger.warning("Duplicate users found, deduplicating...")
+                    await self._deduplicate_users()
+                    await self.col.create_index("id", unique=True)
+                await self.token_col.create_index("expires_at", expireAfterSeconds=0)
+                await self.token_col.create_index("activated")
+                await self.restart_message_col.create_index("message_id", unique=True)
+                await self.restart_message_col.create_index("timestamp", expireAfterSeconds=3600)
+                await self.files_col.create_index("file_unique_id", unique=True)
+                await self.files_col.create_index("public_hash", unique=True)
+                await self.files_col.create_index("canonical_message_id", unique=True)
+                await self.files_col.create_index("created_at")
+                await self.files_col.create_index("last_seen_at")
+                await self.file_ingest_locks_col.create_index("expires_at", expireAfterSeconds=0)
 
             logger.debug("Database indexes ensured.")
             return True

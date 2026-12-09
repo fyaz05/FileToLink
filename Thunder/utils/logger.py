@@ -30,7 +30,39 @@ logging.logProcesses = False
 
 log_queue = queue.Queue(maxsize=10000)
 
-formatter = logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+
+def _database_secrets() -> set[str]:
+    """Credential fragments from DATABASE_URL that must never reach a log line."""
+    uri = os.getenv("DATABASE_URL", "").strip()
+    _scheme, separator, rest = uri.partition("://")
+    if not separator:
+        return set()
+    userinfo, at, _host = rest.rpartition("@")
+    if not at or not userinfo:
+        return set()
+    secrets = {userinfo}
+    _user, colon, password = userinfo.partition(":")
+    # Very short passwords would redact half the log; userinfo still covers them.
+    if colon and len(password) >= 4:
+        secrets.add(password)
+    return secrets
+
+
+def redact_secrets(text: str) -> str:
+    """Hide configured database credentials, including inside tracebacks."""
+    for secret in sorted(_database_secrets(), key=len, reverse=True):
+        text = text.replace(secret, "***")
+    return text
+
+
+class RedactingFormatter(logging.Formatter):
+    """Format first, so credentials are stripped from messages and tracebacks alike."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return redact_secrets(super().format(record))
+
+
+formatter = RedactingFormatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 
 first_warning: str | None = None
 

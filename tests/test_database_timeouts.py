@@ -1,0 +1,111 @@
+"""CSOT budgets: the client safety net, per-call overrides, and no deadline leaks."""
+import asyncio
+
+import pytest
+from pymongo import _csot
+from pymongo.errors import ExecutionTimeout
+
+from Thunder.utils import database, preflight, tokens
+from Thunder.utils.timeouts import (
+    DB_BULK_TIMEOUT_SECONDS,
+    DB_OPERATION_TIMEOUT_SECONDS,
+    DB_SAMPLE_TIMEOUT_SECONDS,
+    db_timeout,
+)
+
+
+def test_database_client_carries_the_default_csot_timeout(monkeypatch):
+    captured = {}
+
+    class FakeDatabaseHandle:
+        def __getattr__(self, name):
+            return object()
+
+    class FakeClient:
+        def __init__(self, uri, *args, **kwargs):
+            captured.update(kwargs)
+
+        def __getitem__(self, name):
+            return FakeDatabaseHandle()
+
+    monkeypatch.setattr(database, "AsyncMongoClient", FakeClient)
+    database.Database("mongodb://localhost:27017", "test")
+    assert captured["timeoutMS"] == int(DB_OPERATION_TIMEOUT_SECONDS * 1000)
+
+    captured.clear()
+    database.Database("mongodb://localhost:27017", "test", timeoutMS=1234)
+    assert captured["timeoutMS"] == 1234
+
+
+async def test_sample_lookup_runs_under_its_own_budget():
+    """The sample's 5 s wait_for must outlast the driver bound, not lose to it."""
+    seen = []
+
+    class Files:
+        async def find_one(self, *args, **kwargs):
+            seen.append(_csot.get_timeout())
+            return {"canonical_message_id": 7}
+
+    class FakeDB:
+        files_col = Files()
+
+    assert await preflight.sample_message_id(FakeDB()) == 7
+    assert seen == [DB_SAMPLE_TIMEOUT_SECONDS]
+
+
+async def test_bulk_token_listing_uses_the_bulk_budget(monkeypatch):
+    seen = []
+
+    class Cursor:
+        async def to_list(self, length=None):
+            seen.append(_csot.get_timeout())
+            return []
+
+    class Collection:
+        def find(self, *args, **kwargs):
+            return Cursor()
+
+    monkeypatch.setattr(tokens.db, "authorized_users_col", Collection())
+    assert await tokens.list_allowed() == []
+    assert seen == [DB_BULK_TIMEOUT_SECONDS]
+
+
+def test_nested_db_timeouts_only_shorten():
+    with db_timeout(8):
+        outer = _csot.remaining()
+        assert outer is not None
+        with db_timeout(30):
+            # TIMEOUT reflects the inner value, but the effective deadline is the min.
+            inner = _csot.remaining()
+            assert inner is not None
+            assert inner <= outer
+
+
+async def test_a_task_created_inside_a_timeout_inherits_its_deadline():
+    """Why contexts wrap single awaits: child tasks copy the absolute deadline."""
+    seen = {}
+
+    async def child():
+        seen["timeout"] = _csot.get_timeout()
+
+    with db_timeout(4):
+        task = asyncio.create_task(child())
+    await task
+    assert seen["timeout"] == 4
+
+
+async def test_a_timed_out_operation_leaves_the_next_one_with_a_fresh_budget():
+    calls = []
+
+    async def operation(name):
+        calls.append((name, _csot.get_timeout()))
+        if name == "slow":
+            raise ExecutionTimeout("operation timed out", 50)
+        return "ok"
+
+    with db_timeout(1):
+        with pytest.raises(ExecutionTimeout):
+            await operation("slow")
+    with db_timeout(1):
+        assert await operation("fast") == "ok"
+    assert [name for name, _timeout in calls] == ["slow", "fast"]
