@@ -9,4 +9,4 @@ psutil
 python-dotenv
 speedtest-cli
 # uvloop is Unix-only; bot falls back to standard asyncio on Windows.
-uvloop>=0.22.1; sys_platform != "win32" and sys_platform != "cygwin"
+uvloop>=0.23; sys_platform != "win32" and sys_platform != "cygwin"
