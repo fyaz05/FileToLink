@@ -555,6 +555,19 @@ async def test_a_read_only_write_error_is_not_masked_by_cleanup():
     assert raised.value.code == 13
 
 
+async def test_a_cancelled_probe_still_deletes_its_marker():
+    collection = PreflightCollection()
+
+    async def cancel_insert(_document):
+        raise asyncio.CancelledError
+
+    collection._on_insert = cancel_insert
+    with pytest.raises(asyncio.CancelledError):
+        await preflight_database(collection).verify_writable()
+
+    assert collection.deleted == collection.inserted
+
+
 async def test_a_delete_failure_after_a_successful_write_does_not_fail_the_probe():
     collection = PreflightCollection(delete_error=OperationFailure("network", code=89))
 

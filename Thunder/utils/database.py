@@ -92,13 +92,15 @@ class Database:
         # One unique marker per invocation: concurrent probes (another bot
         # instance, /doctor during boot) must never delete each other's write.
         marker_id = f"preflight:{uuid.uuid4().hex}"
-        await collection.insert_one({"_id": marker_id})
         try:
-            await collection.delete_one({"_id": marker_id})
-        except Exception as e:
-            # Best-effort cleanup: a failed delete must not mask the write
-            # result or turn a successful write into a reported failure.
-            logger.debug(f"Could not delete {PREFLIGHT_COLLECTION} marker: {e}")
+            await collection.insert_one({"_id": marker_id})
+        finally:
+            try:
+                await collection.delete_one({"_id": marker_id})
+            except Exception as e:
+                # Best-effort cleanup: a failed delete must not mask the write
+                # result or turn a successful write into a reported failure.
+                logger.debug(f"Could not delete {PREFLIGHT_COLLECTION} marker: {e}")
 
     def new_user(self, user_id: int) -> dict:
         try:
