@@ -70,6 +70,7 @@ class Database:
             await self.files_col.create_index("canonical_message_id", unique=True)
             await self.files_col.create_index("created_at")
             await self.files_col.create_index("last_seen_at")
+            # TTL is cleanup only: claim ownership is enforced by owner tokens.
             await self.file_ingest_locks_col.create_index("expires_at", expireAfterSeconds=0)
 
             logger.debug("Database indexes ensured.")
