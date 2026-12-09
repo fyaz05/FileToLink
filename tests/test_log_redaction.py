@@ -30,6 +30,13 @@ def test_leaves_text_alone_when_the_uri_has_no_credentials(monkeypatch):
     assert redact_secrets("plain text") == "plain text"
 
 
+def test_a_bare_username_is_not_treated_as_a_secret(monkeypatch):
+    """Redacting a username would mangle ordinary words such as "admin"."""
+    monkeypatch.setenv("DATABASE_URL", "mongodb://admin@db.example:27017/thunder")
+    text = "admin user updated admin settings"
+    assert redact_secrets(text) == text
+
+
 def test_formatter_redacts_credentials_from_tracebacks(monkeypatch):
     monkeypatch.setenv("DATABASE_URL", URI)
     formatter = RedactingFormatter("%(message)s")

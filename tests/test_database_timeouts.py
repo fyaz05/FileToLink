@@ -114,6 +114,6 @@ async def test_a_timed_out_operation_leaves_the_next_one_with_a_fresh_budget():
 def test_pymongo_has_the_csot_support_requirements_ask_for():
     import pymongo
 
-    major, minor = (int(part) for part in pymongo.version_tuple[:2])
-    assert (major, minor) >= (4, 20)
+    major, minor, patch = (int(part) for part in pymongo.version_tuple[:3])
+    assert (major, minor, patch) >= (4, 20, 1)
     assert callable(pymongo.timeout)

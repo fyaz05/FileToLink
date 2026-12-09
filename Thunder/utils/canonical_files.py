@@ -461,6 +461,8 @@ async def get_or_create_canonical_file(
                 except Exception as e:
                     if isinstance(e, PyMongoError) and e.timeout:
                         # The write may have committed before the CSOT expiry.
+                        # If it did not, the stored copy stays orphaned rather
+                        # than risk deleting the real canonical message.
                         recovered = await _recover_ambiguous_write(file_unique_id, stored_message)
                         if recovered is not None:
                             return recovered

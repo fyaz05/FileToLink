@@ -18,7 +18,9 @@ DB_SAMPLE_TIMEOUT_SECONDS = 3.0
 # Whole-result listings (to_list) are one CSOT operation, not one per batch.
 DB_BULK_TIMEOUT_SECONDS = 30.0
 # Index builds on a large collection legitimately outlast a normal operation.
-DB_INDEX_TIMEOUT_SECONDS = 120.0
+# One absolute budget for the whole build; a slow build degrades readiness but
+# never blocks serving.
+DB_INDEX_TIMEOUT_SECONDS = 300.0
 
 
 def db_timeout(seconds: float = DB_OPERATION_TIMEOUT_SECONDS) -> AbstractContextManager[Any]:

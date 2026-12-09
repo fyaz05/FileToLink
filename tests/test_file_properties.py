@@ -1,4 +1,5 @@
-"""get_messages returns a bare Message for one id and a list for several."""
+"""Message fetching helpers: raw invokes that surface flood waits."""
+import ast
 from pathlib import Path
 from typing import cast
 
@@ -96,8 +97,22 @@ async def test_fetch_message_surfaces_a_flood_wait():
     assert fake.invokes[0][1] == 0
 
 
+async def test_fetch_messages_with_no_ids_does_not_touch_the_client():
+    class Untouchable:
+        async def resolve_peer(self, chat_id):
+            raise AssertionError("must not resolve a peer for an empty id list")
+
+    assert await fetch_messages(cast(Client, Untouchable()), -100123, []) == []
+
+
 def test_no_runtime_code_still_calls_client_get_messages():
     """get_messages hardcodes sleep_threshold=-1; use fetch_messages instead."""
     root = Path(__file__).resolve().parent.parent / "Thunder"
-    offenders = [str(path) for path in root.rglob("*.py") if ".get_messages(" in path.read_text(encoding="utf-8")]
+    offenders = []
+    for path in root.rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                    and node.func.attr == "get_messages"):
+                offenders.append(f"{path}:{node.lineno}")
     assert offenders == []

@@ -3,8 +3,8 @@ aiohttp>=3.14
 cloudscraper
 minijinja
 wzgram
-# 4.20 adds CSOT (pymongo.timeout), used to bound every awaited operation.
-pymongo>=4.20
+# 4.20 adds CSOT (pymongo.timeout); 4.20.1 fixes command monitoring on cancellation.
+pymongo>=4.20.1
 psutil
 python-dotenv
 speedtest-cli

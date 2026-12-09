@@ -40,10 +40,14 @@ def _database_secrets() -> set[str]:
     userinfo, at, _host = rest.rpartition("@")
     if not at or not userinfo:
         return set()
+    user, colon, password = userinfo.partition(":")
+    if not colon:
+        # A bare username is not a credential; redacting it would mangle
+        # ordinary words such as "admin" in every log line.
+        return set()
     secrets = {userinfo}
-    _user, colon, password = userinfo.partition(":")
     # Very short passwords would redact half the log; userinfo still covers them.
-    if colon and len(password) >= 4:
+    if len(password) >= 4:
         secrets.add(password)
     return secrets
 
