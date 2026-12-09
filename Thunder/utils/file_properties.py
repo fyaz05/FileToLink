@@ -43,6 +43,7 @@ async def fetch_messages(
     ids = [message_ids] if isinstance(message_ids, int) else list(message_ids)
     if not ids:
         return []
+    # Telegram caps GetMessages at 200 ids; every caller today is well below it.
     peer = await client.resolve_peer(chat_id)
     input_ids = [raw.types.InputMessageID(id=message_id) for message_id in ids]
     if isinstance(peer, raw.types.InputPeerChannel):

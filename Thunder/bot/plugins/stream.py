@@ -520,6 +520,7 @@ async def process_batch(
         except Exception as e:
             logger.error(f"Error getting messages in batch: {e}", exc_info=True)
             messages = []
+            failed += len(batch_ids)
         for m in messages:
             if m.media:
                 links = await process_single(bot, msg, m, None, shortener_val, original_request_msg=msg)

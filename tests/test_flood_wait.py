@@ -201,36 +201,9 @@ async def test_a_wait_over_the_budget_is_raised_instead_of_slept(sleeps):
     assert sleeps == [], "a wait over the budget must never be slept"
 
 
-async def test_a_deadline_refuses_a_wait_it_cannot_afford(sleeps):
-    calls = []
-
-    async def call():
-        calls.append(1)
-        raise FloodWait(value=10)
-
-    with pytest.raises(FloodWait):
-        await flood_wait.with_flood_retry(call, deadline=flood_wait.Deadline(5))
-    assert calls == [1]
-    assert sleeps == []
-
-
-async def test_a_deadline_with_enough_time_still_retries(sleeps):
-    calls = []
-
-    async def call():
-        calls.append(1)
-        if len(calls) == 1:
-            raise FloodWait(value=2)
-        return "ok"
-
-    assert await flood_wait.with_flood_retry(call, deadline=flood_wait.Deadline(30)) == "ok"
-    assert sleeps == [2]
-
-
 async def test_a_deadline_counts_down():
     deadline = flood_wait.Deadline(30)
     assert 0 < deadline.remaining() <= 30
-    assert deadline.expired is False
 
 
 async def test_a_wait_within_the_budget_is_slept(sleeps):

@@ -14,7 +14,7 @@ from urllib.parse import quote, unquote
 from aiohttp import web
 from bson.errors import BSONError
 from pymongo.errors import PyMongoError
-from pyrogram.errors import Flood
+from pyrogram.errors import Flood, MessageIdInvalid
 from pyrogram.types import Message
 
 from Thunder import StartTime, __version__
@@ -347,48 +347,50 @@ async def _serve_media_response(
     try:
         iterator = stream.__aiter__()
         while True:
+            # Only the source fetch may use the setup budget. Every client
+            # write gets the idle budget, so a slow reader cannot hold a slot
+            # for the whole setup deadline.
             if first_chunk and deadline is not None:
-                wait = deadline.remaining()
+                fetch_wait = deadline.remaining()
             else:
-                wait = idle_timeout
-            if wait <= 0:
+                fetch_wait = idle_timeout
+            if fetch_wait <= 0:
                 raise TimeoutError("the setup deadline expired before the first chunk")
 
             try:
-                # The same budget covers the source fetch and the client write,
-                # so neither a stalled Telegram stream nor a non-reading client
-                # can hold a slot forever.
-                async with asyncio.timeout(wait):
+                async with asyncio.timeout(fetch_wait):
                     chunk = await anext(iterator)
                     first_chunk = False
-
-                    if bytes_to_skip > 0:
-                        if len(chunk) <= bytes_to_skip:
-                            bytes_to_skip -= len(chunk)
-                            continue
-                        chunk = chunk[bytes_to_skip:]
-                        bytes_to_skip = 0
-
-                    remaining = content_length - bytes_sent
-                    if len(chunk) > remaining:
-                        chunk = chunk[:remaining]
-
-                    if chunk:
-                        if not request.get(HEADERS_SENT_KEY):
-                            await response.prepare(request)
-                            # After prepare(), an HTTPException wedges the connection instead of aborting it.
-                            request[HEADERS_SENT_KEY] = True
-                        await response.write(chunk)
-                        bytes_sent += len(chunk)
             except StopAsyncIteration:
                 break
+
+            if bytes_to_skip > 0:
+                if len(chunk) <= bytes_to_skip:
+                    bytes_to_skip -= len(chunk)
+                    continue
+                chunk = chunk[bytes_to_skip:]
+                bytes_to_skip = 0
+
+            remaining = content_length - bytes_sent
+            if len(chunk) > remaining:
+                chunk = chunk[:remaining]
+
+            if chunk:
+                async with asyncio.timeout(idle_timeout):
+                    if not request.get(HEADERS_SENT_KEY):
+                        await response.prepare(request)
+                        # After prepare(), an HTTPException wedges the connection instead of aborting it.
+                        request[HEADERS_SENT_KEY] = True
+                    await response.write(chunk)
+                bytes_sent += len(chunk)
 
             if bytes_sent >= content_length:
                 break
     finally:
         try:
             await asyncio.wait_for(stream.aclose(), STREAM_CLOSE_TIMEOUT_SECONDS)
-        except (TimeoutError, RuntimeError) as e:
+        except Exception as e:
+            # Never mask the error that unwound the stream.
             logger.warning(f"Media stream close did not finish cleanly: {type(e).__name__}")
 
     if bytes_sent < content_length:
@@ -615,13 +617,16 @@ async def media_preview(request: web.Request):
             f"Client error in preview: {type(e).__name__} - {e}",
             exc_info=True)
         raise web.HTTPNotFound(text="Resource not found", headers=CORS_HEADERS) from e
+    except MessageIdInvalid as e:
+        raise web.HTTPNotFound(text="Resource not found", headers=CORS_HEADERS) from e
     except Flood as e:
         retry_after = max(1, round(flood_wait_seconds(e)))
         logger.warning(f"Preview throttled by Telegram; retry after {retry_after}s")
-        raise web.HTTPServiceUnavailable(
-            text="Telegram is throttling this request. Please retry shortly.",
-            headers={**CORS_HEADERS, "Retry-After": str(retry_after)},
-        ) from e
+        raise _unavailable(
+            "Telegram is throttling this request. Please retry shortly.", retry_after) from e
+    except TimeoutError as e:
+        logger.warning("Preview timed out waiting for Telegram")
+        raise _unavailable("Telegram did not answer in time. Please retry shortly.") from e
     except Exception as e:
         error_id = secrets.token_hex(6)
         logger.error(f"Preview error {error_id}: {e}", exc_info=True)
@@ -660,7 +665,10 @@ async def _deliver_media(
         raise web.HTTPNotFound(text="Resource not found", headers=CORS_HEADERS) from e
     except web.HTTPException as e:
         if request.get(HEADERS_SENT_KEY):
-            raise
+            # aiohttp appends an HTTPException body to the already-prepared
+            # response; a non-HTTP error aborts the connection instead.
+            logger.debug(f"{label} HTTP error after headers sent: {e}")
+            raise ConnectionResetError(f"{label} stream failed after headers were sent") from e
         logger.warning(f"HTTP exception in {label} stream: {e}")
         raise
     except TimeoutError as e:

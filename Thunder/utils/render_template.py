@@ -5,6 +5,7 @@ import urllib.parse
 from pathlib import Path
 
 import minijinja
+from pyrogram.errors import FloodPremiumWait, FloodWait
 
 from Thunder.bot import StreamBot
 from Thunder.server.exceptions import InvalidHash
@@ -127,7 +128,7 @@ async def render_page(message_id: int, secure_hash: str) -> str:
             max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
         )
 
-        if not message:
+        if not message or getattr(message, "empty", False):
             raise InvalidHash("Message not found")
 
         file_unique_id = get_uniqid(message)
@@ -144,6 +145,10 @@ async def render_page(message_id: int, secure_hash: str) -> str:
             mime_type=get_mime_type(message),
             file_size=get_fsize(message),
         )
+    except (InvalidHash, FloodWait, FloodPremiumWait, TimeoutError) as e:
+        # Expected outcomes: the caller maps them to 404/503.
+        logger.debug(f"render_page could not render {message_id}: {type(e).__name__}")
+        raise
     except Exception as e:
         logger.error(
             f"Error in render_page for message_id {message_id} and hash {secure_hash}: {e}",

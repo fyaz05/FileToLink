@@ -571,6 +571,20 @@ async def test_a_watch_page_flood_returns_503_with_retry_after(server, monkeypat
             await response.read()
 
 
+async def test_a_watch_page_timeout_returns_503(server, monkeypatch):
+    base, _ = server
+    root = base.rsplit("/", 1)[0]
+
+    async def timed_out(*_args, **_kwargs):
+        raise TimeoutError
+
+    monkeypatch.setattr(sr, "render_page", timed_out)
+    async with aiohttp.ClientSession() as session:
+        async with session.get(f"{root}/watch/1234567890abcdef") as response:
+            assert response.status == 503
+            await response.read()
+
+
 async def test_preview_pages_are_not_cached(server, monkeypatch):
     base, _ = server
     root = base.rsplit("/", 1)[0]
