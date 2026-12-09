@@ -182,6 +182,48 @@ class TestClaimLifecycle:
 
         assert released == [("uid-1", "owner-a")]
 
+    async def test_guard_releases_when_the_body_is_cancelled(self, monkeypatch):
+        released = []
+
+        async def fake_release(uid, owner):
+            released.append((uid, owner))
+            return True
+
+        monkeypatch.setattr(canonical_files.db, "release_file_ingest_claim", fake_release)
+
+        with pytest.raises(asyncio.CancelledError):
+            async with canonical_files._claim_guard("uid-1", "owner-a"):
+                raise asyncio.CancelledError
+
+        assert released == [("uid-1", "owner-a")]
+
+    async def test_a_cancel_during_release_still_joins_the_renewer(self, monkeypatch):
+        release_started = asyncio.Event()
+        renewer_finished = asyncio.Event()
+
+        async def slow_release(_uid, _owner):
+            release_started.set()
+            await asyncio.Event().wait()
+
+        async def renewer(_uid, _owner, stop):
+            await stop.wait()
+            renewer_finished.set()
+
+        monkeypatch.setattr(canonical_files.db, "release_file_ingest_claim", slow_release)
+        monkeypatch.setattr(canonical_files, "_renew_claim_loop", renewer)
+
+        async def body():
+            async with canonical_files._claim_guard("uid-1", "owner-a"):
+                pass
+
+        task = asyncio.create_task(body())
+        await release_started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert renewer_finished.is_set()
+
     async def test_guard_does_not_cancel_an_in_flight_renewal(self, monkeypatch):
         started = asyncio.Event()
         release = asyncio.Event()

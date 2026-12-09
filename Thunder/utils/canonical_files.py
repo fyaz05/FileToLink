@@ -401,16 +401,18 @@ async def _claim_guard(file_unique_id: str, owner: str):
         # Stop first: a cancellation during release must not leave the
         # renewer holding the claim for the process lifetime.
         stop.set()
-        await db.release_file_ingest_claim(file_unique_id, owner)
-        # Never cancel a renewal: it may be inside a PyMongo call, and
-        # cancelling one is a fatal interrupt for the driver. A bounded wait
-        # is enough; a pending renewer exits on its own after its call.
-        done, _pending = await asyncio.wait({renewal}, timeout=_CLAIM_RENEWER_JOIN_SECONDS)
-        if renewal in done and not renewal.cancelled():
-            try:
-                renewal.result()
-            except Exception as e:
-                logger.debug(f"Ingest claim renewer ended with {type(e).__name__}")
+        try:
+            await db.release_file_ingest_claim(file_unique_id, owner)
+        finally:
+            # Never cancel a renewal: it may be inside a PyMongo call, and
+            # cancelling one is a fatal interrupt for the driver. A bounded
+            # wait is enough; a pending renewer exits after its call.
+            done, _pending = await asyncio.wait({renewal}, timeout=_CLAIM_RENEWER_JOIN_SECONDS)
+            if renewal in done and not renewal.cancelled():
+                try:
+                    renewal.result()
+                except Exception as e:
+                    logger.debug(f"Ingest claim renewer ended with {type(e).__name__}")
 
 
 async def _claim_still_owned(file_unique_id: str, owner: str) -> bool:
