@@ -24,9 +24,6 @@
     <meta name="twitter:image" content="{{ logo_url }}">
 
     <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
-    <!-- Pinned deliberately: this is the primary playback path, so an upstream
-         release must never reach users unreviewed. -->
-    <script type="module" src="https://cdn.jsdelivr.net/npm/movi-player@0.4.1/dist/element.js"></script>
 
     <link rel="preconnect" href="https://fonts.googleapis.com" crossorigin>
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -75,6 +72,10 @@
                 <movi-player id="player" src="{{ stream_url }}" title="{{ file_name }}"
                              controls playsinline fallback="native"
                              theme="dark" themecolor="#ff5533"></movi-player>
+                <div class="player-fallback" id="playerFallback" role="status" aria-live="polite" hidden>
+                    <p>Inline playback could not load. You can still download the file.</p>
+                    <a class="cmd-btn primary" href="{{ download_url }}" download="{{ file_name }}">Download</a>
+                </div>
                 {% elif is_image %}
                 <div class="image-viewer">
                     <img src="{{ stream_url }}" alt="Preview of {{ file_name }}" loading="lazy">
@@ -257,6 +258,15 @@
         };
     </script>
     <script src="/assets/player.js?v={{ asset_version }}" defer></script>
+    <!-- Deferred order matters: player.js attaches the player listeners
+         before this module can upgrade the element. Pinned deliberately: this
+         is the primary playback path, so an upstream release must never reach
+         users unreviewed. Recompute the SRI hash from the exact bytes of the
+         pinned file when it changes. -->
+    <script type="module" id="moviPlayerScript"
+            src="https://cdn.jsdelivr.net/npm/movi-player@0.4.1/dist/element.js"
+            integrity="sha384-MiadXwbnxmwu8zgutuLZHSnaqFF26QjXlnmi3y5MvCedBkHThmEs5+F+ZeRx9m+y"
+            crossorigin="anonymous"></script>
 </body>
 
 </html>

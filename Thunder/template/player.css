@@ -655,7 +655,8 @@ media-airplay-button {
   width: auto;
   height: auto;
 }
-.non-media {
+.non-media,
+.player-fallback {
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -665,6 +666,11 @@ media-airplay-button {
   color: var(--mist);
   text-align: center;
   padding: var(--space-xl);
+}
+/* The hidden attribute loses to the display above without this. */
+.non-media[hidden],
+.player-fallback[hidden] {
+  display: none !important;
 }
 
 .command-bar {

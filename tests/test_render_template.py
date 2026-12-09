@@ -192,6 +192,47 @@ async def test_player_cdn_is_pinned():
     assert "moviplayer.com/dist" not in page
 
 
+MOVI_SRI = "sha384-MiadXwbnxmwu8zgutuLZHSnaqFF26QjXlnmi3y5MvCedBkHThmEs5+F+ZeRx9m+y"
+
+
+async def test_player_cdn_is_integrity_pinned():
+    page = await render_template.render_media_page("clip.mp4", URL_WITH_AMPERSAND, mime_type="video/mp4")
+
+    # A tampered or corrupted CDN asset must fail closed instead of executing.
+    # Recompute this pin together with the movi-player version.
+    match = re.search(r'<script[^>]*id="moviPlayerScript"[^>]*>', page)
+    assert match, "movi script tag missing"
+    tag = match.group(0)
+    assert f'integrity="{MOVI_SRI}"' in tag
+    assert 'crossorigin="anonymous"' in tag
+    # Deferred order: player.js must run (and attach listeners) before the
+    # module can upgrade the element.
+    assert page.index('id="moviPlayerScript"') > page.index("/assets/player.js")
+    assert not re.search(r"\basync\b", tag)
+
+
+async def test_video_page_has_a_download_fallback_when_the_player_fails_to_load():
+    page = await render_template.render_media_page("clip.mp4", URL_WITH_AMPERSAND, mime_type="video/mp4")
+
+    match = re.search(
+        r'<div class="player-fallback" id="playerFallback"[^>]*>.*?</div>', page, re.DOTALL)
+    assert match, "player fallback missing"
+    fallback = match.group(0)
+    assert "hidden" in fallback
+    assert 'role="status"' in fallback
+    assert 'aria-live="polite"' in fallback
+    assert "Inline playback could not load" in fallback
+    assert "https://example.invalid/f/abc123/clip.mp4" in html.unescape(fallback)
+
+
+async def test_html_autoescaping_covers_markup_contexts():
+    page = await render_template.render_media_page(
+        "<script>alert(1)</script>.mp4", URL_WITH_AMPERSAND, mime_type="video/mp4")
+
+    assert "<script>alert(1)</script>" not in page
+    assert "&lt;script&gt;" in page
+
+
 async def test_assets_are_served_locally_not_from_the_cdn():
     page = await render_template.render_media_page("clip.mp4", URL_WITH_AMPERSAND, mime_type="video/mp4")
 

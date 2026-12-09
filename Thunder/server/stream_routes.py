@@ -1,15 +1,19 @@
 """HTTP downloads, Range streaming, and player pages."""
 
 import gzip
+import hashlib
 import re
 import secrets
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import aclosing
 from pathlib import Path
+from typing import NamedTuple
 from urllib.parse import quote, unquote
 
 from aiohttp import web
+from bson.errors import BSONError
+from pymongo.errors import PyMongoError
 from pyrogram.types import Message
 
 from Thunder import StartTime, __version__
@@ -32,18 +36,23 @@ routes = web.RouteTableDef()
 SECURE_HASH_LENGTH = 6
 MAX_CONCURRENT_PER_CLIENT = 8
 OVERLOAD_RETRY_AFTER_SECONDS = 2
-RANGE_REGEX = re.compile(r"^bytes=(?P<start>\d*)-(?P<end>\d*)$")
+RANGE_SPEC_REGEX = re.compile(r"^(?P<start>[0-9]*)-(?P<end>[0-9]*)$")
 PATTERN_HASH_FIRST = re.compile(
     rf"^([a-zA-Z0-9_-]{{{SECURE_HASH_LENGTH}}})(\d+)(?:/.*)?$")
 VALID_HASH_REGEX = re.compile(r'^[a-zA-Z0-9_-]+$')
 VALID_PUBLIC_HASH_REGEX = re.compile(rf'^[0-9a-f]{{{PUBLIC_HASH_LENGTH}}}$')
 VALID_DISPOSITIONS = {"inline", "attachment"}
 
+MEDIA_CACHE_CONTROL = "public, max-age=31536000"
+MEDIA_ALLOW_HEADERS = "Range, Content-Type, If-None-Match, If-Range"
+MEDIA_EXPOSE_HEADERS = (
+    "Content-Length, Content-Range, Content-Disposition, ETag, Accept-Ranges, Retry-After")
+
 CORS_HEADERS = {
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
-    "Access-Control-Allow-Headers": "Range, Content-Type, *",
-    "Access-Control-Expose-Headers": "Content-Length, Content-Range, Content-Disposition",
+    "Access-Control-Allow-Headers": MEDIA_ALLOW_HEADERS,
+    "Access-Control-Expose-Headers": MEDIA_EXPOSE_HEADERS,
 }
 
 streamers = {}
@@ -81,18 +90,41 @@ def validate_public_hash(public_hash: str) -> str:
     return secure_hash
 
 
+def _unavailable(
+    text: str,
+    retry_after: int | float = OVERLOAD_RETRY_AFTER_SECONDS,
+) -> web.HTTPServiceUnavailable:
+    return web.HTTPServiceUnavailable(
+        text=text,
+        headers={**CORS_HEADERS, "Retry-After": str(max(1, round(retry_after)))},
+    )
+
+
+async def _load_canonical_record(secure_hash: str) -> dict:
+    """Look up a canonical record, keeping outages distinct from true misses."""
+    try:
+        record = await get_file_by_hash(secure_hash)
+    except PyMongoError as e:
+        # pymongo messages can embed URI credentials; log the type only.
+        logger.error(f"Canonical lookup failed for {secure_hash}: {type(e).__name__}")
+        raise _unavailable(
+            "File index is temporarily unavailable. Please retry shortly.") from e
+    except BSONError as e:
+        # A corrupt stored record is not retryable, and its message may embed data.
+        logger.error(f"Canonical record decode failed for {secure_hash}: {type(e).__name__}")
+        raise web.HTTPInternalServerError(
+            text="Stored file record is invalid.", headers=CORS_HEADERS) from e
+    if not record:
+        raise FileNotFound("Canonical file not found")
+    return record
+
+
 def select_optimal_client() -> tuple[int, ByteStreamer]:
     if not work_loads:
         # Transient, like the saturated case below: a 500 implies a broken
         # origin when the right answer is to retry.
-        raise web.HTTPServiceUnavailable(
-            text=("No available clients to handle the request. "
-                  "Please try again later."),
-            headers={
-                **CORS_HEADERS,
-                "Retry-After": str(OVERLOAD_RETRY_AFTER_SECONDS),
-            },
-        )
+        raise _unavailable(
+            "No available clients to handle the request. Please try again later.")
 
     available_clients = [
         (cid, load) for cid, load in work_loads.items()
@@ -101,15 +133,9 @@ def select_optimal_client() -> tuple[int, ByteStreamer]:
     if not available_clients:
         loads = list(work_loads.values())
         load_range = f"~{min(loads)}–{max(loads)}" if min(loads) != max(loads) else f"~{min(loads)}"
-        raise web.HTTPServiceUnavailable(
-            text=(
-                "All Telegram clients are currently at capacity "
-                f"({load_range} active streams). Please retry shortly."
-            ),
-            headers={
-                **CORS_HEADERS,
-                "Retry-After": str(OVERLOAD_RETRY_AFTER_SECONDS),
-            },
+        raise _unavailable(
+            "All Telegram clients are currently at capacity "
+            f"({load_range} active streams). Please retry shortly."
         )
 
     client_id = min(available_clients, key=lambda x: x[1])[0]
@@ -121,42 +147,58 @@ def get_content_disposition(query: Mapping[str, str]) -> str:
     return disposition if disposition in VALID_DISPOSITIONS else "attachment"
 
 
-def parse_range_header(range_header: str, file_size: int) -> tuple[int, int]:
-    if not range_header:
-        return 0, file_size - 1
+class RangeSelection(NamedTuple):
+    """Resolved byte range; partial is True only when a Range was honored (206)."""
 
-    match = RANGE_REGEX.fullmatch(range_header)
-    if not match:
+    start: int
+    end: int
+    partial: bool
+
+
+def _unsatisfiable_range(file_size: int) -> web.HTTPRequestRangeNotSatisfiable:
+    return web.HTTPRequestRangeNotSatisfiable(
+        headers={**CORS_HEADERS, "Content-Range": f"bytes */{file_size}"})
+
+
+def parse_range_header(range_header: str, file_size: int) -> RangeSelection:
+    """Resolve Range; end is clamped, unknown units/multi-ranges/oversized numbers are ignored."""
+    full = RangeSelection(0, file_size - 1, False)
+    if not range_header:
+        return full
+
+    unit, separator, spec = range_header.partition("=")
+    if not separator or unit.strip().lower() != "bytes" or "," in spec:
+        return full
+
+    match = RANGE_SPEC_REGEX.fullmatch(spec.strip())
+    if not match or not any(match.groups()):
         raise web.HTTPBadRequest(text=f"Invalid range header: {range_header}", headers=CORS_HEADERS)
 
     start_str = match.group("start")
     end_str = match.group("end")
+
     if start_str:
-        start = int(start_str)
-        end = int(end_str) if end_str else file_size - 1
-    else:
-        if not end_str:
-            raise web.HTTPBadRequest(text=f"Invalid range header: {range_header}", headers=CORS_HEADERS)
+        try:
+            start = int(start_str)
+            end = min(int(end_str), file_size - 1) if end_str else file_size - 1
+        except ValueError:
+            # CPython caps decimal int() at 4300 digits; ignore rather than 500.
+            return full
+        if start >= file_size or start > end:
+            raise _unsatisfiable_range(file_size)
+        return RangeSelection(start, end, True)
+
+    try:
         suffix_len = int(end_str)
-        if suffix_len <= 0:
-            raise web.HTTPRequestRangeNotSatisfiable(
-                headers={**CORS_HEADERS, "Content-Range": f"bytes */{file_size}"})
-        start = max(file_size - suffix_len, 0)
-        end = file_size - 1
-
-    if start < 0 or end >= file_size or start > end:
-        raise web.HTTPRequestRangeNotSatisfiable(
-            headers={**CORS_HEADERS, "Content-Range": f"bytes */{file_size}"}
-        )
-
-    return start, end
+    except ValueError:
+        return full
+    if suffix_len <= 0:
+        raise _unsatisfiable_range(file_size)
+    return RangeSelection(max(file_size - suffix_len, 0), file_size - 1, True)
 
 
 def _retryable(e: StreamRetryable, text: str) -> web.HTTPServiceUnavailable:
-    return web.HTTPServiceUnavailable(
-        text=text,
-        headers={**CORS_HEADERS, "Retry-After": str(max(1, round(e.retry_after)))},
-    )
+    return _unavailable(text, e.retry_after)
 
 
 def _resolve_unique_id(file_info: dict) -> str:
@@ -166,7 +208,7 @@ def _resolve_unique_id(file_info: dict) -> str:
     return unique_id
 
 
-def _resolve_filename(file_info: dict, mime_type: str) -> str:
+def _resolve_filename(file_info: dict, mime_type: str, unique_id: str) -> str:
     filename = file_info.get("file_name")
     if filename:
         return filename
@@ -174,7 +216,52 @@ def _resolve_filename(file_info: dict, mime_type: str) -> str:
     ext = mime_type.split('/')[-1] if '/' in mime_type else 'bin'
     ext_map = {'jpeg': 'jpg', 'mpeg': 'mp3', 'octet-stream': 'bin'}
     ext = ext_map.get(ext, ext)
-    return f"file_{secrets.token_hex(4)}.{ext}"
+    # Deterministic: the ETag does not cover a random name.
+    return f"file_{unique_id[:8]}.{ext}"
+
+
+def _media_etag(unique_id: str, disposition: str) -> tuple[str, str]:
+    """Return the opaque ETag value and its quoted header form.
+
+    The content-scoped unique ID (not the message ID) keeps the validator
+    stable across routes and BIN re-copies; the disposition is part of the
+    selected representation because it changes Content-Disposition.
+    """
+    value = hashlib.sha256(f"{unique_id}:{disposition}".encode()).hexdigest()
+    return value, f'"{value}"'
+
+
+def _if_none_match_matches(request: web.Request, etag_value: str) -> bool:
+    """Weak comparison, as RFC 9110 §13.1.2 requires for If-None-Match."""
+    etags = request.if_none_match
+    if not etags:
+        return False
+    return any(tag.value == "*" or tag.value == etag_value for tag in etags)
+
+
+def _not_modified_response(etag: str) -> web.Response:
+    # No body and no representation headers: aiohttp keeps whatever is set
+    # explicitly on a 304, so do not reuse the media header dict.
+    return web.Response(
+        status=304,
+        headers={
+            "ETag": etag,
+            "Cache-Control": MEDIA_CACHE_CONTROL,
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Expose-Headers": MEDIA_EXPOSE_HEADERS,
+        },
+    )
+
+
+def build_content_disposition(disposition: str, filename: str) -> str:
+    """Emit both the ASCII fallback and the RFC 5987 UTF-8 form."""
+    clean = "".join(ch for ch in filename if ch >= " " and ch != "\x7f")
+    clean = clean.replace("\\", "_").replace("/", "_") or "file"
+    ascii_name = clean.encode("ascii", "replace").decode("ascii").replace('"', "'").strip()
+    if not ascii_name:
+        ascii_name = "file"
+    return (f'{disposition}; filename="{ascii_name}"; '
+            f"filename*=UTF-8''{quote(clean, safe='')}")
 
 
 async def _serve_media_response(
@@ -183,43 +270,54 @@ async def _serve_media_response(
     file_info: dict,
     streamer: ByteStreamer,
     media_ref: int | Message,
+    unique_id: str,
     budget: FloodBudget | None = None,
 ):
     file_size = int(file_info.get('file_size', 0) or 0)
     if file_size <= 0:
         raise FileNotFound("File size is reported as zero or unavailable.")
 
-    range_header = request.headers.get("Range", "")
-    start, end = parse_range_header(range_header, file_size)
-    content_length = end - start + 1
+    disposition = get_content_disposition(request.query)
+    etag_value, etag = _media_etag(unique_id, disposition)
 
-    if start == 0 and end == file_size - 1:
-        range_header = ""
+    # If-None-Match is evaluated before Range (RFC 9110 §13.2.2), so a
+    # matching validator wins even over a malformed or unsatisfiable Range.
+    if _if_none_match_matches(request, etag_value):
+        return _not_modified_response(etag)
 
     mime_type = file_info.get('mime_type') or 'application/octet-stream'
-    filename = _resolve_filename(file_info, mime_type)
-    disposition = get_content_disposition(request.query)
+    filename = _resolve_filename(file_info, mime_type, unique_id)
+    # Range handling is GET-only (RFC 9110 §14.2): HEAD always describes the
+    # full representation and never carries Content-Range.
+    range_header = "" if request.method == "HEAD" else request.headers.get("Range", "")
+    if range_header:
+        if_range = request.headers.get("If-Range")
+        # Strong comparison only; a weak or date-form If-Range never matches.
+        if if_range is not None and if_range.strip() != etag:
+            range_header = ""
+    selection = parse_range_header(range_header, file_size)
+    start, end = selection.start, selection.end
+    content_length = end - start + 1
 
     headers = {
         "Content-Type": mime_type,
         "Content-Length": str(content_length),
-        "Content-Disposition": (
-            f"{disposition}; filename*=UTF-8''{quote(filename, safe='')}"),
+        "Content-Disposition": build_content_disposition(disposition, filename),
         "Accept-Ranges": "bytes",
-        "Cache-Control": "public, max-age=31536000",
+        "Cache-Control": MEDIA_CACHE_CONTROL,
+        "ETag": etag,
         "Connection": "keep-alive",
         "Access-Control-Allow-Origin": "*",
-        "Access-Control-Allow-Headers": "Range, Content-Type, *",
-        "Access-Control-Expose-Headers": (
-            "Content-Length, Content-Range, Content-Disposition"),
+        "Access-Control-Allow-Headers": MEDIA_ALLOW_HEADERS,
+        "Access-Control-Expose-Headers": MEDIA_EXPOSE_HEADERS,
         "X-Content-Type-Options": "nosniff"
     }
 
-    if range_header:
+    if selection.partial:
         headers["Content-Range"] = f"bytes {start}-{end}/{file_size}"
 
     response = web.StreamResponse(
-        status=206 if range_header else 200,
+        status=206 if selection.partial else 200,
         headers=headers,
     )
 
@@ -428,9 +526,7 @@ async def media_options(request: web.Request):
 async def canonical_media_preview(request: web.Request):
     try:
         secure_hash = validate_public_hash(request.match_info["secure_hash"])
-        file_record = await get_file_by_hash(secure_hash, raise_on_error=False)
-        if not file_record:
-            raise FileNotFound("Canonical file not found")
+        file_record = await _load_canonical_record(secure_hash)
 
         file_name = file_record.get("file_name") or f"file_{secure_hash}"
         src = f"{Var.URL.rstrip('/')}/f/{secure_hash}/{quote_media_name(file_name)}"
@@ -446,7 +542,8 @@ async def canonical_media_preview(request: web.Request):
             content_type='text/html',
             headers={
                 "Access-Control-Allow-Origin": "*",
-                "Access-Control-Allow-Headers": "Range, Content-Type, *",
+                "Access-Control-Allow-Headers": MEDIA_ALLOW_HEADERS,
+                "Cache-Control": "no-store",
                 "X-Content-Type-Options": "nosniff",
             }
         )
@@ -455,6 +552,8 @@ async def canonical_media_preview(request: web.Request):
     except (InvalidHash, FileNotFound) as e:
         logger.debug(f"Canonical preview error: {type(e).__name__} - {e}", exc_info=True)
         raise web.HTTPNotFound(text="Resource not found", headers=CORS_HEADERS) from e
+    except web.HTTPException:
+        raise
     except Exception as e:
         error_id = secrets.token_hex(6)
         logger.error(f"Canonical preview error {error_id}: {e}", exc_info=True)
@@ -475,7 +574,8 @@ async def media_preview(request: web.Request):
             content_type='text/html',
             headers={
                 "Access-Control-Allow-Origin": "*",
-                "Access-Control-Allow-Headers": "Range, Content-Type, *",
+                "Access-Control-Allow-Headers": MEDIA_ALLOW_HEADERS,
+                "Cache-Control": "no-store",
                 "X-Content-Type-Options": "nosniff",
             }
         )
@@ -545,14 +645,14 @@ async def _deliver_media(
 async def canonical_media_delivery(request: web.Request):
     try:
         secure_hash = validate_public_hash(request.match_info["secure_hash"])
-        file_record = await get_file_by_hash(secure_hash, raise_on_error=False)
-        if not file_record:
-            raise FileNotFound("Canonical file not found")
-        _resolve_unique_id(file_record)
+        file_record = await _load_canonical_record(secure_hash)
+        unique_id = _resolve_unique_id(file_record)
         media_ref = int(file_record["canonical_message_id"])
     except (InvalidHash, FileNotFound) as e:
         logger.debug(f"Canonical client error: {type(e).__name__} - {e}", exc_info=True)
         raise web.HTTPNotFound(text="Resource not found", headers=CORS_HEADERS) from e
+    except web.HTTPException:
+        raise
     except Exception as e:
         error_id = secrets.token_hex(6)
         logger.error(f"Canonical server error {error_id}: {e}", exc_info=True)
@@ -560,15 +660,15 @@ async def canonical_media_delivery(request: web.Request):
             text=f"An unexpected server error occurred: {error_id}",
             headers=CORS_HEADERS) from e
 
-    record = file_record
     return await _deliver_media(
         request,
         "canonical",
         lambda streamer: _serve_media_response(
             request,
-            file_info=record,
+            file_info=file_record,
             streamer=streamer,
             media_ref=media_ref,
+            unique_id=unique_id,
         ),
     )
 
@@ -588,6 +688,7 @@ async def media_delivery(request: web.Request):
             file_info=file_info,
             streamer=streamer,
             media_ref=target,
+            unique_id=unique_id,
             budget=budget,
         )
 

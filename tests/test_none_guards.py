@@ -1122,3 +1122,18 @@ async def test_confirmed_stale_canonical_record_still_replaces_record(monkeypatc
     canonical_files._cache_by_unique_id.clear()
     canonical_files._cache_by_hash.clear()
     canonical_files._cache_by_message_id.clear()
+
+
+async def test_failed_canonical_lookup_is_not_cached(monkeypatch):
+    from pymongo.errors import PyMongoError
+
+    from Thunder.utils import canonical_files
+
+    async def boom(public_hash):
+        raise PyMongoError("db down")
+
+    canonical_files._cache_by_hash.clear()
+    monkeypatch.setattr(canonical_files.db, "get_file_by_hash", boom)
+    with pytest.raises(PyMongoError):
+        await canonical_files.get_file_by_hash("a" * 20)
+    assert canonical_files._cache_by_hash == {}

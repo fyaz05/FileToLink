@@ -29,6 +29,7 @@
   - [Commands Reference](#commands-reference)
 - [Advanced Feature Setup](#advanced-feature-setup)
   - [Token System](#token-system)
+  - [Media Link Access](#media-link-access)
   - [URL Shortening](#url-shortening)
   - [Rate Limiting System](#rate-limiting-system)
   - [Network Speed Testing](#network-speed-testing)
@@ -91,7 +92,7 @@ User Uploads File → Telegram Bot → Forwards to Channel → Generates Direct 
 
 #### Security & Control
 
-- 🔐 **Token Authentication** - Secure user access with a time-limited token system.
+- 🔐 **Token-Gated Links** - Time-limited tokens control who can generate links through the bot.
 - 🛡️ **Admin Controls** - Full suite of commands for user and bot management.
 - 👤 **User Authentication** - Require users to join a specific channel before they can use the bot.
 - ✅ **Channel/Group Support** - Fully functional in private chats, groups, and channels.
@@ -238,12 +239,24 @@ doctor - [Admin] Re-check the configuration without restarting
 
 ### Token System
 
-Enable controlled access with tokens:
+`TOKEN_ENABLED` controls who may generate links through the bot. It does not
+protect the generated media URLs: anyone who has a link can stream or download
+the file (see [Media Link Access](#media-link-access)).
 
 1. Set `TOKEN_ENABLED=True` in your `config.env`.
 2. Users receive automatic tokens on first use.
 3. Admins can grant permanent authorization with `/authorize` to bypass tokens.
-4. Tokens include activation links for secure access.
+4. Tokens include activation links.
+
+### Media Link Access
+
+Media URLs (`/f/...`, `/watch/...`, and the legacy `/<hash><message-id>/...`
+form) have no authentication: possession of the URL is the only capability.
+`TOKEN_ENABLED`, `/authorize` and the URL shortener apply to link generation
+inside the bot, not to media delivery. Download responses are long-lived
+(`Cache-Control: public, max-age=31536000`, one year) and readable from any
+origin (`Access-Control-Allow-Origin: *`); preview HTML is not cached. Treat
+every link as a secret and share it only with the intended recipients.
 
 ### URL Shortening
 
@@ -572,6 +585,12 @@ sudo systemctl reload nginx
 ```
 
 Your reverse proxy now streams files securely behind Cloudflare!
+
+> **Caching note:** media URLs share a path and differ only by the
+> `?disposition=inline|attachment` query, which changes `Content-Disposition`.
+> Any CDN or proxy cache in front of the bot must key on the full URL including
+> the query string (Cloudflare does by default). If yours ignores query strings,
+> disable caching for media paths or configure the cache key.
 
 </details>
 

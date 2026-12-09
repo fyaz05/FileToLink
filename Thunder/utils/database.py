@@ -328,19 +328,8 @@ class Database:
             logger.error(f"Error getting file by unique_id {file_unique_id}: {e}", exc_info=True)
             return None
 
-    async def get_file_by_hash(
-        self,
-        public_hash: str,
-        *,
-        raise_on_error: bool = True
-    ) -> dict[str, Any] | None:
-        try:
-            return await self.files_col.find_one({"public_hash": public_hash})
-        except Exception as e:
-            logger.error(f"Error getting file by hash {public_hash}: {e}", exc_info=True)
-            if raise_on_error:
-                raise
-            return None
+    async def get_file_by_hash(self, public_hash: str) -> dict[str, Any] | None:
+        return await self.files_col.find_one({"public_hash": public_hash})
 
     async def get_file_by_message_id(self, canonical_message_id: int) -> dict[str, Any] | None:
         try:

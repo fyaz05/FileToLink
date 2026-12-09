@@ -9,11 +9,14 @@ from types import SimpleNamespace
 import aiohttp
 import pytest
 from aiohttp import web
+from bson.errors import InvalidBSON
+from pymongo.errors import PyMongoError
 
 from Thunder.bot import multi_clients, work_loads
 from Thunder.server import stream_routes as sr
 from Thunder.server.exceptions import FileNotFound, StreamRetryable, StreamThrottled
 from Thunder.utils.flood_wait import FloodBudget
+from Thunder.vars import Var
 
 FILE_SIZE = 64 * 1024
 CHUNK = 16 * 1024
@@ -44,6 +47,7 @@ class FakeStreamer:
             "file_size": FILE_SIZE,
             "mime_type": "application/octet-stream",
             "file_unique_id": "abcdef123456",
+            "file_name": "video.mp4",
         }
 
     async def stream_file(self, media_ref, offset=0, limit=0, budget=None):
@@ -85,7 +89,10 @@ async def server(monkeypatch):
         },
     }
 
-    async def fake_get_file_by_hash(secure_hash, raise_on_error=False):
+    async def fake_get_file_by_hash(secure_hash):
+        error = holder.get("lookup_error")
+        if isinstance(error, BaseException):
+            raise error
         return holder["canonical_record"]
 
     monkeypatch.setattr(sr, "get_file_by_hash", fake_get_file_by_hash)
@@ -164,6 +171,54 @@ async def test_range_request_releases_slot(server):
     assert work_loads[0] == 0
 
 
+async def test_range_end_is_clamped_to_file_size(server):
+    base, _ = server
+    async with aiohttp.ClientSession() as session:
+        async with session.get(
+            base, headers={"Range": f"bytes=0-{FILE_SIZE + 100}"}
+        ) as response:
+            body = await response.read()
+            assert response.status == 206
+            assert response.headers["Content-Range"] == f"bytes 0-{FILE_SIZE - 1}/{FILE_SIZE}"
+    assert len(body) == FILE_SIZE
+    await wait_for_release()
+
+
+@pytest.mark.parametrize(
+    "range_value",
+    ["bytes=0-99", "bytes=abc-def", "items=0-1", "bytes=0-1,3-4"],
+)
+async def test_head_ignores_range(server, range_value):
+    base, _ = server
+    async with aiohttp.ClientSession() as session:
+        async with session.head(base, headers={"Range": range_value}) as response:
+            assert response.status == 200
+            assert response.headers["Content-Length"] == str(FILE_SIZE)
+            assert "Content-Range" not in response.headers
+            await response.read()
+    await wait_for_release()
+
+
+async def test_multi_range_is_ignored(server):
+    base, _ = server
+    async with aiohttp.ClientSession() as session:
+        async with session.get(base, headers={"Range": "bytes=0-1,3-4"}) as response:
+            body = await response.read()
+            assert response.status == 200
+            assert "Content-Range" not in response.headers
+    assert len(body) == FILE_SIZE
+    await wait_for_release()
+
+
+async def test_malformed_range_is_rejected(server):
+    base, _ = server
+    async with aiohttp.ClientSession() as session:
+        async with session.get(base, headers={"Range": "bytes=abc-def"}) as response:
+            assert response.status == 400
+            await response.read()
+    await wait_for_release()
+
+
 @pytest.mark.parametrize(
     ("mode", "expected_retry_after"),
     [
@@ -231,6 +286,290 @@ async def test_canonical_route_behaviours_and_errors(server):
             assert response.status == 404
     await wait_for_release()
     assert work_loads[0] == 0
+
+
+@pytest.mark.parametrize("path", ["/f/{hash}/video.mp4", "/watch/f/{hash}/video.mp4"])
+async def test_canonical_lookup_outage_returns_503(server, path, monkeypatch):
+    base, holder = server
+    logged = []
+    monkeypatch.setattr(sr.logger, "error", lambda msg, *a, **kw: logged.append((msg, kw)))
+    holder["lookup_error"] = PyMongoError("mongodb://user:secret@host")
+    root = base.rsplit("/", 1)[0]
+    async with aiohttp.ClientSession() as session:
+        async with session.get(f"{root}{path.format(hash='a' * 20)}") as response:
+            body = await response.text()
+            assert response.status == 503
+            assert response.headers["Retry-After"] == str(sr.OVERLOAD_RETRY_AFTER_SECONDS)
+            assert response.headers["Access-Control-Allow-Origin"] == "*"
+            assert "Retry-After" in response.headers["Access-Control-Expose-Headers"]
+            assert "secret" not in body
+    assert any("PyMongoError" in msg for msg, _ in logged)
+    assert all("secret" not in msg for msg, _ in logged)
+    assert all(kw.get("exc_info") is not True for _, kw in logged)
+    assert work_loads[0] == 0
+
+
+async def test_canonical_record_decode_error_returns_500(server, monkeypatch):
+    base, holder = server
+    logged = []
+    monkeypatch.setattr(sr.logger, "error", lambda msg, *a, **kw: logged.append((msg, kw)))
+    holder["lookup_error"] = InvalidBSON("corrupt record")
+    root = base.rsplit("/", 1)[0]
+    async with aiohttp.ClientSession() as session:
+        async with session.get(f"{root}/f/{'a' * 20}/video.mp4") as response:
+            body = await response.text()
+            assert response.status == 500
+            assert "corrupt record" not in body
+    assert any("InvalidBSON" in msg for msg, _ in logged)
+    assert all("corrupt record" not in msg for msg, _ in logged)
+    assert work_loads[0] == 0
+
+
+async def test_canonical_preview_missing_record_returns_404(server):
+    base, holder = server
+    holder["canonical_record"] = None
+    root = base.rsplit("/", 1)[0]
+    async with aiohttp.ClientSession() as session:
+        async with session.get(f"{root}/watch/f/{'a' * 20}/video.mp4") as response:
+            assert response.status == 404
+            await response.read()
+
+
+async def test_conditional_get_returns_304_without_opening_a_stream(server):
+    base, holder = server
+    root = base.rsplit("/", 1)[0]
+    canonical = f"{root}/f/{'a' * 20}/video.mp4"
+    async with aiohttp.ClientSession() as session:
+        async with session.get(canonical) as response:
+            etag = response.headers["ETag"]
+            await response.read()
+
+        # A non-matching validator must fall through to the full response.
+        async with session.get(canonical, headers={"If-None-Match": '"other"'}) as response:
+            assert response.status == 200
+            await response.read()
+
+        holder["streamer"].stream_calls.clear()
+        async with session.get(canonical, headers={"If-None-Match": etag}) as response:
+            assert response.status == 304
+            assert response.headers["ETag"] == etag
+            assert "ETag" in response.headers["Access-Control-Expose-Headers"]
+            assert "Content-Range" not in response.headers
+            assert "Content-Disposition" not in response.headers
+            assert "Content-Type" not in response.headers
+            assert await response.read() == b""
+
+        async with session.head(canonical, headers={"If-None-Match": etag}) as response:
+            assert response.status == 304
+
+        # If-None-Match uses weak comparison and * matches any representation.
+        async with session.get(canonical, headers={"If-None-Match": f"W/{etag}"}) as response:
+            assert response.status == 304
+        async with session.get(canonical, headers={"If-None-Match": "*"}) as response:
+            assert response.status == 304
+
+        # Conditional evaluation precedes Range: no 400 for a malformed Range.
+        async with session.get(
+            canonical, headers={"If-None-Match": etag, "Range": "bytes=abc-def"}
+        ) as response:
+            assert response.status == 304
+
+    assert holder["streamer"].stream_calls == []
+    await wait_for_release()
+    assert work_loads[0] == 0
+
+
+async def test_conditional_get_respects_capacity(server):
+    """A 304 is only valid when the unconditioned response would be 2xx."""
+    base, _ = server
+    root = base.rsplit("/", 1)[0]
+    canonical = f"{root}/f/{'a' * 20}/video.mp4"
+    async with aiohttp.ClientSession() as session:
+        async with session.get(canonical) as response:
+            etag = response.headers["ETag"]
+            await response.read()
+    await wait_for_release()
+
+    work_loads[0] = sr.MAX_CONCURRENT_PER_CLIENT
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(canonical, headers={"If-None-Match": etag}) as response:
+                assert response.status == 503
+                await response.read()
+    finally:
+        work_loads[0] = 0
+
+
+async def test_disposition_is_part_of_the_etag(server):
+    base, _ = server
+    root = base.rsplit("/", 1)[0]
+    canonical = f"{root}/f/{'a' * 20}/video.mp4"
+    async with aiohttp.ClientSession() as session:
+        async with session.get(canonical) as response:
+            attachment_etag = response.headers["ETag"]
+            await response.read()
+        async with session.get(f"{canonical}?disposition=inline") as response:
+            inline_etag = response.headers["ETag"]
+            assert response.headers["Content-Disposition"].startswith("inline;")
+            await response.read()
+        # An attachment validator must not revalidate the inline representation.
+        async with session.get(
+            f"{canonical}?disposition=inline",
+            headers={"If-None-Match": attachment_etag},
+        ) as response:
+            assert response.status == 200
+            await response.read()
+    assert attachment_etag != inline_etag
+    await wait_for_release()
+
+
+async def test_unsatisfiable_range_returns_416(server):
+    base, _ = server
+    async with aiohttp.ClientSession() as session:
+        async with session.get(base, headers={"Range": f"bytes={FILE_SIZE}-"}) as response:
+            assert response.status == 416
+            assert response.headers["Content-Range"] == f"bytes */{FILE_SIZE}"
+            await response.read()
+    await wait_for_release()
+
+
+async def test_if_range_controls_range_processing(server):
+    base, holder = server
+    root = base.rsplit("/", 1)[0]
+    canonical = f"{root}/f/{'a' * 20}/video.mp4"
+    async with aiohttp.ClientSession() as session:
+        async with session.get(canonical) as response:
+            etag = response.headers["ETag"]
+            await response.read()
+
+        async with session.get(
+            canonical, headers={"Range": "bytes=0-99", "If-Range": etag}
+        ) as response:
+            body = await response.read()
+            assert response.status == 206
+            assert response.headers["Content-Range"] == f"bytes 0-99/{FILE_SIZE}"
+            assert len(body) == 100
+
+        async with session.get(
+            canonical, headers={"Range": "bytes=0-99", "If-Range": '"stale"'}
+        ) as response:
+            body = await response.read()
+            assert response.status == 200
+            assert "Content-Range" not in response.headers
+            assert len(body) == FILE_SIZE
+
+        # A weak validator must never satisfy If-Range's strong comparison.
+        async with session.get(
+            canonical, headers={"Range": "bytes=0-99", "If-Range": f"W/{etag}"}
+        ) as response:
+            body = await response.read()
+            assert response.status == 200
+            assert len(body) == FILE_SIZE
+
+
+async def test_head_with_range_matches_plain_head_headers(server):
+    base, _ = server
+    ignored = {"Date", "Server", "Connection"}
+    async with aiohttp.ClientSession() as session:
+        async with session.head(base) as plain:
+            assert plain.status == 200
+            plain_headers = {k: v for k, v in plain.headers.items() if k not in ignored}
+        async with session.head(base, headers={"Range": "bytes=0-99"}) as ranged:
+            assert ranged.status == 200
+            assert "Content-Range" not in ranged.headers
+            ranged_headers = {k: v for k, v in ranged.headers.items() if k not in ignored}
+    assert ranged_headers == plain_headers
+    await wait_for_release()
+
+
+async def test_etag_is_stable_across_canonical_and_legacy_routes(server):
+    base, _ = server
+    root = base.rsplit("/", 1)[0]
+    canonical = f"{root}/f/{'a' * 20}/video.mp4"
+    async with aiohttp.ClientSession() as session:
+        async with session.get(base) as response:
+            legacy_etag = response.headers["ETag"]
+            await response.read()
+        async with session.get(canonical) as response:
+            canonical_etag = response.headers["ETag"]
+            await response.read()
+    assert legacy_etag == canonical_etag
+    await wait_for_release()
+
+
+async def test_content_disposition_has_ascii_and_utf8_filenames(server):
+    base, holder = server
+    holder["canonical_record"]["file_name"] = 'naïve "clip"\r\n.mp4'
+    root = base.rsplit("/", 1)[0]
+    canonical = f"{root}/f/{'a' * 20}/video.mp4"
+    async with aiohttp.ClientSession() as session:
+        async with session.get(canonical) as response:
+            header = response.headers["Content-Disposition"]
+            await response.read()
+
+    assert header.startswith("attachment; filename=")
+    assert "filename*=UTF-8''" in header
+    assert "\r" not in header
+    assert "\n" not in header
+    assert '"clip"' not in header
+
+
+async def test_options_advertises_conditional_headers(server):
+    base, _ = server
+    async with aiohttp.ClientSession() as session:
+        async with session.options(base) as response:
+            assert response.status == 200
+            allowed = response.headers["Access-Control-Allow-Headers"]
+            assert "If-None-Match" in allowed
+            assert "If-Range" in allowed
+
+
+async def test_preview_pages_are_not_cached(server, monkeypatch):
+    base, _ = server
+    root = base.rsplit("/", 1)[0]
+
+    async def fake_render_page(message_id, secure_hash):
+        return "<html>preview</html>"
+
+    monkeypatch.setattr(sr, "render_page", fake_render_page)
+
+    async with aiohttp.ClientSession() as session:
+        async with session.get(f"{root}/watch/f/{'a' * 20}/video.mp4") as response:
+            assert response.status == 200
+            assert response.headers["Cache-Control"] == "no-store"
+            await response.read()
+        async with session.get(f"{root}/watch/1234567890abcdef") as response:
+            assert response.status == 200
+            assert response.headers["Cache-Control"] == "no-store"
+            await response.read()
+
+
+async def test_missing_file_name_gets_a_deterministic_fallback(server):
+    base, holder = server
+    del holder["canonical_record"]["file_name"]
+    root = base.rsplit("/", 1)[0]
+    canonical = f"{root}/f/{'a' * 20}/video.mp4"
+    names = []
+    async with aiohttp.ClientSession() as session:
+        for _ in range(2):
+            async with session.get(canonical) as response:
+                names.append(response.headers["Content-Disposition"])
+                await response.read()
+    assert names[0] == names[1]
+    await wait_for_release()
+
+
+async def test_canonical_media_needs_no_bot_token(server, monkeypatch):
+    """Contract guard: TOKEN_* gates bot link generation, never media delivery."""
+    base, _ = server
+    monkeypatch.setattr(Var, "TOKEN_ENABLED", True, raising=False)
+    root = base.rsplit("/", 1)[0]
+    async with aiohttp.ClientSession() as session:
+        async with session.get(f"{root}/f/{'a' * 20}/video.mp4") as response:
+            assert response.status == 200
+            body = await response.read()
+    assert len(body) == FILE_SIZE
+    await wait_for_release()
 
 
 async def test_zero_byte_stream_before_headers_returns_500_with_cors(server):

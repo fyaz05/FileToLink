@@ -14,6 +14,7 @@
   const TOAST_VISIBLE_MS = 2000;
 
   const player = document.getElementById("player");
+  const playerFallback = document.getElementById("playerFallback");
   const copyBtn = document.getElementById("copyBtn");
   const downloadBtn = document.getElementById("downloadBtn");
   const playersToggle = document.getElementById("playersToggle");
@@ -89,13 +90,34 @@
   themeToggle?.addEventListener("click", toggleTheme);
 
   // ── Playback failures ────────────────────────────────────────────────────
+  const PLAYER_FALLBACK_DELAY_MS = 8000;
+  let playbackFailed = false;
+  const revealFallback = () => {
+    // The host fills .screen, so hide it or the fallback is clipped below.
+    if (player) player.hidden = true;
+    if (playerFallback) playerFallback.hidden = false;
+  };
+
   // fallback="native" keeps a working surface, so this is a notice.
   player?.addEventListener("nativefallback", () => {
     showToast("This browser handles the file natively; some tracks may be unavailable.");
   });
   player?.addEventListener("error", () => {
+    // Keep the player (and its Retry control) visible; errordisplay decides
+    // whether the failure is terminal.
     showToast("Playback failed. Try an external player below.", "error");
   });
+  // Error overlays that never emit "error". Retryable ones keep the
+  // player (and its Retry control); only terminal ones reveal the fallback.
+  player?.addEventListener("errordisplay", (event) => {
+    if (event.detail?.canRetry) return;
+    playbackFailed = true;
+    revealFallback();
+  });
+
+  // A failed CDN fetch or integrity check never defines the element; the
+  // module is deferred after this script, so the listener is already attached.
+  document.getElementById("moviPlayerScript")?.addEventListener("error", revealFallback);
 
   // ── Track buttons ────────────────────────────────────────────────────────
   /**
@@ -147,8 +169,19 @@
 
   // The player builds its chrome once the source is known, so wait for it.
   if (player) {
-    if (customElements.get("movi-player")) addTrackButtons();
-    else customElements.whenDefined("movi-player").then(() => setTimeout(addTrackButtons, 0));
+    const fallbackTimer = setTimeout(revealFallback, PLAYER_FALLBACK_DELAY_MS);
+    const onPlayerReady = () => {
+      clearTimeout(fallbackTimer);
+      if (playbackFailed) {
+        revealFallback();
+      } else {
+        player.hidden = false;
+        if (playerFallback) playerFallback.hidden = true;
+      }
+      addTrackButtons();
+    };
+    if (customElements.get("movi-player")) onPlayerReady();
+    else customElements.whenDefined("movi-player").then(() => setTimeout(onPlayerReady, 0));
   }
 
   // ── External players ─────────────────────────────────────────────────────
