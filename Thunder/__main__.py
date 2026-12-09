@@ -74,6 +74,9 @@ REQUEST_DRAIN_SECONDS = 12 if _ON_HEROKU else 25
 WEB_SHUTDOWN_TIMEOUT = 12 if _ON_HEROKU else 25
 REQUEST_CANCEL_SECONDS = 5
 CLEANUP_BUDGET_SECONDS = 25 if _ON_HEROKU else 120
+# Bound loop shutdown's wait for default-executor threads (not process exit:
+# non-daemon threads are still joined at interpreter exit).
+THREAD_JOIN_TIMEOUT = 2 if _ON_HEROKU else 30
 # In-flight requests still need the DB while earlier steps drain.
 DB_CLOSE_RESERVE_SECONDS = 2
 _SIGTERM_RECEIVED = False
@@ -579,6 +582,23 @@ async def schedule_token_cleanup():
             logger.error(f"Token cleanup error: {e}", exc_info=True)
 
 
+def _close_loop(loop: asyncio.AbstractEventLoop) -> None:
+    """Join async generators and executor threads before closing the loop."""
+    try:
+        loop.run_until_complete(loop.shutdown_asyncgens())
+    except (Exception, KeyboardInterrupt):
+        pass
+    try:
+        # loop.close() shuts the executor down but does not wait for its threads.
+        loop.run_until_complete(loop.shutdown_default_executor(THREAD_JOIN_TIMEOUT))
+    except (Exception, KeyboardInterrupt):
+        pass
+    try:
+        loop.close()
+    except (Exception, KeyboardInterrupt):
+        pass
+
+
 def _cancel_and_drain(task) -> None:
     """Cancel the main task and let its cleanup finish before loop shutdown."""
     if task is None or task.done():
@@ -640,11 +660,4 @@ if __name__ == "__main__":
         if previous_sigterm is not None:
             signal.signal(signal.SIGTERM, previous_sigterm)
         _cancel_and_drain(main_task)
-        try:
-            LOOP.run_until_complete(LOOP.shutdown_asyncgens())
-        except (Exception, KeyboardInterrupt):
-            pass
-        try:
-            LOOP.close()
-        except (Exception, KeyboardInterrupt):
-            pass
+        _close_loop(LOOP)
