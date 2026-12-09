@@ -3,6 +3,7 @@
 import asyncio
 import datetime
 import secrets
+import uuid
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -106,15 +107,19 @@ class Database:
         collection = self.db[PREFLIGHT_COLLECTION].with_options(
             write_concern=WriteConcern(w=1)
         )
-        marker = {"_id": "preflight"}
+        # One unique marker per invocation: concurrent probes (another bot
+        # instance, /doctor during boot) must never delete each other's write.
         # One budget for both commands: two independent 8 s bounds would
         # outlast preflight's 12 s guard.
         with db_timeout():
-            await collection.replace_one(marker, {"_id": "preflight"}, upsert=True)
+            marker_id = f"preflight:{uuid.uuid4().hex}"
+            await collection.insert_one({"_id": marker_id})
             try:
-                await collection.drop()
+                await collection.delete_one({"_id": marker_id})
             except Exception as e:
-                logger.debug(f"Could not drop {PREFLIGHT_COLLECTION}: {e}")
+                # Best-effort cleanup: a failed delete must not mask the write
+                # result or turn a successful write into a reported failure.
+                logger.debug(f"Could not delete {PREFLIGHT_COLLECTION} marker: {e}")
 
     def new_user(self, user_id: int) -> dict:
         try:
