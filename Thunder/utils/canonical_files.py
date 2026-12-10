@@ -290,9 +290,12 @@ async def _get_reusable_canonical_record(
 
     try:
         is_valid = await _is_canonical_record_valid(existing, file_unique_id)
-    except FLOOD_WAIT_ERRORS as e:
+    except (*FLOOD_WAIT_ERRORS, TimeoutError) as e:
+        # A deadline expiry says nothing about validity. Treat it like a
+        # throttle: preserve the record instead of forcing a duplicate BIN copy.
         logger.warning(
-            f"Canonical validation throttled for {file_unique_id}; preserving existing record: {e}",
+            f"Canonical validation could not finish for {file_unique_id}; "
+            f"preserving existing record: {type(e).__name__}",
         )
         return None, None, True
     except Exception as e:

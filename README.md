@@ -139,6 +139,8 @@ base64-encoded `config.env` via `CONFIG_ENV_B64` (direct env vars still win).
 | `CHANNEL` | Allow processing messages from channels | `False` |
 | `BANNED_CHANNELS` | Blocked channel IDs | *(empty)* |
 | `SLEEP_THRESHOLD` | Flood-wait threshold in seconds | `600` |
+| `OPERATION_SETUP_DEADLINE` | Wall-clock limit for peer resolution, metadata fetch and the first media chunk | `360` |
+| `STREAM_IDLE_TIMEOUT` | Abort a stream after this many seconds without progress; also caps a flood sleep, not the total download | `60` |
 | `WORKERS` | Async workers | `8` |
 | `NAME` | Bot name; also the MongoDB database name (unsafe chars become `_`) | `ThunderF2L` |
 | `BIND_ADDRESS` | Bind address | `0.0.0.0` |

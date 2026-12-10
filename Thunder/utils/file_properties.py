@@ -66,10 +66,12 @@ async def fetch_messages(
 
     if deadline is None:
         raw_result = await client.invoke(rpc, sleep_threshold=sleep_threshold)
-    else:
-        async with asyncio.timeout(max(deadline.remaining(), 0.001)):
-            raw_result = await client.invoke(rpc, sleep_threshold=sleep_threshold)
-    return as_messages(await utils.parse_messages(client, raw_result, replies=0))
+        return as_messages(await utils.parse_messages(client, raw_result, replies=0))
+    async with asyncio.timeout(max(deadline.remaining(), 0.001)):
+        raw_result = await client.invoke(rpc, sleep_threshold=sleep_threshold)
+        # Parsing can still resolve peers for incomplete service messages.
+        parsed = await utils.parse_messages(client, raw_result, replies=0)
+    return as_messages(parsed)
 
 
 async def fetch_message(

@@ -1041,6 +1041,58 @@ async def test_throttled_canonical_validation_preserves_existing_record(monkeypa
     canonical_files._cache_by_message_id.clear()
 
 
+async def test_a_canonical_validation_timeout_preserves_the_record(monkeypatch):
+    """Regression: a deadline expiry must not force a duplicate BIN re-copy."""
+
+
+    from Thunder.utils import canonical_files
+
+    existing = {
+        "file_unique_id": "uid-1",
+        "public_hash": "0" * 20,
+        "canonical_message_id": 77,
+        "seen_count": 1,
+        "reuse_count": 0,
+    }
+    copied = []
+
+    class TimedOutClient:
+        me = None
+        is_bot = True
+        message_cache = {}
+
+        async def resolve_peer(self, _chat_id):
+            await asyncio.sleep(10)
+
+        async def invoke(self, _rpc, sleep_threshold=None):
+            raise AssertionError("unreachable")
+
+    async def fake_get_by_uid(_uid, **_kwargs):
+        return existing
+
+    async def fake_copy(msg):
+        copied.append(msg)
+        return None
+
+    monkeypatch.setattr(canonical_files, "StreamBot", TimedOutClient())
+    monkeypatch.setattr(canonical_files.Var, "OPERATION_SETUP_DEADLINE", 1)
+    monkeypatch.setattr(canonical_files.db, "get_file_by_unique_id", fake_get_by_uid)
+
+    canonical_files._cache_by_unique_id.clear()
+    canonical_files._cache_by_hash.clear()
+    canonical_files._cache_by_message_id.clear()
+    canonical_files._remember(existing)
+
+    record, stored_msg, reused = await canonical_files._get_reusable_canonical_record("uid-1")
+
+    assert (record, stored_msg, reused) == (None, None, True)
+    assert copied == []
+    assert canonical_files._cache_get(canonical_files._cache_by_hash, "0" * 20) == existing
+    canonical_files._cache_by_unique_id.clear()
+    canonical_files._cache_by_hash.clear()
+    canonical_files._cache_by_message_id.clear()
+
+
 async def test_confirmed_stale_canonical_record_still_replaces_record(monkeypatch):
     from types import SimpleNamespace
 
