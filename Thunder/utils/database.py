@@ -2,6 +2,7 @@
 
 import asyncio
 import datetime
+import uuid
 from typing import Any
 
 from pymongo import AsyncMongoClient, WriteConcern
@@ -34,7 +35,11 @@ class Database:
         self.authorized_users_col: AsyncCollection = self.db.authorized_users
         self.restart_message_col: AsyncCollection = self.db.restart_message
         self.files_col: AsyncCollection = self.db.files
-        self.file_ingest_locks_col: AsyncCollection = self.db.file_ingest_locks
+        # Claims need acknowledged writes for matched/deleted counts, even if
+        # DATABASE_URL sets an unacknowledged default.
+        self.file_ingest_locks_col: AsyncCollection = self.db.file_ingest_locks.with_options(
+            write_concern=WriteConcern(w=1)
+        )
 
     async def _deduplicate_users(self) -> None:
         pipeline = [
@@ -69,6 +74,7 @@ class Database:
             await self.files_col.create_index("canonical_message_id", unique=True)
             await self.files_col.create_index("created_at")
             await self.files_col.create_index("last_seen_at")
+            # TTL is cleanup only: claim ownership is enforced by owner tokens.
             await self.file_ingest_locks_col.create_index("expires_at", expireAfterSeconds=0)
 
             logger.debug("Database indexes ensured.")
@@ -87,12 +93,24 @@ class Database:
         collection = self.db[PREFLIGHT_COLLECTION].with_options(
             write_concern=WriteConcern(w=1)
         )
-        marker = {"_id": "preflight"}
-        await collection.replace_one(marker, {"_id": "preflight"}, upsert=True)
+        # One unique marker per invocation: concurrent probes (another bot
+        # instance, /doctor during boot) must never delete each other's write.
+        marker_id = f"preflight:{uuid.uuid4().hex}"
+        marker_written = False
         try:
-            await collection.drop()
-        except Exception as e:
-            logger.debug(f"Could not drop {PREFLIGHT_COLLECTION}: {e}")
+            await collection.insert_one({"_id": marker_id})
+            marker_written = True
+        finally:
+            # Only clean up a marker that may exist, and never let cleanup
+            # outlive the caller's timeout after a failed write.
+            if marker_written:
+                try:
+                    await collection.delete_one({"_id": marker_id})
+                except Exception as e:
+                    # A failed delete must not mask the write result or turn
+                    # a successful write into a reported failure.
+                    logger.debug(
+                        f"Could not delete {PREFLIGHT_COLLECTION} marker: {type(e).__name__}")
 
     def new_user(self, user_id: int) -> dict:
         try:
@@ -392,9 +410,12 @@ class Database:
         file_unique_id: str,
         *,
         ttl_seconds: int = 60
-    ) -> bool:
+    ) -> str | None:
+        """Claim ingest for a file; returns the owner token, or None if held."""
         now = datetime.datetime.now(datetime.UTC)
+        owner = uuid.uuid4().hex
         claim_fields = {
+            "owner": owner,
             "created_at": now,
             "expires_at": now + datetime.timedelta(seconds=ttl_seconds)
         }
@@ -403,7 +424,7 @@ class Database:
                 "_id": file_unique_id,
                 **claim_fields
             })
-            return True
+            return owner
         except DuplicateKeyError:
             try:
                 result = await self.file_ingest_locks_col.find_one_and_update(
@@ -419,34 +440,70 @@ class Database:
                     },
                     return_document=False
                 )
-                return bool(result)
+                return owner if result else None
             except Exception as e:
-                logger.error(f"Error updating ingest claim for {file_unique_id}: {e}", exc_info=True)
+                logger.error(f"Error updating ingest claim for {file_unique_id}: {type(e).__name__}")
                 raise
         except Exception as e:
-            logger.error(f"Error acquiring ingest claim for {file_unique_id}: {e}", exc_info=True)
+            logger.error(f"Error acquiring ingest claim for {file_unique_id}: {type(e).__name__}")
             raise
 
-    async def release_file_ingest_claim(self, file_unique_id: str) -> bool:
+    async def renew_file_ingest_claim(
+        self,
+        file_unique_id: str,
+        owner: str,
+        *,
+        ttl_seconds: int = 60
+    ) -> bool:
+        """Extend a held claim; False means another owner holds it now.
+
+        Raises on driver errors (the caller decides whether that means loss).
+        """
+        expires_at = datetime.datetime.now(datetime.UTC) + datetime.timedelta(seconds=ttl_seconds)
         try:
-            await self.file_ingest_locks_col.delete_one({"_id": file_unique_id})
-            return True
+            result = await self.file_ingest_locks_col.update_one(
+                {"_id": file_unique_id, "owner": owner},
+                # $max: a concurrent renewal must never shorten the lease.
+                {"$max": {"expires_at": expires_at}}
+            )
+            return result.matched_count == 1
         except Exception as e:
-            logger.error(f"Error releasing ingest claim for {file_unique_id}: {e}", exc_info=True)
+            logger.error(f"Error renewing ingest claim for {file_unique_id}: {type(e).__name__}")
+            raise
+
+    async def release_file_ingest_claim(self, file_unique_id: str, owner: str) -> bool:
+        """Delete a claim only if this owner still holds it.
+
+        Returns False when another owner holds it or the driver errors.
+        """
+        try:
+            result = await self.file_ingest_locks_col.delete_one(
+                {"_id": file_unique_id, "owner": owner}
+            )
+            if result.deleted_count == 0:
+                logger.debug(f"Ingest claim for {file_unique_id} was no longer owned.")
+            return result.deleted_count > 0
+        except Exception as e:
+            logger.error(f"Error releasing ingest claim for {file_unique_id}: {type(e).__name__}")
             return False
 
-    async def is_file_ingest_claim_active(self, file_unique_id: str) -> bool:
+    async def is_file_ingest_claim_active(
+        self,
+        file_unique_id: str,
+        *,
+        exclude_owner: str | None = None
+    ) -> bool:
+        query: dict[str, Any] = {
+            "_id": file_unique_id,
+            "expires_at": {"$gt": datetime.datetime.now(datetime.UTC)}
+        }
+        if exclude_owner is not None:
+            query["owner"] = {"$ne": exclude_owner}
         try:
-            claim = await self.file_ingest_locks_col.find_one(
-                {
-                    "_id": file_unique_id,
-                    "expires_at": {"$gt": datetime.datetime.now(datetime.UTC)}
-                },
-                {"_id": 1}
-            )
+            claim = await self.file_ingest_locks_col.find_one(query, {"_id": 1})
             return bool(claim)
         except Exception as e:
-            logger.error(f"Error checking ingest claim for {file_unique_id}: {e}", exc_info=True)
+            logger.error(f"Error checking ingest claim for {file_unique_id}: {type(e).__name__}")
             raise
 
     async def close(self):

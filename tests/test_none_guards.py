@@ -1063,10 +1063,13 @@ async def test_confirmed_stale_canonical_record_still_replaces_record(monkeypatc
         return existing
 
     async def fake_claim(_uid, ttl_seconds=None):
+        return "owner-1"
+
+    async def fake_renew(_uid, owner, ttl_seconds=None):
         return True
 
-    async def fake_release(uid):
-        released.append(uid)
+    async def fake_release(uid, owner):
+        released.append((uid, owner))
 
     async def fake_replace(record):
         replaced.append(record)
@@ -1093,6 +1096,7 @@ async def test_confirmed_stale_canonical_record_still_replaces_record(monkeypatc
     monkeypatch.setattr(canonical_files, "StreamBot", EmptyMessageClient())
     monkeypatch.setattr(canonical_files.db, "get_file_by_unique_id", fake_get_by_uid)
     monkeypatch.setattr(canonical_files.db, "acquire_file_ingest_claim", fake_claim)
+    monkeypatch.setattr(canonical_files.db, "renew_file_ingest_claim", fake_renew)
     monkeypatch.setattr(canonical_files.db, "release_file_ingest_claim", fake_release)
     monkeypatch.setattr(canonical_files.db, "replace_file_record", fake_replace)
 
@@ -1118,7 +1122,7 @@ async def test_confirmed_stale_canonical_record_still_replaces_record(monkeypatc
     assert stored_msg is as_message(new_stored)
     assert reused is False
     assert len(replaced) == 1
-    assert released == ["uid-1"]
+    assert released == [("uid-1", "owner-1")]
     canonical_files._cache_by_unique_id.clear()
     canonical_files._cache_by_hash.clear()
     canonical_files._cache_by_message_id.clear()

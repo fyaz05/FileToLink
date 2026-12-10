@@ -9,6 +9,7 @@ import sys
 from datetime import datetime
 from functools import partial
 from pathlib import Path
+from typing import Any, cast
 
 # Parse --check before the Thunder imports, which validate config and may raise.
 CHECK_ONLY = "--check" in sys.argv[1:]
@@ -57,6 +58,7 @@ try:
     from Thunder.utils.logger import logger
     from Thunder.utils.messages import MSG_ADMIN_RESTART_DONE
     from Thunder.utils.rate_limiter import rate_limiter, request_executor
+    from Thunder.utils.shortener import begin_close_shortener, close_shortener
     from Thunder.utils.tokens import cleanup_expired_tokens
     from Thunder.vars import CORRECTIONS, Var
 except ConfigError as config_error:
@@ -73,6 +75,9 @@ REQUEST_DRAIN_SECONDS = 12 if _ON_HEROKU else 25
 WEB_SHUTDOWN_TIMEOUT = 12 if _ON_HEROKU else 25
 REQUEST_CANCEL_SECONDS = 5
 CLEANUP_BUDGET_SECONDS = 25 if _ON_HEROKU else 120
+# Bound loop shutdown's wait for default-executor threads (not process exit:
+# non-daemon threads are still joined at interpreter exit).
+THREAD_JOIN_TIMEOUT = 2 if _ON_HEROKU else 30
 # In-flight requests still need the DB while earlier steps drain.
 DB_CLOSE_RESERVE_SECONDS = 2
 _SIGTERM_RECEIVED = False
@@ -295,6 +300,10 @@ async def _cleanup_services(resources: dict) -> None:
         await step("primary storage cleanup", lambda: close_client_storage(StreamBot), reserve_db=True)
 
     await step("canonical touch task cleanup", drain_background_touch_tasks)
+    # Mark closed before the budgeted step: an exhausted budget cancels the
+    # coroutine before its first line, and no new request may use the session.
+    begin_close_shortener()
+    await step("shortener cleanup", close_shortener)
     await step("database cleanup", close_database, reserve_db=True)
 
     if interrupted:
@@ -577,6 +586,32 @@ async def schedule_token_cleanup():
             logger.error(f"Token cleanup error: {e}", exc_info=True)
 
 
+def _close_loop(loop: asyncio.AbstractEventLoop) -> None:
+    """Join async generators and executor threads before closing the loop.
+
+    The executor timeout is best-effort: uvloop awaits worker shutdown without
+    honoring it (only its trailing thread join is bounded), and non-daemon
+    threads still delay interpreter exit.
+    """
+    if loop.is_closed():
+        return
+    try:
+        loop.run_until_complete(loop.shutdown_asyncgens())
+    except (Exception, KeyboardInterrupt, asyncio.CancelledError):
+        pass
+    try:
+        # loop.close() shuts the executor down but does not wait for its threads.
+        # typeshed still declares the timeout-less signature.
+        shutdown = cast(Any, loop.shutdown_default_executor)
+        loop.run_until_complete(shutdown(THREAD_JOIN_TIMEOUT))
+    except (Exception, KeyboardInterrupt, asyncio.CancelledError):
+        pass
+    try:
+        loop.close()
+    except (Exception, KeyboardInterrupt, asyncio.CancelledError):
+        pass
+
+
 def _cancel_and_drain(task) -> None:
     """Cancel the main task and let its cleanup finish before loop shutdown."""
     if task is None or task.done():
@@ -638,11 +673,4 @@ if __name__ == "__main__":
         if previous_sigterm is not None:
             signal.signal(signal.SIGTERM, previous_sigterm)
         _cancel_and_drain(main_task)
-        try:
-            LOOP.run_until_complete(LOOP.shutdown_asyncgens())
-        except (Exception, KeyboardInterrupt):
-            pass
-        try:
-            LOOP.close()
-        except (Exception, KeyboardInterrupt):
-            pass
+        _close_loop(LOOP)

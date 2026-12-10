@@ -22,7 +22,10 @@ PUBLIC_HASH_LENGTH = 20
 _CACHE_TTL_SECONDS = 600
 _CACHE_MAX_ITEMS = 4096
 _INGEST_CLAIM_TTL_SECONDS = 60
+_INGEST_CLAIM_RENEW_SECONDS = _INGEST_CLAIM_TTL_SECONDS / 3
 _INGEST_CLAIM_WAIT_SECONDS = 15
+_INGEST_CLAIM_MISS_POLLS = 2
+_CLAIM_RENEWER_JOIN_SECONDS = 1
 _INGEST_CLAIM_POLL_SECONDS = 0.5
 _MAX_INGEST_RETRIES = 10
 _CACHE_PRUNE_INTERVAL = 50
@@ -291,9 +294,14 @@ async def _get_reusable_canonical_record(
     return None, existing, False
 
 
-async def _wait_for_other_worker_canonical_record(file_unique_id: str) -> dict[str, Any] | None:
+async def _wait_for_other_worker_canonical_record(
+    file_unique_id: str,
+    *,
+    exclude_owner: str | None = None
+) -> dict[str, Any] | None:
     loop = asyncio.get_running_loop()
     deadline = loop.time() + _INGEST_CLAIM_WAIT_SECONDS
+    misses = 0
 
     while loop.time() < deadline:
         reusable_record, _, throttled = await _get_reusable_canonical_record(file_unique_id)
@@ -302,8 +310,15 @@ async def _wait_for_other_worker_canonical_record(file_unique_id: str) -> dict[s
         if throttled:
             return None
 
-        if not await db.is_file_ingest_claim_active(file_unique_id):
-            break
+        if await db.is_file_ingest_claim_active(
+                file_unique_id, exclude_owner=exclude_owner):
+            misses = 0
+        else:
+            # A failed read and a miss look alike, so retry once before
+            # declaring that no competing worker will publish a record.
+            misses += 1
+            if misses >= _INGEST_CLAIM_MISS_POLLS:
+                break
 
         await asyncio.sleep(_INGEST_CLAIM_POLL_SECONDS)
 
@@ -355,6 +370,71 @@ async def file_ingest_lock(file_unique_id: str):
                 _upload_lock_counts[file_unique_id] = remaining
 
 
+async def _renew_claim_loop(
+    file_unique_id: str,
+    owner: str,
+    stop: asyncio.Event,
+    interval: float = _INGEST_CLAIM_RENEW_SECONDS
+) -> None:
+    """Keep a claim alive until stopped or taken over."""
+    while not stop.is_set():
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=interval)
+            return
+        except TimeoutError:
+            pass
+
+        try:
+            renewed = await db.renew_file_ingest_claim(
+                file_unique_id, owner, ttl_seconds=_INGEST_CLAIM_TTL_SECONDS)
+        except Exception as e:
+            # Driver errors can embed the connection URI; log the type only.
+            # The pre-write check is authoritative, so keep the lease alive
+            # for the next tick instead of giving up on a transient error.
+            logger.error(f"Failed to renew ingest claim for {file_unique_id}: {type(e).__name__}")
+            continue
+        if not renewed:
+            return
+
+
+@asynccontextmanager
+async def _claim_guard(file_unique_id: str, owner: str):
+    """Own a DB claim for the block and always release it."""
+    stop = asyncio.Event()
+    renewal = asyncio.create_task(
+        _renew_claim_loop(file_unique_id, owner, stop),
+        name=f"ingest_claim_renewal_{file_unique_id}",
+    )
+    try:
+        yield
+    finally:
+        # Stop first: a cancellation during release must not leave the
+        # renewer holding the claim for the process lifetime.
+        stop.set()
+        try:
+            await db.release_file_ingest_claim(file_unique_id, owner)
+        finally:
+            # Never cancel a renewal: it may be inside a PyMongo call, and
+            # cancelling one is a fatal interrupt for the driver. A bounded
+            # wait is enough; a pending renewer exits after its call.
+            done, _pending = await asyncio.wait({renewal}, timeout=_CLAIM_RENEWER_JOIN_SECONDS)
+            if renewal in done and not renewal.cancelled():
+                try:
+                    renewal.result()
+                except Exception as e:
+                    logger.debug(f"Ingest claim renewer ended with {type(e).__name__}")
+
+
+async def _claim_still_owned(file_unique_id: str, owner: str) -> bool | None:
+    """Awaited ownership check: True owned, False taken over, None on error."""
+    try:
+        return await db.renew_file_ingest_claim(
+            file_unique_id, owner, ttl_seconds=_INGEST_CLAIM_TTL_SECONDS)
+    except Exception as e:
+        logger.warning(f"Ingest claim renewal failed for {file_unique_id}: {type(e).__name__}")
+        return None
+
+
 async def get_or_create_canonical_file(
     source_message: Message,
     copy_media: Callable[[Message], Awaitable[Message | None]]
@@ -375,18 +455,18 @@ async def get_or_create_canonical_file(
                 schedule_touch_file_record(reusable_record, reused=True)
                 return reusable_record, None, True
 
-            claim_acquired = await db.acquire_file_ingest_claim(
+            claim_owner = await db.acquire_file_ingest_claim(
                 file_unique_id,
                 ttl_seconds=_INGEST_CLAIM_TTL_SECONDS
             )
-            if not claim_acquired:
+            if claim_owner is None:
                 reusable_record = await _wait_for_other_worker_canonical_record(file_unique_id)
                 if reusable_record:
                     schedule_touch_file_record(reusable_record, reused=True)
                     return reusable_record, None, True
                 continue
 
-            try:
+            async with _claim_guard(file_unique_id, claim_owner):
                 reusable_record, stale_record, throttled = await _get_reusable_canonical_record(file_unique_id)
                 if throttled:
                     return None, None, False
@@ -406,6 +486,26 @@ async def get_or_create_canonical_file(
                 if not record:
                     return None, stored_message, False
 
+                owned = await _claim_still_owned(file_unique_id, claim_owner)
+                if owned is not True:
+                    logger.warning(
+                        f"Ingest claim lost for {file_unique_id}; skipping canonical write.")
+                    if owned is False:
+                        # The winner may already have published a record:
+                        # reuse it and let the caller delete this copy.
+                        try:
+                            reusable_record = await _wait_for_other_worker_canonical_record(
+                                file_unique_id)
+                        except Exception as e:
+                            logger.warning(
+                                "Could not read the winning canonical record for "
+                                f"{file_unique_id}: {type(e).__name__}")
+                            reusable_record = None
+                        if reusable_record:
+                            schedule_touch_file_record(reusable_record, reused=True)
+                            return reusable_record, stored_message, True
+                    return None, stored_message, False
+
                 try:
                     if stale_record:
                         record = _merge_replacement_record(stale_record, record)
@@ -415,7 +515,8 @@ async def get_or_create_canonical_file(
                     _remember(record)
                     return record, stored_message, False
                 except DuplicateKeyError:
-                    reusable_record = await _wait_for_other_worker_canonical_record(file_unique_id)
+                    reusable_record = await _wait_for_other_worker_canonical_record(
+                        file_unique_id, exclude_owner=claim_owner)
                     if reusable_record:
                         schedule_touch_file_record(reusable_record, reused=True)
                         return reusable_record, stored_message, True
@@ -431,8 +532,6 @@ async def get_or_create_canonical_file(
                 except Exception as e:
                     logger.error(f"Error creating canonical file for {file_unique_id}: {e}", exc_info=True)
                     return None, stored_message, False
-            finally:
-                await db.release_file_ingest_claim(file_unique_id)
 
         logger.error(f"Max ingest retries ({_MAX_INGEST_RETRIES}) exhausted for {file_unique_id}")
         return None, None, False
