@@ -7,13 +7,14 @@ import atexit
 import logging
 import os
 import queue
+import re
 import stat
 import sys
 import tempfile
 from functools import lru_cache
 from logging.handlers import QueueHandler, QueueListener, RotatingFileHandler
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import unquote_plus
 
 from Thunder.utils.config_values import clean_env_str, load_config_env
 
@@ -51,9 +52,10 @@ def _database_secrets(uri: str) -> frozenset[str]:
         # ordinary words such as "admin" in every log line.
         return frozenset()
     secrets = {userinfo}
-    # Very short passwords would redact half the log; userinfo still covers them.
-    for candidate in (password, unquote(password)):
-        if len(candidate) >= 4:
+    # Match PyMongo's own decoding (unquote_plus) so space-encoded passwords
+    # are covered in both raw and decoded form.
+    for candidate in (password, unquote_plus(password)):
+        if candidate:
             secrets.add(candidate)
     return frozenset(secrets)
 
@@ -62,7 +64,13 @@ def redact_secrets(text: str) -> str:
     """Hide configured database credentials, including inside tracebacks."""
     secrets = _database_secrets(os.getenv("DATABASE_URL", "").strip())
     for secret in sorted(secrets, key=len, reverse=True):
-        text = text.replace(secret, "***")
+        if len(secret) >= 4:
+            text = text.replace(secret, "***")
+        else:
+            # Short secrets must not mangle every word that contains them;
+            # redact them only as standalone tokens.
+            text = re.sub(
+                rf"(?<![0-9A-Za-z]){re.escape(secret)}(?![0-9A-Za-z])", "***", text)
     return text
 
 

@@ -391,7 +391,7 @@ async def _serve_media_response(
             await asyncio.wait_for(stream.aclose(), STREAM_CLOSE_TIMEOUT_SECONDS)
         except Exception as e:
             # Never mask the error that unwound the stream.
-            logger.warning(f"Media stream close did not finish cleanly: {type(e).__name__}")
+            logger.error(f"Media stream close failed: {type(e).__name__}", exc_info=True)
 
     if bytes_sent < content_length:
         media_label = media_ref.id if isinstance(media_ref, Message) else media_ref

@@ -994,7 +994,7 @@ async def test_throttled_canonical_validation_preserves_existing_record(monkeypa
     async def fake_get_by_uid(_uid, **_kwargs):
         return existing
 
-    async def fake_replace(record):
+    async def fake_replace(record, *, expected_canonical_message_id=None):
         replaced.append(record)
 
     async def fake_copy(msg):
@@ -1087,7 +1087,7 @@ async def test_confirmed_stale_canonical_record_still_replaces_record(monkeypatc
     async def fake_release(uid):
         released.append(uid)
 
-    async def fake_replace(record):
+    async def fake_replace(record, *, expected_canonical_message_id=None):
         replaced.append(record)
 
     new_stored = SimpleNamespace(
@@ -1164,6 +1164,7 @@ async def test_a_failed_stale_replacement_keeps_the_new_bin_copy(monkeypatch):
     }
     released = []
     touched = []
+    replaced_with = []
 
     class EmptyMessageClient:
         me = None
@@ -1187,7 +1188,8 @@ async def test_a_failed_stale_replacement_keeps_the_new_bin_copy(monkeypatch):
     async def fake_release(uid):
         released.append(uid)
 
-    async def fake_replace(_record):
+    async def fake_replace(_record, *, expected_canonical_message_id=None):
+        replaced_with.append(expected_canonical_message_id)
         raise ExecutionTimeout("write timed out", 50)
 
     def fake_schedule(record, *, reused=False):
@@ -1226,6 +1228,7 @@ async def test_a_failed_stale_replacement_keeps_the_new_bin_copy(monkeypatch):
     assert stored_msg is as_message(new_stored), "the new copy must stay usable"
     assert reused is False
     assert touched == [], "the dead record must not be re-cached as reusable"
+    assert replaced_with == [77], "the replacement is conditional on the record it replaces"
     assert released == ["uid-1"]
     canonical_files._cache_by_unique_id.clear()
     canonical_files._cache_by_hash.clear()
@@ -1337,7 +1340,8 @@ async def test_ambiguous_canonical_write_keeps_the_committed_copy(monkeypatch):
     _clear_canonical_caches(canonical_files)
 
 
-async def test_ambiguous_canonical_write_yields_to_another_worker(monkeypatch):
+@pytest.mark.parametrize("other_is_live", [True, False], ids=["live", "stale"])
+async def test_ambiguous_canonical_write_yields_only_to_a_live_record(monkeypatch, other_is_live):
     """When someone else's record won, return our copy for the caller to delete."""
     from pymongo.errors import ExecutionTimeout
 
@@ -1366,6 +1370,9 @@ async def test_ambiguous_canonical_write_yields_to_another_worker(monkeypatch):
         committed["record"] = other
         raise ExecutionTimeout("write timed out", 50)
 
+    async def fake_is_valid(_record, _uid):
+        return other_is_live
+
     def fake_schedule(record, *, reused=False):
         touched.append((record, reused))
 
@@ -1380,12 +1387,42 @@ async def test_ambiguous_canonical_write_yields_to_another_worker(monkeypatch):
     monkeypatch.setattr(canonical_files.db, "release_file_ingest_claim", fake_release)
     monkeypatch.setattr(canonical_files.db, "create_file_record", fake_create)
     monkeypatch.setattr(canonical_files, "schedule_touch_file_record", fake_schedule)
+    monkeypatch.setattr(canonical_files, "_is_canonical_record_valid", fake_is_valid)
 
     record, stored_msg, reused = await canonical_files.get_or_create_canonical_file(
         as_message(_ingest_source()), fake_copy)
 
-    assert record is other
-    assert stored_msg is as_message(stored)
-    assert reused is True
-    assert touched == [(other, True)]
+    if other_is_live:
+        assert record is other
+        assert stored_msg is as_message(stored)
+        assert reused is True
+        assert touched == [(other, True)]
+    else:
+        assert record is None
+        assert stored_msg is as_message(stored), "a dead record must not displace our copy"
+        assert reused is False
+        assert touched == []
     _clear_canonical_caches(canonical_files)
+
+
+async def test_a_cancelled_touch_drain_stops_before_another_flush(monkeypatch):
+    """Shutdown cancellation must not be swallowed into a second flush past the deadline."""
+    from Thunder.utils import canonical_files
+
+    blocked = asyncio.Event()
+
+    async def blocking_touch(*_args, **_kwargs):
+        await blocked.wait()
+
+    monkeypatch.setattr(canonical_files.db, "touch_file_record", blocking_touch)
+    canonical_files._pending_touches.clear()
+    canonical_files._pending_touches["hash"] = ({}, False)
+    flush_task = asyncio.create_task(canonical_files._flush_pending_touches())
+    canonical_files._flush_task = flush_task
+
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(canonical_files.drain_background_touch_tasks(), 0.05)
+
+    blocked.set()
+    await asyncio.gather(flush_task, return_exceptions=True)
+    canonical_files._pending_touches.clear()

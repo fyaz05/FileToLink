@@ -235,7 +235,11 @@ async def drain_background_touch_tasks() -> None:
         try:
             await task
         except asyncio.CancelledError:
-            pass
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                # The drain itself was cancelled (shutdown deadline): stop now
+                # and let the unprocessed touches stay queued.
+                raise
 
     await _flush_touch_items()
 
@@ -328,8 +332,8 @@ async def _recover_ambiguous_write(
     try:
         existing = await db.get_file_by_unique_id(file_unique_id)
     except Exception as e:
-        logger.warning(
-            f"Could not verify canonical write for {file_unique_id}: {type(e).__name__}")
+        logger.error(
+            f"Could not verify canonical write for {file_unique_id}: {e}", exc_info=True)
         return None
     if not existing:
         return None
@@ -341,6 +345,17 @@ async def _recover_ambiguous_write(
             and existing.get("canonical_message_id") == previous_record.get("canonical_message_id")):
         # The replacement did not commit: the stale record is still stored.
         # Keep the new copy so the caller can serve it instead of the dead one.
+        return None
+    # Only authorize deleting our copy if the other record still resolves to
+    # this file; a dead canonical message must not displace a valid copy.
+    try:
+        still_valid = await _is_canonical_record_valid(existing, file_unique_id)
+    except Exception as e:
+        logger.warning(
+            f"Could not validate the other canonical record for {file_unique_id}: {type(e).__name__}")
+        return None
+    if not still_valid:
+        logger.warning(f"Other canonical record for {file_unique_id} is stale; keeping our copy")
         return None
     schedule_touch_file_record(existing, reused=True)
     return existing, stored_message, True
@@ -445,7 +460,10 @@ async def get_or_create_canonical_file(
                 try:
                     if stale_record:
                         record = _merge_replacement_record(stale_record, record)
-                        await db.replace_file_record(record)
+                        await db.replace_file_record(
+                            record,
+                            expected_canonical_message_id=stale_record.get("canonical_message_id"),
+                        )
                     else:
                         await db.create_file_record(record)
                     _remember(record)

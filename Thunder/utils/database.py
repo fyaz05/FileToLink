@@ -231,11 +231,8 @@ class Database:
             return False
 
     async def is_user_banned(self, user_id: int) -> dict[str, Any] | None:
-        try:
-            return await self.banned_users_col.find_one({"user_id": user_id})
-        except Exception as e:
-            logger.error(f"Error in is_user_banned for user {user_id}: {e}", exc_info=True)
-            return None
+        # Errors propagate: a failed lookup must never read as "not banned".
+        return await self.banned_users_col.find_one({"user_id": user_id})
 
     async def add_banned_channel(
         self, channel_id: int, banned_by: int | None = None,
@@ -270,11 +267,8 @@ class Database:
             return False
 
     async def is_channel_banned(self, channel_id: int) -> dict[str, Any] | None:
-        try:
-            return await self.banned_channels_col.find_one({"channel_id": channel_id})
-        except Exception as e:
-            logger.error(f"Error in is_channel_banned for channel {channel_id}: {e}", exc_info=True)
-            return None
+        # Errors propagate: a failed lookup must never read as "not banned".
+        return await self.banned_channels_col.find_one({"channel_id": channel_id})
 
     async def save_main_token(
         self,
@@ -362,10 +356,24 @@ class Database:
             )
             raise
 
-    async def replace_file_record(self, file_record: dict[str, Any]) -> None:
+    async def replace_file_record(
+        self,
+        file_record: dict[str, Any],
+        *,
+        expected_canonical_message_id: int | None = None,
+    ) -> None:
+        """Replace a record; optionally only if it still points at the expected message.
+
+        A timed-out replacement can still be applied by the server later. The
+        expected id makes that late write a no-op once another worker committed
+        a different canonical message.
+        """
+        query: dict[str, Any] = {"file_unique_id": file_record["file_unique_id"]}
+        if expected_canonical_message_id is not None:
+            query["canonical_message_id"] = expected_canonical_message_id
         try:
             await self.files_col.replace_one(
-                {"file_unique_id": file_record["file_unique_id"]},
+                query,
                 file_record,
                 upsert=True
             )

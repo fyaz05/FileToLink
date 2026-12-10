@@ -42,8 +42,8 @@ async def check_banned(client, message: Message):
             return False
         return True
     except Exception as e:
-        logger.error(f"Error in check_banned: {e}", exc_info=True)
-        return True
+        logger.error(f"Error in check_banned; refusing the request: {e}", exc_info=True)
+        return False
 
 async def require_token(client, message: Message):
     try:

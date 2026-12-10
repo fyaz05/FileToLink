@@ -147,7 +147,7 @@ async def render_page(message_id: int, secure_hash: str) -> str:
         )
     except (InvalidHash, FloodWait, FloodPremiumWait, TimeoutError) as e:
         # Expected outcomes: the caller maps them to 404/503.
-        logger.debug(f"render_page could not render {message_id}: {type(e).__name__}")
+        logger.debug(f"render_page could not render {message_id}: {type(e).__name__}", exc_info=True)
         raise
     except Exception as e:
         logger.error(
