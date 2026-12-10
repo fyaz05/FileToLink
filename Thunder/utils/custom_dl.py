@@ -92,7 +92,8 @@ class ByteStreamer:
         budget = budget or FloodBudget()
         while True:
             try:
-                message = await fetch_message(self.client, self.chat_id, message_id)
+                message = await fetch_message(
+                    self.client, self.chat_id, message_id, deadline=deadline)
                 break
             except FLOOD_WAIT_ERRORS as e:
                 # Recompute at flood time: the fetch may have consumed most of

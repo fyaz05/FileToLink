@@ -1,9 +1,11 @@
 """CSOT budgets: the client safety net, per-call overrides, and no deadline leaks."""
 import asyncio
+from typing import cast
 
 import pytest
 from pymongo import _csot
-from pymongo.errors import ExecutionTimeout
+from pymongo.asynchronous.collection import AsyncCollection
+from pymongo.errors import DuplicateKeyError, ExecutionTimeout
 
 from Thunder.utils import database, preflight, tokens
 from Thunder.utils.timeouts import (
@@ -139,6 +141,51 @@ async def test_writability_probe_shares_one_csot_budget():
     assert len(seen) == 2
     assert all(value is not None for value in seen), "both commands share one context"
     assert seen[1] <= seen[0]
+
+
+async def test_an_ambiguous_claim_insert_is_reconciled_by_its_owner_token():
+    """A committed claim that times out must not block the file for the TTL."""
+    stored = {}
+
+    class Locks:
+        occupied = False
+
+        async def insert_one(self, doc):
+            if self.occupied:
+                raise DuplicateKeyError("claim exists")
+            stored.update(doc)
+            raise ExecutionTimeout("write timed out", 50)
+
+        async def find_one_and_update(self, *args, **kwargs):
+            return None
+
+        async def find_one(self, query):
+            return dict(stored)
+
+        async def delete_one(self, query):
+            if stored.get("owner_token") == query.get("owner_token"):
+                stored.clear()
+            return None
+
+    locks = Locks()
+    instance = database.Database.__new__(database.Database)
+    instance.file_ingest_locks_col = cast(AsyncCollection, locks)
+
+    acquired, token = await instance.acquire_file_ingest_claim("uid-1")
+    assert acquired is True
+    assert token == stored["owner_token"]
+
+    locks.occupied = True
+    stored["owner_token"] = "someone-else"
+    acquired, other_token = await instance.acquire_file_ingest_claim("uid-2")
+    assert acquired is False
+    assert other_token is None
+
+    assert await instance.release_file_ingest_claim("uid-1", "wrong-token") is True
+    assert stored, "a foreign token must not release the lease"
+    stored["owner_token"] = token
+    assert await instance.release_file_ingest_claim("uid-1", token) is True
+    assert stored == {}
 
 
 def test_pymongo_has_the_csot_support_requirements_ask_for():

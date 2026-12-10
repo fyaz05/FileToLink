@@ -17,6 +17,7 @@ from Thunder.utils.file_properties import fetch_message, get_fname, get_media, g
 from Thunder.utils.flood_wait import (
     DEFAULT_MAX_FLOOD_WAIT_SECONDS,
     FLOOD_WAIT_ERRORS,
+    Deadline,
     with_flood_retry,
 )
 from Thunder.utils.logger import logger
@@ -254,9 +255,13 @@ async def _fetch_canonical_message(record: dict[str, Any]) -> Message | None:
         return None
 
     try:
+        deadline = Deadline(Var.OPERATION_SETUP_DEADLINE)
         message = await with_flood_retry(
-            lambda: fetch_message(StreamBot, int(Var.BIN_CHANNEL), int(canonical_message_id)),
+            lambda: fetch_message(
+                StreamBot, int(Var.BIN_CHANNEL), int(canonical_message_id),
+                deadline=deadline),
             max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
+            deadline=deadline,
         )
     except Exception as e:
         logger.warning(
@@ -431,7 +436,7 @@ async def get_or_create_canonical_file(
                 schedule_touch_file_record(reusable_record, reused=True)
                 return reusable_record, None, True
 
-            claim_acquired = await db.acquire_file_ingest_claim(
+            claim_acquired, owner_token = await db.acquire_file_ingest_claim(
                 file_unique_id,
                 ttl_seconds=_INGEST_CLAIM_TTL_SECONDS
             )
@@ -506,7 +511,7 @@ async def get_or_create_canonical_file(
                     logger.error(f"Error creating canonical file for {file_unique_id}: {e}", exc_info=True)
                     return None, stored_message, False
             finally:
-                await db.release_file_ingest_claim(file_unique_id)
+                await db.release_file_ingest_claim(file_unique_id, owner_token)
 
         logger.error(f"Max ingest retries ({_MAX_INGEST_RETRIES}) exhausted for {file_unique_id}")
         return None, None, False

@@ -33,7 +33,7 @@ from pyrogram.errors import (
 
 from Thunder.utils.config_values import FOOTER, HEADER
 from Thunder.utils.file_properties import fetch_message
-from Thunder.utils.flood_wait import flood_wait_seconds
+from Thunder.utils.flood_wait import Deadline, flood_wait_seconds
 from Thunder.utils.logger import logger
 from Thunder.utils.messages import (
     MSG_PREFLIGHT_API_REJECTED,
@@ -477,7 +477,10 @@ async def sample_message_id(database) -> int | None:
 
 async def _can_read_history(client, channel_id: int, message_id: int | None = None) -> None:
     """Read one message; bots cannot use GetHistory."""
-    await fetch_message(client, channel_id, message_id or 1)
+    await fetch_message(
+        client, channel_id, message_id or 1,
+        deadline=Deadline(CHECK_TIMEOUT_SECONDS),
+    )
 
 
 async def check_secondary_client(client, key: str, channel_id: int,

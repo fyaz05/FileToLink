@@ -17,7 +17,11 @@ from Thunder.utils.file_properties import (
     get_mime_type,
     get_uniqid,
 )
-from Thunder.utils.flood_wait import DEFAULT_MAX_FLOOD_WAIT_SECONDS, with_flood_retry
+from Thunder.utils.flood_wait import (
+    DEFAULT_MAX_FLOOD_WAIT_SECONDS,
+    Deadline,
+    with_flood_retry,
+)
 from Thunder.utils.human_readable import humanbytes
 from Thunder.utils.logger import logger
 from Thunder.vars import Var
@@ -123,9 +127,12 @@ async def render_media_page(
 
 async def render_page(message_id: int, secure_hash: str) -> str:
     try:
+        deadline = Deadline(Var.OPERATION_SETUP_DEADLINE)
         message = await with_flood_retry(
-            lambda: fetch_message(StreamBot, int(Var.BIN_CHANNEL), message_id),
+            lambda: fetch_message(
+                StreamBot, int(Var.BIN_CHANNEL), message_id, deadline=deadline),
             max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
+            deadline=deadline,
         )
 
         if not message or getattr(message, "empty", False):

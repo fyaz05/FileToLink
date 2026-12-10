@@ -2,11 +2,12 @@
 
 import asyncio
 import datetime
+import secrets
 from typing import Any
 
 from pymongo import AsyncMongoClient, WriteConcern
 from pymongo.asynchronous.collection import AsyncCollection
-from pymongo.errors import ConfigurationError, DuplicateKeyError, InvalidURI
+from pymongo.errors import ConfigurationError, DuplicateKeyError, InvalidURI, PyMongoError
 
 from Thunder.utils.config_values import ConfigError
 from Thunder.utils.logger import logger
@@ -417,18 +418,38 @@ class Database:
         file_unique_id: str,
         *,
         ttl_seconds: int = 60
-    ) -> bool:
+    ) -> tuple[bool, str | None]:
+        """Acquire a lease; return (acquired, owner_token).
+
+        A CSOT timeout can mean the server applied the write just before the
+        client gave up. The ownership token lets us reconcile that outcome by
+        reading the lease back, so an applied insert is never treated as a
+        failure that blocks this file for the whole TTL.
+        """
+        owner_token = secrets.token_hex(8)
         now = datetime.datetime.now(datetime.UTC)
         claim_fields = {
             "created_at": now,
-            "expires_at": now + datetime.timedelta(seconds=ttl_seconds)
+            "expires_at": now + datetime.timedelta(seconds=ttl_seconds),
+            "owner_token": owner_token,
         }
+
+        async def reconcile() -> tuple[bool, str | None]:
+            try:
+                claim = await self.file_ingest_locks_col.find_one({"_id": file_unique_id})
+            except Exception as e:
+                logger.error(f"Error reconciling ingest claim for {file_unique_id}: {e}", exc_info=True)
+                return False, None
+            if claim and claim.get("owner_token") == owner_token:
+                return True, owner_token
+            return False, None
+
         try:
             await self.file_ingest_locks_col.insert_one({
                 "_id": file_unique_id,
                 **claim_fields
             })
-            return True
+            return True, owner_token
         except DuplicateKeyError:
             try:
                 result = await self.file_ingest_locks_col.find_one_and_update(
@@ -444,17 +465,27 @@ class Database:
                     },
                     return_document=False
                 )
-                return bool(result)
+                return (True, owner_token) if result else (False, None)
             except Exception as e:
+                if isinstance(e, PyMongoError) and e.timeout:
+                    return await reconcile()
                 logger.error(f"Error updating ingest claim for {file_unique_id}: {e}", exc_info=True)
                 raise
         except Exception as e:
+            if isinstance(e, PyMongoError) and e.timeout:
+                return await reconcile()
             logger.error(f"Error acquiring ingest claim for {file_unique_id}: {e}", exc_info=True)
             raise
 
-    async def release_file_ingest_claim(self, file_unique_id: str) -> bool:
+    async def release_file_ingest_claim(
+        self, file_unique_id: str, owner_token: str | None = None
+    ) -> bool:
+        """Release only our own lease; a missing token matches the legacy behavior."""
+        query: dict[str, Any] = {"_id": file_unique_id}
+        if owner_token is not None:
+            query["owner_token"] = owner_token
         try:
-            await self.file_ingest_locks_col.delete_one({"_id": file_unique_id})
+            await self.file_ingest_locks_col.delete_one(query)
             return True
         except Exception as e:
             logger.error(f"Error releasing ingest claim for {file_unique_id}: {e}", exc_info=True)

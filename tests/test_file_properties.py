@@ -1,5 +1,6 @@
 """Message fetching helpers: raw invokes that surface flood waits."""
 import ast
+import asyncio
 from pathlib import Path
 from typing import cast
 
@@ -95,6 +96,22 @@ async def test_fetch_message_surfaces_a_flood_wait():
     with pytest.raises(FloodWait):
         await fetch_message(cast(Client, fake), -100123, 5)
     assert fake.invokes[0][1] == 0
+
+
+async def test_a_slow_peer_resolution_is_bounded_by_the_deadline():
+    """Cache misses must not hide an unbounded sleep inside resolve_peer."""
+    from Thunder.utils.flood_wait import Deadline
+
+    class SlowPeer:
+        async def resolve_peer(self, chat_id):
+            await asyncio.sleep(10)
+
+        async def invoke(self, rpc, sleep_threshold=None):
+            raise AssertionError("must not reach the invoke after a peer timeout")
+
+    with pytest.raises(TimeoutError):
+        await fetch_messages(
+            cast(Client, SlowPeer()), -100123, [1], deadline=Deadline(0.01))
 
 
 async def test_fetch_messages_with_no_ids_does_not_touch_the_client():

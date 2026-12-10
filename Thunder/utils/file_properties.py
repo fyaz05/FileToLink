@@ -4,6 +4,7 @@ Every media type nests its metadata differently, so these helpers give the rest
 of the code one shape to work with.
 """
 
+import asyncio
 from collections.abc import Sequence
 from datetime import datetime as dt
 from typing import Any
@@ -13,6 +14,8 @@ from pyrogram.client import Client
 from pyrogram.file_id import FileId
 from pyrogram.raw.core import TLObject
 from pyrogram.types import Message
+
+from Thunder.utils.flood_wait import Deadline
 
 
 def as_messages(result: Message | Sequence[Message | None] | None) -> list[Message]:
@@ -34,17 +37,24 @@ async def fetch_messages(
     message_ids: int | Sequence[int],
     *,
     sleep_threshold: float = 0,
+    deadline: Deadline | None = None,
 ) -> list[Message]:
     """Fetch messages with an explicit flood threshold so callers see every wait.
 
     Client.get_messages passes sleep_threshold=-1, which lets the library
     absorb FloodWaits without a bound; a raw invoke surfaces them instead.
+    resolve_peer() has no threshold parameter, so callers without their own
+    deadline pass one here to bound cache misses too.
     """
     ids = [message_ids] if isinstance(message_ids, int) else list(message_ids)
     if not ids:
         return []
     # Telegram caps GetMessages at 200 ids; every caller today is well below it.
-    peer = await client.resolve_peer(chat_id)
+    if deadline is None:
+        peer = await client.resolve_peer(chat_id)
+    else:
+        async with asyncio.timeout(max(deadline.remaining(), 0.001)):
+            peer = await client.resolve_peer(chat_id)
     input_ids = [raw.types.InputMessageID(id=message_id) for message_id in ids]
     if isinstance(peer, raw.types.InputPeerChannel):
         channel = raw.types.InputChannel(channel_id=peer.channel_id, access_hash=peer.access_hash)
@@ -54,13 +64,23 @@ async def fetch_messages(
     else:
         rpc = raw.functions.messages.GetMessages(id=input_ids)
 
-    raw_result = await client.invoke(rpc, sleep_threshold=sleep_threshold)
+    if deadline is None:
+        raw_result = await client.invoke(rpc, sleep_threshold=sleep_threshold)
+    else:
+        async with asyncio.timeout(max(deadline.remaining(), 0.001)):
+            raw_result = await client.invoke(rpc, sleep_threshold=sleep_threshold)
     return as_messages(await utils.parse_messages(client, raw_result, replies=0))
 
 
-async def fetch_message(client: Client, chat_id: int, message_id: int) -> Message | None:
+async def fetch_message(
+    client: Client,
+    chat_id: int,
+    message_id: int,
+    *,
+    deadline: Deadline | None = None,
+) -> Message | None:
     """Fetch one message without letting the library hide flood waits."""
-    return first_message(await fetch_messages(client, chat_id, [message_id]))
+    return first_message(await fetch_messages(client, chat_id, [message_id], deadline=deadline))
 
 
 def get_media(message: Message) -> Any | None:
@@ -156,4 +176,3 @@ def get_fname(msg: Message) -> str:
         fname = f"Thunder File To Link_{timestamp}.{ext}"
 
     return fname
-

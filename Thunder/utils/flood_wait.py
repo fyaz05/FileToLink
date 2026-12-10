@@ -10,7 +10,8 @@ from Thunder.utils.logger import logger
 # Rate-limit wait errors that carry a retry delay (unlike 2FA/takeout/slowmode Flood errors).
 FLOOD_WAIT_ERRORS = (FloodWait, FloodPremiumWait)
 UNKNOWN_WAIT = 60
-# One retry never sleeps longer than this unless a caller passes another budget.
+# Default budget for call sites that opt into a flood-wait cap. Not global:
+# with_flood_retry defaults to None unless a caller passes max_wait/deadline.
 DEFAULT_MAX_FLOOD_WAIT_SECONDS = 300.0
 
 
@@ -78,11 +79,13 @@ async def with_flood_retry[T](
     *,
     attempts: int = 2,
     max_wait: float | None = None,
+    deadline: Deadline | None = None,
 ) -> T:
     """Run `call`, sleeping out a FloodWait before retrying.
 
-    `attempts` counts total tries. A wait longer than `max_wait` is re-raised
-    unchanged so the caller keeps the wait value for Retry-After.
+    `attempts` counts total tries. A wait longer than `max_wait` or than the
+    time left on `deadline` is re-raised unchanged so the caller keeps the wait
+    value for Retry-After.
     """
     if attempts < 1:
         raise ValueError("attempts must be at least 1")
@@ -91,9 +94,13 @@ async def with_flood_retry[T](
             return await call()
         except FLOOD_WAIT_ERRORS as e:
             wait = flood_wait_seconds(e)
-            if max_wait is not None and wait > max_wait:
+            budget = max_wait
+            if deadline is not None:
+                remaining = deadline.remaining()
+                budget = remaining if budget is None else min(budget, remaining)
+            if budget is not None and wait > budget:
                 logger.debug(
-                    f"{type(e).__name__}: {wait}s exceeds the {max_wait}s budget; giving up")
+                    f"{type(e).__name__}: {wait}s exceeds the {budget:.0f}s budget; giving up")
                 raise
             logger.debug(f"{type(e).__name__}: sleeping {wait}s before try {attempt + 1} of {attempts}")
             await asyncio.sleep(wait)

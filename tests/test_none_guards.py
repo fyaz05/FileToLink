@@ -1083,10 +1083,10 @@ async def test_confirmed_stale_canonical_record_still_replaces_record(monkeypatc
         return existing
 
     async def fake_claim(_uid, ttl_seconds=None):
-        return True
+        return True, "token"
 
-    async def fake_release(uid):
-        released.append(uid)
+    async def fake_release(uid, owner_token=None):
+        released.append((uid, owner_token))
 
     async def fake_replace(record, *, expected_canonical_message_id=None):
         replaced.append(record)
@@ -1139,7 +1139,7 @@ async def test_confirmed_stale_canonical_record_still_replaces_record(monkeypatc
     assert stored_msg is as_message(new_stored)
     assert reused is False
     assert len(replaced) == 1
-    assert released == ["uid-1"]
+    assert released == [("uid-1", "token")]
     canonical_files._cache_by_unique_id.clear()
     canonical_files._cache_by_hash.clear()
     canonical_files._cache_by_message_id.clear()
@@ -1188,10 +1188,10 @@ async def test_a_failed_stale_replacement_keeps_the_new_bin_copy(monkeypatch, ou
         return current["record"]
 
     async def fake_claim(_uid, ttl_seconds=None):
-        return True
+        return True, "token"
 
-    async def fake_release(uid):
-        released.append(uid)
+    async def fake_release(uid, owner_token=None):
+        released.append((uid, owner_token))
 
     async def fake_replace(_record, *, expected_canonical_message_id=None):
         replaced_with.append(expected_canonical_message_id)
@@ -1237,7 +1237,7 @@ async def test_a_failed_stale_replacement_keeps_the_new_bin_copy(monkeypatch, ou
     assert reused is False
     assert touched == [], "the dead record must not be re-cached as reusable"
     assert replaced_with == [77], "the replacement is conditional on the record it replaces"
-    assert released == ["uid-1"]
+    assert released == [("uid-1", "token")]
     canonical_files._cache_by_unique_id.clear()
     canonical_files._cache_by_hash.clear()
     canonical_files._cache_by_message_id.clear()
@@ -1312,10 +1312,10 @@ async def test_ambiguous_canonical_write_keeps_the_committed_copy(monkeypatch):
         return committed.get("record")
 
     async def fake_claim(_uid, ttl_seconds=None):
-        return True
+        return True, "token"
 
-    async def fake_release(uid):
-        released.append(uid)
+    async def fake_release(uid, owner_token=None):
+        released.append((uid, owner_token))
 
     async def fake_create(record):
         committed["record"] = record
@@ -1344,7 +1344,7 @@ async def test_ambiguous_canonical_write_keeps_the_committed_copy(monkeypatch):
     assert stored_msg is None, "the stored copy is canonical and must not be deleted"
     assert reused is False
     assert touched == []
-    assert released == ["uid-1"]
+    assert released == [("uid-1", "token")]
     _clear_canonical_caches(canonical_files)
 
 
@@ -1369,9 +1369,9 @@ async def test_ambiguous_canonical_write_yields_only_to_a_live_record(monkeypatc
         return committed.get("record")
 
     async def fake_claim(_uid, ttl_seconds=None):
-        return True
+        return True, "token"
 
-    async def fake_release(_uid):
+    async def fake_release(_uid, owner_token=None):
         return True
 
     async def fake_create(_record):
