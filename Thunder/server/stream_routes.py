@@ -614,19 +614,18 @@ async def media_preview(request: web.Request):
         return response
 
     except (InvalidHash, FileNotFound) as e:
-        logger.debug(
-            f"Client error in preview: {type(e).__name__} - {e}",
-            exc_info=True)
+        logger.error(f"Preview client error: {type(e).__name__} - {e}", exc_info=True)
         raise web.HTTPNotFound(text="Resource not found", headers=CORS_HEADERS) from e
     except MessageIdInvalid as e:
+        logger.error("Preview message id is invalid", exc_info=True)
         raise web.HTTPNotFound(text="Resource not found", headers=CORS_HEADERS) from e
     except Flood as e:
         retry_after = max(1, round(flood_wait_seconds(e)))
-        logger.warning(f"Preview throttled by Telegram; retry after {retry_after}s")
+        logger.error(f"Preview throttled by Telegram; retry after {retry_after}s", exc_info=True)
         raise _unavailable(
             "Telegram is throttling this request. Please retry shortly.", retry_after) from e
     except TimeoutError as e:
-        logger.warning("Preview timed out waiting for Telegram")
+        logger.error("Preview timed out waiting for Telegram", exc_info=True)
         raise _unavailable("Telegram did not answer in time. Please retry shortly.") from e
     except Exception as e:
         error_id = secrets.token_hex(6)

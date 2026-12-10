@@ -1,4 +1,6 @@
 """FloodWait policy: sleep the integer wait, retry once by default, re-raise after `attempts`."""
+from typing import cast
+
 import pytest
 from pyrogram.errors import FloodPremiumWait, FloodWait
 
@@ -199,6 +201,29 @@ async def test_a_wait_over_the_budget_is_raised_instead_of_slept(sleeps):
         await flood_wait.with_flood_retry(call, max_wait=300)
     assert calls == [1], "no retry after an unbounded wait"
     assert sleeps == [], "a wait over the budget must never be slept"
+
+
+async def test_a_flood_that_consumes_the_deadline_keeps_its_value(sleeps):
+    """Regression: after sleeping, do not retry with an already-expired deadline."""
+    calls = []
+
+    async def call():
+        calls.append(1)
+        raise FloodWait(value=5)
+
+    class Expiring:
+        def __init__(self):
+            self.values = [20, 0]
+
+        def remaining(self):
+            return self.values.pop(0)
+
+    deadline = cast(flood_wait.Deadline, Expiring())
+    with pytest.raises(FloodWait) as caught:
+        await flood_wait.with_flood_retry(call, deadline=deadline)
+    assert caught.value.value == 5
+    assert calls == [1], "the flood is re-raised instead of retried into a timeout"
+    assert sleeps == [5]
 
 
 async def test_a_deadline_counts_down():

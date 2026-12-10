@@ -152,9 +152,8 @@ async def render_page(message_id: int, secure_hash: str) -> str:
             mime_type=get_mime_type(message),
             file_size=get_fsize(message),
         )
-    except (InvalidHash, FloodWait, FloodPremiumWait, TimeoutError) as e:
-        # Expected outcomes: the caller maps them to 404/503.
-        logger.debug(f"render_page could not render {message_id}: {type(e).__name__}", exc_info=True)
+    except (InvalidHash, FloodWait, FloodPremiumWait, TimeoutError):
+        # Expected outcomes: the route logs once and maps them to 404/503.
         raise
     except Exception as e:
         logger.error(

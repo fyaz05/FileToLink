@@ -1454,9 +1454,9 @@ async def test_ambiguous_canonical_write_yields_only_to_a_live_record(monkeypatc
 
     if other_is_live:
         assert record is other
-        assert stored_msg is as_message(stored)
-        assert reused is True
-        assert touched == [(other, True)]
+        assert stored_msg is as_message(stored), "an ambiguous insert keeps our copy"
+        assert reused is False, "do not authorize deletion without a compare-and-swap"
+        assert touched == [(other, False)]
     else:
         assert record is None
         assert stored_msg is as_message(stored), "a dead record must not displace our copy"

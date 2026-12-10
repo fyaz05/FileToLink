@@ -104,4 +104,8 @@ async def with_flood_retry[T](
                 raise
             logger.debug(f"{type(e).__name__}: sleeping {wait}s before try {attempt + 1} of {attempts}")
             await asyncio.sleep(wait)
+            if deadline is not None and deadline.remaining() <= 0:
+                # The wait consumed the budget; retrying would only time out
+                # and lose Telegram's wait value. Re-raise the FloodWait.
+                raise
     return await call()

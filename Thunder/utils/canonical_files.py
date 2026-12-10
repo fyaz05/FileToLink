@@ -370,8 +370,11 @@ async def _recover_ambiguous_write(
     if not still_valid:
         logger.warning(f"Other canonical record for {file_unique_id} is stale; keeping our copy")
         return None
-    schedule_touch_file_record(existing, reused=True)
-    return existing, stored_message, True
+    schedule_touch_file_record(existing, reused=previous_record is not None)
+    # Only a conditional replacement (previous_record set) is a compare-and-
+    # swap. An ambiguous insert may have raced another worker when indexes are
+    # absent, so keep our uploaded copy and never authorize deleting it.
+    return existing, stored_message, previous_record is not None
 
 
 def _merge_replacement_record(
