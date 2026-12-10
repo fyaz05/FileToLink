@@ -348,8 +348,12 @@ class TestClaimLifecycle:
         async def copy(_message):
             return SimpleNamespace(id=88)
 
+        async def no_winner(_uid, **_kwargs):
+            return None
+
         monkeypatch.setattr(canonical_files, "get_uniqid", lambda _message: "uid-1")
         monkeypatch.setattr(canonical_files, "_get_reusable_canonical_record", no_reusable)
+        monkeypatch.setattr(canonical_files, "_wait_for_other_worker_canonical_record", no_winner)
         monkeypatch.setattr(canonical_files, "build_file_record", lambda *a, **k: {"public_hash": "h"})
         monkeypatch.setattr(canonical_files, "_remember", lambda _record: None)
         monkeypatch.setattr(canonical_files.db, "acquire_file_ingest_claim", acquire)
@@ -365,6 +369,85 @@ class TestClaimLifecycle:
         assert stored is not None
         assert created == []
         assert released == [("uid-1", "owner-a")]
+
+    async def test_a_stale_owner_reuses_the_winners_record(self, monkeypatch):
+        winner = {"public_hash": "w", "file_unique_id": "uid-1"}
+        touched = []
+
+        async def acquire(_uid, ttl_seconds=None):
+            return "owner-a"
+
+        async def renew(_uid, _owner, ttl_seconds=None):
+            return False
+
+        async def release(_uid, _owner):
+            return False
+
+        async def no_reusable(_uid):
+            return None, None, False
+
+        async def winner_record(_uid, **_kwargs):
+            return winner
+
+        async def copy(_message):
+            return SimpleNamespace(id=88)
+
+        monkeypatch.setattr(canonical_files, "get_uniqid", lambda _message: "uid-1")
+        monkeypatch.setattr(canonical_files, "_get_reusable_canonical_record", no_reusable)
+        monkeypatch.setattr(canonical_files, "_wait_for_other_worker_canonical_record", winner_record)
+        monkeypatch.setattr(canonical_files, "build_file_record", lambda *a, **k: {"public_hash": "h"})
+        monkeypatch.setattr(canonical_files, "schedule_touch_file_record",
+                            lambda record, reused=False: touched.append((record, reused)))
+        monkeypatch.setattr(canonical_files.db, "acquire_file_ingest_claim", acquire)
+        monkeypatch.setattr(canonical_files.db, "renew_file_ingest_claim", renew)
+        monkeypatch.setattr(canonical_files.db, "release_file_ingest_claim", release)
+
+        source = SimpleNamespace(id=9, chat=SimpleNamespace(id=5))
+        record, stored, reused = await canonical_files.get_or_create_canonical_file(
+            cast(Any, source), cast(Any, copy))
+
+        assert record is winner
+        assert stored is not None
+        assert reused is True
+        assert touched == [(winner, True)]
+
+    async def test_a_checkpoint_error_does_not_wait_for_a_winner(self, monkeypatch):
+        waited = []
+
+        async def acquire(_uid, ttl_seconds=None):
+            return "owner-a"
+
+        async def renew(_uid, _owner, ttl_seconds=None):
+            raise RuntimeError("database gone")
+
+        async def release(_uid, _owner):
+            return False
+
+        async def no_reusable(_uid):
+            return None, None, False
+
+        async def winner_record(_uid, **_kwargs):
+            waited.append(_uid)
+            return None
+
+        async def copy(_message):
+            return SimpleNamespace(id=88)
+
+        monkeypatch.setattr(canonical_files, "get_uniqid", lambda _message: "uid-1")
+        monkeypatch.setattr(canonical_files, "_get_reusable_canonical_record", no_reusable)
+        monkeypatch.setattr(canonical_files, "_wait_for_other_worker_canonical_record", winner_record)
+        monkeypatch.setattr(canonical_files, "build_file_record", lambda *a, **k: {"public_hash": "h"})
+        monkeypatch.setattr(canonical_files.db, "acquire_file_ingest_claim", acquire)
+        monkeypatch.setattr(canonical_files.db, "renew_file_ingest_claim", renew)
+        monkeypatch.setattr(canonical_files.db, "release_file_ingest_claim", release)
+
+        source = SimpleNamespace(id=9, chat=SimpleNamespace(id=5))
+        record, stored, reused = await canonical_files.get_or_create_canonical_file(
+            cast(Any, source), cast(Any, copy))
+
+        assert (record, reused) == (None, False)
+        assert stored is not None
+        assert waited == []
 
     async def test_wait_loop_retries_a_miss_before_giving_up(self, monkeypatch):
         reads = []

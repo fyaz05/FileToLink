@@ -425,14 +425,14 @@ async def _claim_guard(file_unique_id: str, owner: str):
                     logger.debug(f"Ingest claim renewer ended with {type(e).__name__}")
 
 
-async def _claim_still_owned(file_unique_id: str, owner: str) -> bool:
-    """Awaited ownership check; the renewer's failure is not authoritative."""
+async def _claim_still_owned(file_unique_id: str, owner: str) -> bool | None:
+    """Awaited ownership check: True owned, False taken over, None on error."""
     try:
         return await db.renew_file_ingest_claim(
             file_unique_id, owner, ttl_seconds=_INGEST_CLAIM_TTL_SECONDS)
     except Exception as e:
         logger.warning(f"Ingest claim renewal failed for {file_unique_id}: {type(e).__name__}")
-        return False
+        return None
 
 
 async def get_or_create_canonical_file(
@@ -486,9 +486,24 @@ async def get_or_create_canonical_file(
                 if not record:
                     return None, stored_message, False
 
-                if not await _claim_still_owned(file_unique_id, claim_owner):
+                owned = await _claim_still_owned(file_unique_id, claim_owner)
+                if owned is not True:
                     logger.warning(
                         f"Ingest claim lost for {file_unique_id}; skipping canonical write.")
+                    if owned is False:
+                        # The winner may already have published a record:
+                        # reuse it and let the caller delete this copy.
+                        try:
+                            reusable_record = await _wait_for_other_worker_canonical_record(
+                                file_unique_id)
+                        except Exception as e:
+                            logger.warning(
+                                "Could not read the winning canonical record for "
+                                f"{file_unique_id}: {type(e).__name__}")
+                            reusable_record = None
+                        if reusable_record:
+                            schedule_touch_file_record(reusable_record, reused=True)
+                            return reusable_record, stored_message, True
                     return None, stored_message, False
 
                 try:
