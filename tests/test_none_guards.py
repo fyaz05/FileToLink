@@ -996,6 +996,7 @@ async def test_throttled_canonical_validation_preserves_existing_record(monkeypa
 
     async def fake_replace(record, *, expected_canonical_message_id=None):
         replaced.append(record)
+        return True
 
     async def fake_copy(msg):
         copied.append(msg)
@@ -1089,6 +1090,7 @@ async def test_confirmed_stale_canonical_record_still_replaces_record(monkeypatc
 
     async def fake_replace(record, *, expected_canonical_message_id=None):
         replaced.append(record)
+        return True
 
     new_stored = SimpleNamespace(
         id=88,
@@ -1143,8 +1145,9 @@ async def test_confirmed_stale_canonical_record_still_replaces_record(monkeypatc
     canonical_files._cache_by_message_id.clear()
 
 
-async def test_a_failed_stale_replacement_keeps_the_new_bin_copy(monkeypatch):
-    """Regression: a timed-out replace must not delete the only valid BIN copy."""
+@pytest.mark.parametrize("outcome", ["timeout", "unmatched"], ids=["timed-out", "lost-race"])
+async def test_a_failed_stale_replacement_keeps_the_new_bin_copy(monkeypatch, outcome):
+    """Regression: a failed replace must not delete the only valid BIN copy."""
     from types import SimpleNamespace
 
     from pymongo.errors import ExecutionTimeout
@@ -1179,8 +1182,10 @@ async def test_a_failed_stale_replacement_keeps_the_new_bin_copy(monkeypatch):
                 pts=1, count=1, messages=[raw.types.MessageEmpty(id=77)],
                 chats=[], topics=[], users=[])
 
+    current: dict[str, dict | None] = {"record": stale}
+
     async def fake_get_by_uid(_uid, **_kwargs):
-        return stale
+        return current["record"]
 
     async def fake_claim(_uid, ttl_seconds=None):
         return True
@@ -1190,7 +1195,10 @@ async def test_a_failed_stale_replacement_keeps_the_new_bin_copy(monkeypatch):
 
     async def fake_replace(_record, *, expected_canonical_message_id=None):
         replaced_with.append(expected_canonical_message_id)
-        raise ExecutionTimeout("write timed out", 50)
+        if outcome == "timeout":
+            raise ExecutionTimeout("write timed out", 50)
+        current["record"] = None
+        return False
 
     def fake_schedule(record, *, reused=False):
         touched.append((record, reused))
@@ -1405,24 +1413,62 @@ async def test_ambiguous_canonical_write_yields_only_to_a_live_record(monkeypatc
     _clear_canonical_caches(canonical_files)
 
 
-async def test_a_cancelled_touch_drain_stops_before_another_flush(monkeypatch):
-    """Shutdown cancellation must not be swallowed into a second flush past the deadline."""
+async def test_a_cancelled_touch_drain_keeps_the_remaining_touches(monkeypatch):
+    """Regression: shutdown cancellation must not start another flush past the deadline."""
     from Thunder.utils import canonical_files
 
-    blocked = asyncio.Event()
+    started = []
+    entered = asyncio.Event()
+    release = asyncio.Event()
 
-    async def blocking_touch(*_args, **_kwargs):
-        await blocked.wait()
+    async def blocking_touch(public_hash, *, reused=False):
+        started.append(public_hash)
+        entered.set()
+        await release.wait()
 
     monkeypatch.setattr(canonical_files.db, "touch_file_record", blocking_touch)
+    monkeypatch.setattr(canonical_files, "_FLUSH_DELAY_SECONDS", 0)
     canonical_files._pending_touches.clear()
-    canonical_files._pending_touches["hash"] = ({}, False)
+    for name in ("hash-1", "hash-2", "hash-3"):
+        canonical_files._pending_touches[name] = ({}, False)
     flush_task = asyncio.create_task(canonical_files._flush_pending_touches())
     canonical_files._flush_task = flush_task
 
-    with pytest.raises(TimeoutError):
-        await asyncio.wait_for(canonical_files.drain_background_touch_tasks(), 0.05)
+    await asyncio.wait_for(entered.wait(), 1)
 
-    blocked.set()
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(canonical_files.drain_background_touch_tasks(), 0.5)
+
+    assert started == ["hash-1", "hash-2"], "the third touch must stay queued"
+    release.set()
     await asyncio.gather(flush_task, return_exceptions=True)
     canonical_files._pending_touches.clear()
+
+
+async def test_a_failed_ban_lookup_refuses_the_request_and_tells_the_user(monkeypatch):
+    """Regression: a ban-check failure must never let the request through."""
+    from Thunder.utils import decorators
+    from Thunder.utils.messages import MSG_ERROR_GENERIC
+
+    async def boom(_user_id):
+        raise RuntimeError("db down")
+
+    class Msg:
+        from_user = User(id=7, first_name="Ada")
+
+        def __init__(self):
+            self.replies = []
+
+        async def reply_text(self, text, **_kwargs):
+            self.replies.append(text)
+
+    class Unreachable(Msg):
+        async def reply_text(self, text, **_kwargs):
+            raise RuntimeError("telegram down")
+
+    msg = Msg()
+    monkeypatch.setattr(decorators.db, "is_user_banned", boom)
+    assert await decorators.check_banned(None, as_message(msg)) is False
+    assert msg.replies == [MSG_ERROR_GENERIC]
+
+    assert await decorators.check_banned(None, as_message(Unreachable())) is False

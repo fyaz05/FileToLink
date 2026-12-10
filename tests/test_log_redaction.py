@@ -51,6 +51,13 @@ def test_the_percent_decoded_password_is_redacted_too(monkeypatch):
     assert "s3cret@pass" not in redact_secrets("auth failed for s3cret@pass")
 
 
+def test_a_raw_hash_in_the_password_is_preserved(monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "mongodb://alice:pa#ss@db.example:27017/thunder")
+    text = redact_secrets("failed for mongodb://alice:pa#ss@db.example:27017/thunder")
+    assert "pa#ss" not in text
+    assert "alice" not in text
+
+
 def test_the_plus_decoded_password_is_redacted_too(monkeypatch):
     """PyMongo decodes userinfo with unquote_plus, so a space may arrive as +."""
     monkeypatch.setenv("DATABASE_URL", "mongodb://alice:long+pass@db.example:27017/thunder")

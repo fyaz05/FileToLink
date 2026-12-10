@@ -351,8 +351,9 @@ async def _recover_ambiguous_write(
     try:
         still_valid = await _is_canonical_record_valid(existing, file_unique_id)
     except Exception as e:
-        logger.warning(
-            f"Could not validate the other canonical record for {file_unique_id}: {type(e).__name__}")
+        logger.error(
+            f"Could not validate the other canonical record for {file_unique_id}: {e}",
+            exc_info=True)
         return None
     if not still_valid:
         logger.warning(f"Other canonical record for {file_unique_id} is stale; keeping our copy")
@@ -460,10 +461,17 @@ async def get_or_create_canonical_file(
                 try:
                     if stale_record:
                         record = _merge_replacement_record(stale_record, record)
-                        await db.replace_file_record(
+                        replaced = await db.replace_file_record(
                             record,
                             expected_canonical_message_id=stale_record.get("canonical_message_id"),
                         )
+                        if not replaced:
+                            # Another worker committed a different record first.
+                            recovered = await _recover_ambiguous_write(
+                                file_unique_id, stored_message, stale_record)
+                            if recovered is not None:
+                                return recovered
+                            return None, stored_message, False
                     else:
                         await db.create_file_record(record)
                     _remember(record)

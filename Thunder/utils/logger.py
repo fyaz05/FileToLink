@@ -41,8 +41,9 @@ def _database_secrets(uri: str) -> frozenset[str]:
     if not separator:
         return frozenset()
     # Isolate the authority first: "@" may legitimately appear in the path
-    # or query (for example ?appName=bot@prod).
-    authority = rest.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    # or query (for example ?appName=bot@prod). A raw "#" is kept because
+    # MongoDB passwords may contain it.
+    authority = rest.split("/", 1)[0].split("?", 1)[0]
     userinfo, at, _host = authority.rpartition("@")
     if not at or not userinfo:
         return frozenset()

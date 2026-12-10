@@ -361,22 +361,25 @@ class Database:
         file_record: dict[str, Any],
         *,
         expected_canonical_message_id: int | None = None,
-    ) -> None:
+    ) -> bool:
         """Replace a record; optionally only if it still points at the expected message.
 
         A timed-out replacement can still be applied by the server later. The
         expected id makes that late write a no-op once another worker committed
-        a different canonical message.
+        a different canonical message. A conditional replacement never upserts:
+        before the unique indexes exist, an unmatched upsert would insert a
+        second record for the same file.
+
+        Returns False when a conditional replacement no longer matched.
         """
         query: dict[str, Any] = {"file_unique_id": file_record["file_unique_id"]}
-        if expected_canonical_message_id is not None:
-            query["canonical_message_id"] = expected_canonical_message_id
         try:
-            await self.files_col.replace_one(
-                query,
-                file_record,
-                upsert=True
-            )
+            if expected_canonical_message_id is None:
+                await self.files_col.replace_one(query, file_record, upsert=True)
+                return True
+            query["canonical_message_id"] = expected_canonical_message_id
+            result = await self.files_col.replace_one(query, file_record, upsert=False)
+            return bool(result.matched_count)
         except Exception as e:
             logger.error(
                 f"Error replacing canonical file record for {file_record.get('file_unique_id')}: {e}",

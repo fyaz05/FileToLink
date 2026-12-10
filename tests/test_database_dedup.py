@@ -1,4 +1,6 @@
 """Verify _deduplicate_users awaits AsyncCollection.aggregate coroutine on DuplicateKeyError."""
+from types import SimpleNamespace
+
 from pymongo.errors import DuplicateKeyError
 
 from Thunder.utils.database import Database
@@ -83,25 +85,45 @@ async def test_ensure_indexes_recovers_from_duplicate_keys():
     assert col.deleted_filter == {"_id": {"$nin": [10, 20]}}
 
 
+class RecordingCollection(FakeCollection):
+    def __init__(self):
+        super().__init__()
+        self.query = None
+        self.upsert = None
+        self.matched = True
+
+    async def replace_one(self, query, record, upsert=False):
+        self.query = query
+        self.upsert = upsert
+        return SimpleNamespace(matched_count=1 if self.matched else 0)
+
+
 async def test_replace_file_record_conditions_on_the_expected_message():
-    class RecordingCollection(FakeCollection):
-        def __init__(self):
-            super().__init__()
-            self.query = None
-
-        async def replace_one(self, query, record, upsert=False):
-            self.query = query
-            return None
-
     col = RecordingCollection()
     db = make_db(col)
     db.files_col = col
 
-    await db.replace_file_record(
+    replaced = await db.replace_file_record(
         {"file_unique_id": "uid-1", "canonical_message_id": 88},
         expected_canonical_message_id=77,
     )
+    assert replaced is True
     assert col.query == {"file_unique_id": "uid-1", "canonical_message_id": 77}
+    assert col.upsert is False, "a conditional replacement must never insert"
 
-    await db.replace_file_record({"file_unique_id": "uid-1", "canonical_message_id": 88})
+    replaced = await db.replace_file_record({"file_unique_id": "uid-1", "canonical_message_id": 88})
+    assert replaced is True
     assert col.query == {"file_unique_id": "uid-1"}
+    assert col.upsert is True
+
+
+async def test_an_unmatched_replacement_returns_false():
+    col = RecordingCollection()
+    col.matched = False
+    db = make_db(col)
+    db.files_col = col
+
+    assert await db.replace_file_record(
+        {"file_unique_id": "uid-1", "canonical_message_id": 88},
+        expected_canonical_message_id=77,
+    ) is False
