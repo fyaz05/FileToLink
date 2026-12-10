@@ -35,7 +35,11 @@ class Database:
         self.authorized_users_col: AsyncCollection = self.db.authorized_users
         self.restart_message_col: AsyncCollection = self.db.restart_message
         self.files_col: AsyncCollection = self.db.files
-        self.file_ingest_locks_col: AsyncCollection = self.db.file_ingest_locks
+        # Claims need acknowledged writes for matched/deleted counts, even if
+        # DATABASE_URL sets an unacknowledged default.
+        self.file_ingest_locks_col: AsyncCollection = self.db.file_ingest_locks.with_options(
+            write_concern=WriteConcern(w=1)
+        )
 
     async def _deduplicate_users(self) -> None:
         pipeline = [
@@ -459,7 +463,8 @@ class Database:
         try:
             result = await self.file_ingest_locks_col.update_one(
                 {"_id": file_unique_id, "owner": owner},
-                {"$set": {"expires_at": expires_at}}
+                # $max: a concurrent renewal must never shorten the lease.
+                {"$max": {"expires_at": expires_at}}
             )
             return result.matched_count == 1
         except Exception as e:

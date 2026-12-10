@@ -56,7 +56,11 @@ class FakeClaimCollection:
         document = self.docs.get(filter_["_id"])
         if document is None or not matches(document, filter_):
             return SimpleNamespace(matched_count=0)
-        document.update(update["$set"])
+        for field, value in update.get("$set", {}).items():
+            document[field] = value
+        for field, value in update.get("$max", {}).items():
+            if field not in document or value > document[field]:
+                document[field] = value
         return SimpleNamespace(matched_count=1)
 
     async def delete_one(self, filter_):
@@ -129,6 +133,23 @@ class TestClaimOwnership:
         assert await database.renew_file_ingest_claim("uid-1", "someone-else") is False
         assert await database.renew_file_ingest_claim("uid-1", owner) is True
         assert collection.docs["uid-1"]["expires_at"] > before
+
+    async def test_renew_never_shortens_a_lease(self):
+        database, collection = claim_database()
+        owner = await database.acquire_file_ingest_claim("uid-1")
+        assert owner is not None
+        far = datetime.datetime.now(datetime.UTC) + datetime.timedelta(hours=1)
+        collection.docs["uid-1"]["expires_at"] = far
+
+        assert await database.renew_file_ingest_claim("uid-1", owner) is True
+        assert collection.docs["uid-1"]["expires_at"] == far
+
+    async def test_claim_writes_stay_acknowledged_with_an_unacknowledged_uri(self):
+        database = Database("mongodb://localhost:27017/test?w=0", "test")
+        try:
+            assert database.file_ingest_locks_col.write_concern.acknowledged
+        finally:
+            await database.close()
 
     async def test_only_the_owner_can_release(self):
         database, collection = claim_database()
@@ -345,6 +366,46 @@ class TestClaimLifecycle:
         assert created == []
         assert released == [("uid-1", "owner-a")]
 
+    async def test_wait_loop_retries_a_miss_before_giving_up(self, monkeypatch):
+        reads = []
+
+        async def flaky(_uid):
+            reads.append(None)
+            if len(reads) == 1:
+                return None, None, False
+            return {"public_hash": "h"}, None, False
+
+        async def inactive(_uid, *, exclude_owner=None):
+            return False
+
+        monkeypatch.setattr(canonical_files, "_get_reusable_canonical_record", flaky)
+        monkeypatch.setattr(canonical_files.db, "is_file_ingest_claim_active", inactive)
+        monkeypatch.setattr(canonical_files, "_INGEST_CLAIM_POLL_SECONDS", 0)
+
+        result = await canonical_files._wait_for_other_worker_canonical_record("uid-1")
+
+        assert result == {"public_hash": "h"}
+        assert len(reads) == 2
+
+    async def test_wait_loop_stops_after_bounded_misses(self, monkeypatch):
+        reads = []
+
+        async def never(_uid):
+            reads.append(1)
+            return None, None, False
+
+        async def inactive(_uid, *, exclude_owner=None):
+            return False
+
+        monkeypatch.setattr(canonical_files, "_get_reusable_canonical_record", never)
+        monkeypatch.setattr(canonical_files.db, "is_file_ingest_claim_active", inactive)
+        monkeypatch.setattr(canonical_files, "_INGEST_CLAIM_POLL_SECONDS", 0)
+
+        result = await canonical_files._wait_for_other_worker_canonical_record("uid-1")
+
+        assert result is None
+        assert len(reads) == canonical_files._INGEST_CLAIM_MISS_POLLS
+
     async def test_wait_loop_ignores_the_callers_own_claim(self, monkeypatch):
         seen = []
 
@@ -362,4 +423,4 @@ class TestClaimLifecycle:
             "uid-1", exclude_owner="owner-a")
 
         assert result is None
-        assert seen == ["owner-a"]
+        assert seen == ["owner-a"] * canonical_files._INGEST_CLAIM_MISS_POLLS

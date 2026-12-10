@@ -448,6 +448,9 @@ class TestNormalizeLink:
         ("https://user:pass@evil.com/x", ""),
         ("HTTP://ouo.io/abc", "HTTP://ouo.io/abc"),
         ("cutt.ly/x", "https://cutt.ly/x"),
+        ("https://short.xn--p1ai/x", "https://short.xn--p1ai/x"),
+        ("https://127.0.0.1/x", "https://127.0.0.1/x"),
+        ("https://localhost/x", "https://localhost/x"),
         ("https://ouo.io/x\nerror", "https://ouo.io/x"),
     ])
     def test_only_real_http_urls_survive(self, value, expected):

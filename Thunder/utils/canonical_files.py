@@ -24,6 +24,7 @@ _CACHE_MAX_ITEMS = 4096
 _INGEST_CLAIM_TTL_SECONDS = 60
 _INGEST_CLAIM_RENEW_SECONDS = _INGEST_CLAIM_TTL_SECONDS / 3
 _INGEST_CLAIM_WAIT_SECONDS = 15
+_INGEST_CLAIM_MISS_POLLS = 2
 _CLAIM_RENEWER_JOIN_SECONDS = 1
 _INGEST_CLAIM_POLL_SECONDS = 0.5
 _MAX_INGEST_RETRIES = 10
@@ -300,6 +301,7 @@ async def _wait_for_other_worker_canonical_record(
 ) -> dict[str, Any] | None:
     loop = asyncio.get_running_loop()
     deadline = loop.time() + _INGEST_CLAIM_WAIT_SECONDS
+    misses = 0
 
     while loop.time() < deadline:
         reusable_record, _, throttled = await _get_reusable_canonical_record(file_unique_id)
@@ -308,9 +310,15 @@ async def _wait_for_other_worker_canonical_record(
         if throttled:
             return None
 
-        if not await db.is_file_ingest_claim_active(
+        if await db.is_file_ingest_claim_active(
                 file_unique_id, exclude_owner=exclude_owner):
-            break
+            misses = 0
+        else:
+            # A failed read and a miss look alike, so retry once before
+            # declaring that no competing worker will publish a record.
+            misses += 1
+            if misses >= _INGEST_CLAIM_MISS_POLLS:
+                break
 
         await asyncio.sleep(_INGEST_CLAIM_POLL_SECONDS)
 

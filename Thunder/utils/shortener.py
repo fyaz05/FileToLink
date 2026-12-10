@@ -5,6 +5,7 @@ fails, so a broken shortener never breaks link generation.
 """
 
 import asyncio
+import ipaddress
 from abc import ABC, abstractmethod
 from base64 import b64encode
 from random import choice, random
@@ -46,11 +47,17 @@ def _normalize_link(value: str) -> str:
     if parsed.username or parsed.password:
         return ""
     hostname = parsed.hostname or ""
-    labels = hostname.split(".")
-    if not hostname or any(not label for label in labels):
+    if not hostname or not is_valid_host(hostname):
         return ""
-    if len(labels) > 1 and (not labels[-1].isalpha() or len(labels[-1]) < 2):
-        return ""
+    try:
+        ipaddress.ip_address(hostname)
+    except ValueError:
+        labels = hostname.split(".")
+        if len(labels) > 1:
+            tld = labels[-1]
+            # IDN TLDs are punycode (xn--), not alphabetic.
+            if not (tld.isalpha() or tld.startswith("xn--")) or len(tld) < 2:
+                return ""
     return token
 
 

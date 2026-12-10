@@ -9,6 +9,7 @@ import sys
 from datetime import datetime
 from functools import partial
 from pathlib import Path
+from typing import Any, cast
 
 # Parse --check before the Thunder imports, which validate config and may raise.
 CHECK_ONLY = "--check" in sys.argv[1:]
@@ -600,7 +601,9 @@ def _close_loop(loop: asyncio.AbstractEventLoop) -> None:
         pass
     try:
         # loop.close() shuts the executor down but does not wait for its threads.
-        loop.run_until_complete(loop.shutdown_default_executor(THREAD_JOIN_TIMEOUT))
+        # typeshed still declares the timeout-less signature.
+        shutdown = cast(Any, loop.shutdown_default_executor)
+        loop.run_until_complete(shutdown(THREAD_JOIN_TIMEOUT))
     except (Exception, KeyboardInterrupt, asyncio.CancelledError):
         pass
     try:
