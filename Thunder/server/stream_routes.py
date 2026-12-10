@@ -736,7 +736,7 @@ async def media_delivery(request: web.Request):
         if remaining <= 0:
             raise TimeoutError("the setup deadline expired before the metadata fetch")
         async with asyncio.timeout(remaining):
-            target = await streamer.get_message(message_id, budget, max_flood_wait=remaining)
+            target = await streamer.get_message(message_id, budget, deadline=deadline)
         file_info = streamer.get_file_info_sync(target)
         unique_id = _resolve_unique_id(file_info)
 

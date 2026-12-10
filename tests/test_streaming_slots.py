@@ -34,7 +34,7 @@ class FakeStreamer:
         self.stream_calls = []
         self.message = SimpleNamespace(id=1)
 
-    async def get_message(self, message_id, budget=None, *, max_flood_wait=None):
+    async def get_message(self, message_id, budget=None, *, max_flood_wait=None, deadline=None):
         self.get_message_calls.append((message_id, budget))
         if self.mode == "throttled_fetch":
             raise StreamThrottled(240)

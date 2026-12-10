@@ -87,6 +87,7 @@ class ByteStreamer:
         budget: FloodBudget | None = None,
         *,
         max_flood_wait: float | None = None,
+        deadline: Deadline | None = None,
     ) -> Message:
         budget = budget or FloodBudget()
         while True:
@@ -94,7 +95,13 @@ class ByteStreamer:
                 message = await fetch_message(self.client, self.chat_id, message_id)
                 break
             except FLOOD_WAIT_ERRORS as e:
-                await _wait_for_flood(e, budget, "get_message", max_flood_wait)
+                # Recompute at flood time: the fetch may have consumed most of
+                # the deadline since this call started.
+                cap = max_flood_wait
+                if deadline is not None:
+                    remaining = deadline.remaining()
+                    cap = remaining if cap is None else min(cap, remaining)
+                await _wait_for_flood(e, budget, "get_message", cap)
             except Exception as e:
                 if isinstance(e, TRANSIENT_STREAM_ERRORS):
                     raise StreamRetryable(2, f"Telegram did not answer ({type(e).__name__})") from e
@@ -132,7 +139,8 @@ class ByteStreamer:
             return remaining if max_flood_wait is None else min(max_flood_wait, remaining)
 
         if isinstance(media_ref, int):
-            target = await self.get_message(media_ref, budget, max_flood_wait=flood_cap())
+            target = await self.get_message(
+                media_ref, budget, max_flood_wait=max_flood_wait, deadline=deadline)
             raw_id = media_ref
         else:
             target = media_ref
@@ -171,7 +179,8 @@ class ByteStreamer:
                     file_ref_retries += 1
                     logger.debug(f"{type(e).__name__}: refreshing message {refresh_id}")
                     refreshed = await self.get_message(
-                        refresh_id, budget, max_flood_wait=flood_cap())
+                        refresh_id, budget, max_flood_wait=max_flood_wait,
+                        deadline=None if started_stream else deadline)
                     if get_uniqid(refreshed) != expected_unique_id:
                         raise FileNotFound(
                             f"Media changed during stream for message {refresh_id}"

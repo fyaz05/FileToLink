@@ -378,7 +378,10 @@ class Database:
                 await self.files_col.replace_one(query, file_record, upsert=True)
                 return True
             query["canonical_message_id"] = expected_canonical_message_id
-            result = await self.files_col.replace_one(query, file_record, upsert=False)
+            # matched_count needs an acknowledged write concern; DATABASE_URL
+            # may set w=0.
+            collection = self.files_col.with_options(write_concern=WriteConcern(w=1))
+            result = await collection.replace_one(query, file_record, upsert=False)
             return bool(result.matched_count)
         except Exception as e:
             logger.error(

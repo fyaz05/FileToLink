@@ -54,7 +54,7 @@ async def check_banned(client, message: Message):
                 max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
             )
         except Exception as reply_error:
-            logger.debug(f"Could not tell the user the ban check failed: {reply_error}")
+            logger.error(f"Could not tell the user the ban check failed: {reply_error}", exc_info=True)
         return False
 
 async def require_token(client, message: Message):

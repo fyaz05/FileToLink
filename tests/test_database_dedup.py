@@ -90,7 +90,12 @@ class RecordingCollection(FakeCollection):
         super().__init__()
         self.query = None
         self.upsert = None
+        self.options: dict = {}
         self.matched = True
+
+    def with_options(self, **kwargs):
+        self.options = kwargs
+        return self
 
     async def replace_one(self, query, record, upsert=False):
         self.query = query
@@ -110,6 +115,7 @@ async def test_replace_file_record_conditions_on_the_expected_message():
     assert replaced is True
     assert col.query == {"file_unique_id": "uid-1", "canonical_message_id": 77}
     assert col.upsert is False, "a conditional replacement must never insert"
+    assert col.options["write_concern"].acknowledged, "matched_count needs an acknowledged write"
 
     replaced = await db.replace_file_record({"file_unique_id": "uid-1", "canonical_message_id": 88})
     assert replaced is True
