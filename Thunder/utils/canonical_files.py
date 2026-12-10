@@ -185,6 +185,10 @@ async def _flush_touch_items() -> None:
         _pending_touches.pop(public_hash, None)
         try:
             await db.touch_file_record(public_hash, reused=reused)
+        except asyncio.CancelledError:
+            # The write may not have been applied; keep the touch accounted for.
+            _pending_touches.setdefault(public_hash, (_record, reused))
+            raise
         except Exception as e:
             logger.error(f"Failed to flush touch for {public_hash}: {e}", exc_info=True)
 

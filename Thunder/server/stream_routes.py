@@ -342,6 +342,7 @@ async def _serve_media_response(
         limit=content_length,
         budget=budget,
         max_flood_wait=idle_timeout,
+        deadline=deadline,
     )
     first_chunk = True
     try:
@@ -729,10 +730,13 @@ async def media_delivery(request: web.Request):
     async def serve(streamer: ByteStreamer, deadline: Deadline) -> web.StreamResponse:
         budget = FloodBudget()
         # resolve_peer() has no flood threshold of its own; the deadline is the
-        # only wall-clock bound when the peer is not cached yet.
-        async with asyncio.timeout(max(deadline.remaining(), 0.001)):
-            target = await streamer.get_message(
-                message_id, budget, max_flood_wait=max(deadline.remaining(), 1.0))
+        # only wall-clock bound when the peer is not cached yet. Pass the real
+        # remainder as the flood budget so an oversized wait keeps its value.
+        remaining = deadline.remaining()
+        if remaining <= 0:
+            raise TimeoutError("the setup deadline expired before the metadata fetch")
+        async with asyncio.timeout(remaining):
+            target = await streamer.get_message(message_id, budget, max_flood_wait=remaining)
         file_info = streamer.get_file_info_sync(target)
         unique_id = _resolve_unique_id(file_info)
 

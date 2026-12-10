@@ -1440,6 +1440,8 @@ async def test_a_cancelled_touch_drain_keeps_the_remaining_touches(monkeypatch):
         await asyncio.wait_for(canonical_files.drain_background_touch_tasks(), 0.5)
 
     assert started == ["hash-1", "hash-2"], "the third touch must stay queued"
+    assert set(canonical_files._pending_touches) == {"hash-1", "hash-2", "hash-3"}, \
+        "every interrupted touch stays accounted for"
     release.set()
     await asyncio.gather(flush_task, return_exceptions=True)
     canonical_files._pending_touches.clear()

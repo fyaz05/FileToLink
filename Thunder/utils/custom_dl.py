@@ -30,6 +30,7 @@ from Thunder.utils.file_properties import (
 )
 from Thunder.utils.flood_wait import (
     FLOOD_WAIT_ERRORS,
+    Deadline,
     FloodBudget,
     flood_wait_seconds,
     sleep_flood_wait,
@@ -111,6 +112,7 @@ class ByteStreamer:
         limit: int = 0,
         budget: FloodBudget | None = None,
         max_flood_wait: float | None = None,
+        deadline: Deadline | None = None,
     ) -> AsyncGenerator[bytes]:
         chunk_offset = offset // CHUNK_SIZE
         chunk_limit = 0
@@ -120,8 +122,17 @@ class ByteStreamer:
         # One budget for the whole operation, initial fetch included; a caller
         # that resolved the target itself passes the budget it already spent from.
         budget = budget or FloodBudget()
+        started_stream = False
+
+        def flood_cap() -> float | None:
+            """The setup deadline until the first chunk, the idle budget after it."""
+            if deadline is None or started_stream:
+                return max_flood_wait
+            remaining = deadline.remaining()
+            return remaining if max_flood_wait is None else min(max_flood_wait, remaining)
+
         if isinstance(media_ref, int):
-            target = await self.get_message(media_ref, budget, max_flood_wait=max_flood_wait)
+            target = await self.get_message(media_ref, budget, max_flood_wait=flood_cap())
             raw_id = media_ref
         else:
             target = media_ref
@@ -130,7 +141,6 @@ class ByteStreamer:
         expected_unique_id = get_uniqid(target)
 
         last_error: Exception | None = None
-        started_stream = False
         file_ref_retries = 0
 
         while True:
@@ -150,7 +160,7 @@ class ByteStreamer:
                 )
                 if done:
                     return
-                await _wait_for_flood(e, budget, "stream_file", max_flood_wait)
+                await _wait_for_flood(e, budget, "stream_file", flood_cap())
             except FILE_REFERENCE_ERRORS as e:
                 chunk_offset, chunk_limit, done = _advance_window(
                     chunk_offset, chunk_limit, yielded_chunks
@@ -161,7 +171,7 @@ class ByteStreamer:
                     file_ref_retries += 1
                     logger.debug(f"{type(e).__name__}: refreshing message {refresh_id}")
                     refreshed = await self.get_message(
-                        refresh_id, budget, max_flood_wait=max_flood_wait)
+                        refresh_id, budget, max_flood_wait=flood_cap())
                     if get_uniqid(refreshed) != expected_unique_id:
                         raise FileNotFound(
                             f"Media changed during stream for message {refresh_id}"

@@ -51,7 +51,8 @@ class FakeStreamer:
             "file_name": "video.mp4",
         }
 
-    async def stream_file(self, media_ref, offset=0, limit=0, budget=None, max_flood_wait=None):
+    async def stream_file(self, media_ref, offset=0, limit=0, budget=None, max_flood_wait=None,
+                          deadline=None):
         self.stream_calls.append((media_ref, offset, limit, budget))
         try:
             if self.mode == "throttled_stream_start":
