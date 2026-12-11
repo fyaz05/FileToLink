@@ -218,6 +218,10 @@ async def test_a_flood_that_consumes_the_deadline_keeps_its_value(sleeps):
         def remaining(self):
             return self.values.pop(0)
 
+        def capped(self, max_wait):
+            remaining = self.remaining()
+            return remaining if max_wait is None else min(max_wait, remaining)
+
     deadline = cast(flood_wait.Deadline, Expiring())
     with pytest.raises(FloodWait) as caught:
         await flood_wait.with_flood_retry(call, deadline=deadline)

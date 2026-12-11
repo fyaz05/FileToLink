@@ -19,7 +19,7 @@ from Thunder.utils.flood_wait import Deadline
 
 
 def as_messages(result: Message | Sequence[Message | None] | None) -> list[Message]:
-    """get_messages returns a bare Message for one id and a list for several."""
+    """Normalize parse_messages output: a bare Message or a list, dropping non-messages."""
     if isinstance(result, Message):
         return [result]
     if isinstance(result, Sequence):
@@ -36,15 +36,14 @@ async def fetch_messages(
     chat_id: int,
     message_ids: int | Sequence[int],
     *,
-    sleep_threshold: float = 0,
     deadline: Deadline | None = None,
 ) -> list[Message]:
-    """Fetch messages with an explicit flood threshold so callers see every wait.
+    """Fetch messages with a raw invoke so callers see every flood wait.
 
     Client.get_messages passes sleep_threshold=-1, which lets the library
-    absorb FloodWaits without a bound; a raw invoke surfaces them instead.
-    resolve_peer() has no threshold parameter, so callers without their own
-    deadline pass one here to bound cache misses too.
+    absorb FloodWaits without a bound. resolve_peer() has no threshold
+    parameter, so callers without their own deadline pass one here to bound
+    cache misses too.
     """
     ids = [message_ids] if isinstance(message_ids, int) else list(message_ids)
     if not ids:
@@ -65,10 +64,10 @@ async def fetch_messages(
         rpc = raw.functions.messages.GetMessages(id=input_ids)
 
     if deadline is None:
-        raw_result = await client.invoke(rpc, sleep_threshold=sleep_threshold)
+        raw_result = await client.invoke(rpc, sleep_threshold=0)
         return as_messages(await utils.parse_messages(client, raw_result, replies=0))
     async with asyncio.timeout(max(deadline.remaining(), 0.001)):
-        raw_result = await client.invoke(rpc, sleep_threshold=sleep_threshold)
+        raw_result = await client.invoke(rpc, sleep_threshold=0)
         # Parsing can still resolve peers for incomplete service messages.
         parsed = await utils.parse_messages(client, raw_result, replies=0)
     return as_messages(parsed)

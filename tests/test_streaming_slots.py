@@ -76,6 +76,10 @@ class FakeStreamer:
                 if self.mode == "stall_after_one" and index == 0:
                     await asyncio.Event().wait()
         finally:
+            if self.mode == "raise_on_close":
+                raise RuntimeError("close failed")
+            if self.mode == "hang_on_close":
+                await asyncio.Event().wait()
             self.closed = True
 
 
@@ -555,6 +559,27 @@ async def test_a_stalled_stream_after_the_first_chunk_aborts_the_connection(serv
                 await response.read()
     await wait_for_release()
     assert holder["streamer"].closed is True
+
+
+async def test_a_raising_stream_close_does_not_break_the_response(server):
+    base, holder = server
+    holder["streamer"] = FakeStreamer("raise_on_close")
+    async with aiohttp.ClientSession() as session:
+        async with session.get(base) as response:
+            assert response.status == 200
+            assert len(await response.read()) == FILE_SIZE
+    await wait_for_release()
+
+
+async def test_a_hanging_stream_close_is_bounded(server, monkeypatch):
+    base, holder = server
+    monkeypatch.setattr(sr, "STREAM_CLOSE_TIMEOUT_SECONDS", 0.1)
+    holder["streamer"] = FakeStreamer("hang_on_close")
+    async with aiohttp.ClientSession() as session:
+        async with session.get(base) as response:
+            assert response.status == 200
+            assert len(await response.read()) == FILE_SIZE
+    await wait_for_release()
 
 
 async def test_a_watch_page_flood_returns_503_with_retry_after(server, monkeypatch):

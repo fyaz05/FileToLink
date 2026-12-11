@@ -20,6 +20,9 @@ from Thunder.vars import Var
 
 PREFLIGHT_COLLECTION = "_preflight"
 
+_UNCONDITIONAL = object()
+
+
 class Database:
     def __init__(self, uri: str, database_name: str, *args, **kwargs):
         # CSOT bounds each operation end to end. The legacy options below are
@@ -361,7 +364,7 @@ class Database:
         self,
         file_record: dict[str, Any],
         *,
-        expected_canonical_message_id: int | None = None,
+        expected_canonical_message_id: int | None | object = _UNCONDITIONAL,
     ) -> bool:
         """Replace a record; optionally only if it still points at the expected message.
 
@@ -369,13 +372,15 @@ class Database:
         expected id makes that late write a no-op once another worker committed
         a different canonical message. A conditional replacement never upserts:
         before the unique indexes exist, an unmatched upsert would insert a
-        second record for the same file.
+        second record for the same file. Pass ``None`` to condition on a
+        missing canonical_message_id; omit the argument for an unconditional
+        upsert.
 
         Returns False when a conditional replacement no longer matched.
         """
         query: dict[str, Any] = {"file_unique_id": file_record["file_unique_id"]}
         try:
-            if expected_canonical_message_id is None:
+            if expected_canonical_message_id is _UNCONDITIONAL:
                 await self.files_col.replace_one(query, file_record, upsert=True)
                 return True
             query["canonical_message_id"] = expected_canonical_message_id
@@ -477,15 +482,11 @@ class Database:
             logger.error(f"Error acquiring ingest claim for {file_unique_id}: {e}", exc_info=True)
             raise
 
-    async def release_file_ingest_claim(
-        self, file_unique_id: str, owner_token: str | None = None
-    ) -> bool:
-        """Release only our own lease; a missing token matches the legacy behavior."""
-        query: dict[str, Any] = {"_id": file_unique_id}
-        if owner_token is not None:
-            query["owner_token"] = owner_token
+    async def release_file_ingest_claim(self, file_unique_id: str, owner_token: str) -> bool:
+        """Release our lease; the token prevents deleting another worker's claim."""
         try:
-            await self.file_ingest_locks_col.delete_one(query)
+            await self.file_ingest_locks_col.delete_one(
+                {"_id": file_unique_id, "owner_token": owner_token})
             return True
         except Exception as e:
             logger.error(f"Error releasing ingest claim for {file_unique_id}: {e}", exc_info=True)

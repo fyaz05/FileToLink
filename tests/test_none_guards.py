@@ -1032,7 +1032,7 @@ async def test_throttled_canonical_validation_preserves_existing_record(monkeypa
         fake_copy,
     )
 
-    assert (record, stored_msg, reused) == (None, None, False)
+    assert (record, stored_msg, reused) == (existing, None, True)
     assert copied == []
     assert replaced == []
     assert canonical_files._cache_get(canonical_files._cache_by_hash, "0" * 20) == existing
@@ -1085,7 +1085,7 @@ async def test_a_canonical_validation_timeout_preserves_the_record(monkeypatch):
 
     record, stored_msg, reused = await canonical_files._get_reusable_canonical_record("uid-1")
 
-    assert (record, stored_msg, reused) == (None, None, True)
+    assert (record, stored_msg, reused) == (existing, None, True)
     assert copied == []
     assert canonical_files._cache_get(canonical_files._cache_by_hash, "0" * 20) == existing
     canonical_files._cache_by_unique_id.clear()

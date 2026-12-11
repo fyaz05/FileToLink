@@ -5,7 +5,7 @@ import urllib.parse
 from pathlib import Path
 
 import minijinja
-from pyrogram.errors import FloodPremiumWait, FloodWait
+from pyrogram.errors import FloodPremiumWait, FloodWait, MessageIdInvalid
 
 from Thunder.bot import StreamBot
 from Thunder.server.exceptions import InvalidHash
@@ -152,7 +152,7 @@ async def render_page(message_id: int, secure_hash: str) -> str:
             mime_type=get_mime_type(message),
             file_size=get_fsize(message),
         )
-    except (InvalidHash, FloodWait, FloodPremiumWait, TimeoutError):
+    except (InvalidHash, FloodWait, FloodPremiumWait, TimeoutError, MessageIdInvalid):
         # Expected outcomes: the route logs once and maps them to 404/503.
         raise
     except Exception as e:

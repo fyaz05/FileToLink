@@ -73,6 +73,11 @@ class Deadline:
     def remaining(self) -> float:
         return self._expires_at - asyncio.get_running_loop().time()
 
+    def capped(self, max_wait: float | None) -> float:
+        """The smaller of an independent cap and the time left on this deadline."""
+        remaining = self.remaining()
+        return remaining if max_wait is None else min(max_wait, remaining)
+
 
 async def with_flood_retry[T](
     call: Callable[[], Awaitable[T]],
@@ -94,10 +99,7 @@ async def with_flood_retry[T](
             return await call()
         except FLOOD_WAIT_ERRORS as e:
             wait = flood_wait_seconds(e)
-            budget = max_wait
-            if deadline is not None:
-                remaining = deadline.remaining()
-                budget = remaining if budget is None else min(budget, remaining)
+            budget = max_wait if deadline is None else deadline.capped(max_wait)
             if budget is not None and wait > budget:
                 logger.debug(
                     f"{type(e).__name__}: {wait}s exceeds the {budget:.0f}s budget; giving up")

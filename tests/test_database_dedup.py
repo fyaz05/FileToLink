@@ -122,6 +122,15 @@ async def test_replace_file_record_conditions_on_the_expected_message():
     assert col.query == {"file_unique_id": "uid-1"}
     assert col.upsert is True
 
+    # None is a real predicate (a missing field), not "unconditional".
+    replaced = await db.replace_file_record(
+        {"file_unique_id": "uid-1", "canonical_message_id": 88},
+        expected_canonical_message_id=None,
+    )
+    assert replaced is True
+    assert col.query == {"file_unique_id": "uid-1", "canonical_message_id": None}
+    assert col.upsert is False
+
 
 async def test_an_unmatched_replacement_returns_false():
     col = RecordingCollection()

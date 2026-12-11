@@ -98,11 +98,12 @@ class ByteStreamer:
             except FLOOD_WAIT_ERRORS as e:
                 # Recompute at flood time: the fetch may have consumed most of
                 # the deadline since this call started.
-                cap = max_flood_wait
-                if deadline is not None:
-                    remaining = deadline.remaining()
-                    cap = remaining if cap is None else min(cap, remaining)
+                cap = max_flood_wait if deadline is None else deadline.capped(max_flood_wait)
                 await _wait_for_flood(e, budget, "get_message", cap)
+                if deadline is not None and deadline.remaining() <= 0:
+                    # The sleep consumed the budget; surface the flood value
+                    # instead of retrying into a generic timeout.
+                    raise
             except Exception as e:
                 if isinstance(e, TRANSIENT_STREAM_ERRORS):
                     raise StreamRetryable(2, f"Telegram did not answer ({type(e).__name__})") from e
@@ -136,8 +137,7 @@ class ByteStreamer:
             """The setup deadline until the first chunk, the idle budget after it."""
             if deadline is None or started_stream:
                 return max_flood_wait
-            remaining = deadline.remaining()
-            return remaining if max_flood_wait is None else min(max_flood_wait, remaining)
+            return deadline.capped(max_flood_wait)
 
         if isinstance(media_ref, int):
             target = await self.get_message(

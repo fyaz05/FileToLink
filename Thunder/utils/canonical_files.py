@@ -292,12 +292,13 @@ async def _get_reusable_canonical_record(
         is_valid = await _is_canonical_record_valid(existing, file_unique_id)
     except (*FLOOD_WAIT_ERRORS, TimeoutError) as e:
         # A deadline expiry says nothing about validity. Treat it like a
-        # throttle: preserve the record instead of forcing a duplicate BIN copy.
+        # throttle: hand the record back as reusable rather than letting the
+        # caller copy the media again without one.
         logger.warning(
             f"Canonical validation could not finish for {file_unique_id}; "
-            f"preserving existing record: {type(e).__name__}",
+            f"reusing existing record unvalidated: {type(e).__name__}",
         )
-        return None, None, True
+        return existing, None, True
     except Exception as e:
         logger.warning(
             f"Falling back to BIN re-copy for {file_unique_id} after canonical validation failed: {e}",
@@ -320,8 +321,6 @@ async def _wait_for_other_worker_canonical_record(file_unique_id: str) -> dict[s
         reusable_record, _, throttled = await _get_reusable_canonical_record(file_unique_id)
         if reusable_record:
             return reusable_record
-        if throttled:
-            return None
 
         if not await db.is_file_ingest_claim_active(file_unique_id):
             break
@@ -437,7 +436,9 @@ async def get_or_create_canonical_file(
 
             reusable_record, stale_record, throttled = await _get_reusable_canonical_record(file_unique_id)
             if throttled:
-                return None, None, False
+                # Validation could not complete; serve the record we have
+                # instead of copying the media without one.
+                return reusable_record, None, True
             if reusable_record:
                 schedule_touch_file_record(reusable_record, reused=True)
                 return reusable_record, None, True
@@ -452,11 +453,14 @@ async def get_or_create_canonical_file(
                     schedule_touch_file_record(reusable_record, reused=True)
                     return reusable_record, None, True
                 continue
+            # An acquired lease always carries a token; if one ever did not,
+            # an empty token would make release match nothing (TTL cleans up).
+            claim_token = owner_token or ""
 
             try:
                 reusable_record, stale_record, throttled = await _get_reusable_canonical_record(file_unique_id)
                 if throttled:
-                    return None, None, False
+                    return reusable_record, None, True
                 if reusable_record:
                     schedule_touch_file_record(reusable_record, reused=True)
                     return reusable_record, None, True
@@ -517,7 +521,7 @@ async def get_or_create_canonical_file(
                     logger.error(f"Error creating canonical file for {file_unique_id}: {e}", exc_info=True)
                     return None, stored_message, False
             finally:
-                await db.release_file_ingest_claim(file_unique_id, owner_token)
+                await db.release_file_ingest_claim(file_unique_id, claim_token)
 
         logger.error(f"Max ingest retries ({_MAX_INGEST_RETRIES}) exhausted for {file_unique_id}")
         return None, None, False
