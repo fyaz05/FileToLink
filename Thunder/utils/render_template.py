@@ -5,12 +5,23 @@ import urllib.parse
 from pathlib import Path
 
 import minijinja
+from pyrogram.errors import FloodPremiumWait, FloodWait, MessageIdInvalid
 
 from Thunder.bot import StreamBot
 from Thunder.server.exceptions import InvalidHash
 from Thunder.utils.bot_utils import quote_media_name
-from Thunder.utils.file_properties import first_message, get_fname, get_fsize, get_mime_type, get_uniqid
-from Thunder.utils.flood_wait import with_flood_retry
+from Thunder.utils.file_properties import (
+    fetch_message,
+    get_fname,
+    get_fsize,
+    get_mime_type,
+    get_uniqid,
+)
+from Thunder.utils.flood_wait import (
+    DEFAULT_MAX_FLOOD_WAIT_SECONDS,
+    Deadline,
+    with_flood_retry,
+)
 from Thunder.utils.human_readable import humanbytes
 from Thunder.utils.logger import logger
 from Thunder.vars import Var
@@ -116,10 +127,15 @@ async def render_media_page(
 
 async def render_page(message_id: int, secure_hash: str) -> str:
     try:
-        message = first_message(await with_flood_retry(
-            lambda: StreamBot.get_messages(chat_id=int(Var.BIN_CHANNEL), message_ids=message_id)))
+        deadline = Deadline(Var.OPERATION_SETUP_DEADLINE)
+        message = await with_flood_retry(
+            lambda: fetch_message(
+                StreamBot, int(Var.BIN_CHANNEL), message_id, deadline=deadline),
+            max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
+            deadline=deadline,
+        )
 
-        if not message:
+        if not message or getattr(message, "empty", False):
             raise InvalidHash("Message not found")
 
         file_unique_id = get_uniqid(message)
@@ -136,6 +152,9 @@ async def render_page(message_id: int, secure_hash: str) -> str:
             mime_type=get_mime_type(message),
             file_size=get_fsize(message),
         )
+    except (InvalidHash, FloodWait, FloodPremiumWait, TimeoutError, MessageIdInvalid):
+        # Expected outcomes: the route logs once and maps them to 404/503.
+        raise
     except Exception as e:
         logger.error(
             f"Error in render_page for message_id {message_id} and hash {secure_hash}: {e}",

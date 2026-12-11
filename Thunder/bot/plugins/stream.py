@@ -18,8 +18,8 @@ from Thunder.utils.bot_utils import gen_canonical_links, gen_links, is_admin, lo
 from Thunder.utils.canonical_files import get_or_create_canonical_file
 from Thunder.utils.database import db
 from Thunder.utils.decorators import check_banned, get_shortener_status, require_token
-from Thunder.utils.file_properties import as_messages
-from Thunder.utils.flood_wait import with_flood_retry
+from Thunder.utils.file_properties import fetch_messages
+from Thunder.utils.flood_wait import DEFAULT_MAX_FLOOD_WAIT_SECONDS, Deadline, with_flood_retry
 from Thunder.utils.force_channel import force_channel_check
 from Thunder.utils.logger import logger
 from Thunder.utils.messages import (
@@ -513,10 +513,16 @@ async def process_batch(
         except MessageNotModified:
             pass
         try:
-            messages = as_messages(await with_flood_retry(partial(bot.get_messages, chat_id, batch_ids)))
+            fetch_deadline = Deadline(Var.OPERATION_SETUP_DEADLINE)
+            messages = await with_flood_retry(
+                partial(fetch_messages, bot, chat_id, batch_ids, deadline=fetch_deadline),
+                max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
+                deadline=fetch_deadline,
+            )
         except Exception as e:
             logger.error(f"Error getting messages in batch: {e}", exc_info=True)
             messages = []
+            failed += len(batch_ids)
         for m in messages:
             if m.media:
                 links = await process_single(bot, msg, m, None, shortener_val, original_request_msg=msg)

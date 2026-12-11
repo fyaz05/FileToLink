@@ -10,6 +10,9 @@ from Thunder.utils.logger import logger
 # Rate-limit wait errors that carry a retry delay (unlike 2FA/takeout/slowmode Flood errors).
 FLOOD_WAIT_ERRORS = (FloodWait, FloodPremiumWait)
 UNKNOWN_WAIT = 60
+# Default budget for call sites that opt into a flood-wait cap. Not global:
+# with_flood_retry defaults to None unless a caller passes max_wait/deadline.
+DEFAULT_MAX_FLOOD_WAIT_SECONDS = 300.0
 
 
 def flood_wait_seconds(e: Flood) -> int | float:
@@ -59,8 +62,36 @@ class FloodBudget:
         return True
 
 
-async def with_flood_retry[T](call: Callable[[], Awaitable[T]], *, attempts: int = 2) -> T:
-    """Run `call`, sleeping out a FloodWait before retrying. `attempts` counts total tries."""
+class Deadline:
+    """One absolute budget (monotonic clock) shared by the phases of an operation."""
+
+    __slots__ = ("_expires_at",)
+
+    def __init__(self, seconds: float) -> None:
+        self._expires_at = asyncio.get_running_loop().time() + seconds
+
+    def remaining(self) -> float:
+        return self._expires_at - asyncio.get_running_loop().time()
+
+    def capped(self, max_wait: float | None) -> float:
+        """The smaller of an independent cap and the time left on this deadline."""
+        remaining = self.remaining()
+        return remaining if max_wait is None else min(max_wait, remaining)
+
+
+async def with_flood_retry[T](
+    call: Callable[[], Awaitable[T]],
+    *,
+    attempts: int = 2,
+    max_wait: float | None = None,
+    deadline: Deadline | None = None,
+) -> T:
+    """Run `call`, sleeping out a FloodWait before retrying.
+
+    `attempts` counts total tries. A wait longer than `max_wait` or than the
+    time left on `deadline` is re-raised unchanged so the caller keeps the wait
+    value for Retry-After.
+    """
     if attempts < 1:
         raise ValueError("attempts must be at least 1")
     for attempt in range(1, attempts):
@@ -68,6 +99,15 @@ async def with_flood_retry[T](call: Callable[[], Awaitable[T]], *, attempts: int
             return await call()
         except FLOOD_WAIT_ERRORS as e:
             wait = flood_wait_seconds(e)
+            budget = max_wait if deadline is None else deadline.capped(max_wait)
+            if budget is not None and wait > budget:
+                logger.debug(
+                    f"{type(e).__name__}: {wait}s exceeds the {budget:.0f}s budget; giving up")
+                raise
             logger.debug(f"{type(e).__name__}: sleeping {wait}s before try {attempt + 1} of {attempts}")
             await asyncio.sleep(wait)
+            if deadline is not None and deadline.remaining() <= 0:
+                # The wait consumed the budget; retrying would only time out
+                # and lose Telegram's wait value. Re-raise the FloodWait.
+                raise
     return await call()

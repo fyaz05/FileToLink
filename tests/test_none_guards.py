@@ -65,7 +65,6 @@ class FakeClient:
         self.me = None
         self.requested = []
         self.memberships = []
-        self.fetched = []
         self.sent = []
 
     async def get_chat(self, chat_id):
@@ -75,10 +74,6 @@ class FakeClient:
     async def get_chat_member(self, chat_id, user_id):
         self.memberships.append((chat_id, user_id))
         return None
-
-    async def get_messages(self, chat_id, message_ids):
-        self.fetched.append((chat_id, message_ids))
-        return []
 
     async def send_message(self, **kwargs):
         self.sent.append(kwargs)
@@ -402,7 +397,14 @@ async def test_a_channel_post_without_a_chat_id_is_ignored(monkeypatch, chat):
 
 
 @pytest.mark.parametrize("chat", NO_CHAT, ids=NO_CHAT_IDS)
-async def test_a_batch_without_a_chat_id_is_ignored(chat):
+async def test_a_batch_without_a_chat_id_is_ignored(monkeypatch, chat):
+    fetched = []
+
+    async def fake_fetch_messages(*args, **kwargs):
+        fetched.append((args, kwargs))
+        return []
+
+    monkeypatch.setattr(stream, "fetch_messages", fake_fetch_messages)
     bot = FakeClient()
     status = FakeStatus()
     msg = FakeMessage(chat=chat, from_user=User(id=5, first_name="Ada"))
@@ -410,9 +412,26 @@ async def test_a_batch_without_a_chat_id_is_ignored(chat):
         as_client(bot), as_message(msg), 1, 2, as_message(status), False)
     assert status.edits == []
     assert status.deleted is True
-    assert bot.fetched == []
+    assert fetched == []
     assert bot.sent == []
     assert msg.replies == []
+
+
+async def test_a_batch_fetch_failure_counts_every_file_as_failed(monkeypatch):
+    from Thunder.utils.messages import MSG_PROCESSING_RESULT
+
+    async def broken_fetch(*_args, **_kwargs):
+        raise RuntimeError("fetch failed")
+
+    monkeypatch.setattr(stream, "fetch_messages", broken_fetch)
+    bot = FakeClient()
+    status = FakeStatus()
+    msg = FakeMessage(chat=Chat(id=50, type=ChatType.PRIVATE),
+                      from_user=User(id=5, first_name="Ada"))
+    await stream.process_batch(
+        as_client(bot), as_message(msg), 1, 2, as_message(status), False)
+
+    assert status.edits[-1] == MSG_PROCESSING_RESULT.format(processed=0, total=2, failed=2)
 
 
 def stub_single_pipeline(monkeypatch, *, stored_msg=None):
@@ -975,8 +994,9 @@ async def test_throttled_canonical_validation_preserves_existing_record(monkeypa
     async def fake_get_by_uid(_uid, **_kwargs):
         return existing
 
-    async def fake_replace(record):
+    async def fake_replace(record, *, expected_canonical_message_id=None):
         replaced.append(record)
+        return True
 
     async def fake_copy(msg):
         copied.append(msg)
@@ -1012,9 +1032,61 @@ async def test_throttled_canonical_validation_preserves_existing_record(monkeypa
         fake_copy,
     )
 
-    assert (record, stored_msg, reused) == (None, None, False)
+    assert (record, stored_msg, reused) == (existing, None, True)
     assert copied == []
     assert replaced == []
+    assert canonical_files._cache_get(canonical_files._cache_by_hash, "0" * 20) == existing
+    canonical_files._cache_by_unique_id.clear()
+    canonical_files._cache_by_hash.clear()
+    canonical_files._cache_by_message_id.clear()
+
+
+async def test_a_canonical_validation_timeout_preserves_the_record(monkeypatch):
+    """Regression: a deadline expiry must not force a duplicate BIN re-copy."""
+
+
+    from Thunder.utils import canonical_files
+
+    existing = {
+        "file_unique_id": "uid-1",
+        "public_hash": "0" * 20,
+        "canonical_message_id": 77,
+        "seen_count": 1,
+        "reuse_count": 0,
+    }
+    copied = []
+
+    class TimedOutClient:
+        me = None
+        is_bot = True
+        message_cache = {}
+
+        async def resolve_peer(self, _chat_id):
+            await asyncio.sleep(10)
+
+        async def invoke(self, _rpc, sleep_threshold=None):
+            raise AssertionError("unreachable")
+
+    async def fake_get_by_uid(_uid, **_kwargs):
+        return existing
+
+    async def fake_copy(msg):
+        copied.append(msg)
+        return None
+
+    monkeypatch.setattr(canonical_files, "StreamBot", TimedOutClient())
+    monkeypatch.setattr(canonical_files.Var, "OPERATION_SETUP_DEADLINE", 1)
+    monkeypatch.setattr(canonical_files.db, "get_file_by_unique_id", fake_get_by_uid)
+
+    canonical_files._cache_by_unique_id.clear()
+    canonical_files._cache_by_hash.clear()
+    canonical_files._cache_by_message_id.clear()
+    canonical_files._remember(existing)
+
+    record, stored_msg, reused = await canonical_files._get_reusable_canonical_record("uid-1")
+
+    assert (record, stored_msg, reused) == (existing, None, True)
+    assert copied == []
     assert canonical_files._cache_get(canonical_files._cache_by_hash, "0" * 20) == existing
     canonical_files._cache_by_unique_id.clear()
     canonical_files._cache_by_hash.clear()
@@ -1063,13 +1135,14 @@ async def test_confirmed_stale_canonical_record_still_replaces_record(monkeypatc
         return existing
 
     async def fake_claim(_uid, ttl_seconds=None):
-        return True
+        return True, "token"
 
-    async def fake_release(uid):
-        released.append(uid)
+    async def fake_release(uid, owner_token=None):
+        released.append((uid, owner_token))
 
-    async def fake_replace(record):
+    async def fake_replace(record, *, expected_canonical_message_id=None):
         replaced.append(record)
+        return True
 
     new_stored = SimpleNamespace(
         id=88,
@@ -1118,7 +1191,105 @@ async def test_confirmed_stale_canonical_record_still_replaces_record(monkeypatc
     assert stored_msg is as_message(new_stored)
     assert reused is False
     assert len(replaced) == 1
-    assert released == ["uid-1"]
+    assert released == [("uid-1", "token")]
+    canonical_files._cache_by_unique_id.clear()
+    canonical_files._cache_by_hash.clear()
+    canonical_files._cache_by_message_id.clear()
+
+
+@pytest.mark.parametrize("outcome", ["timeout", "unmatched"], ids=["timed-out", "lost-race"])
+async def test_a_failed_stale_replacement_keeps_the_new_bin_copy(monkeypatch, outcome):
+    """Regression: a failed replace must not delete the only valid BIN copy."""
+    from types import SimpleNamespace
+
+    from pymongo.errors import ExecutionTimeout
+    from pyrogram import raw
+
+    from Thunder.utils import canonical_files
+
+    stale = {
+        "file_unique_id": "uid-1",
+        "public_hash": "0" * 20,
+        "canonical_message_id": 77,
+        "file_name": "video.mp4",
+        "mime_type": "video/mp4",
+        "file_size": 1234,
+        "seen_count": 1,
+        "reuse_count": 0,
+    }
+    released = []
+    touched = []
+    replaced_with = []
+
+    class EmptyMessageClient:
+        me = None
+        is_bot = True
+        message_cache = {}
+
+        async def resolve_peer(self, _chat_id):
+            return raw.types.InputPeerChannel(channel_id=1963752582, access_hash=1)
+
+        async def invoke(self, _rpc, sleep_threshold=None):
+            return raw.types.messages.ChannelMessages(
+                pts=1, count=1, messages=[raw.types.MessageEmpty(id=77)],
+                chats=[], topics=[], users=[])
+
+    current: dict[str, dict | None] = {"record": stale}
+
+    async def fake_get_by_uid(_uid, **_kwargs):
+        return current["record"]
+
+    async def fake_claim(_uid, ttl_seconds=None):
+        return True, "token"
+
+    async def fake_release(uid, owner_token=None):
+        released.append((uid, owner_token))
+
+    async def fake_replace(_record, *, expected_canonical_message_id=None):
+        replaced_with.append(expected_canonical_message_id)
+        if outcome == "timeout":
+            raise ExecutionTimeout("write timed out", 50)
+        current["record"] = None
+        return False
+
+    def fake_schedule(record, *, reused=False):
+        touched.append((record, reused))
+
+    new_stored = SimpleNamespace(
+        id=88,
+        document=SimpleNamespace(file_unique_id="uid-1", file_size=1234, file_name="video.mp4", mime_type="video/mp4"),
+        audio=None, photo=None, sticker=None, animation=None, video=None, voice=None, video_note=None,
+    )
+
+    async def fake_copy(_msg):
+        return as_message(new_stored)
+
+    canonical_files._cache_by_unique_id.clear()
+    canonical_files._cache_by_hash.clear()
+    canonical_files._cache_by_message_id.clear()
+    canonical_files._remember(stale)
+    monkeypatch.setattr(canonical_files, "StreamBot", EmptyMessageClient())
+    monkeypatch.setattr(canonical_files.db, "get_file_by_unique_id", fake_get_by_uid)
+    monkeypatch.setattr(canonical_files.db, "acquire_file_ingest_claim", fake_claim)
+    monkeypatch.setattr(canonical_files.db, "release_file_ingest_claim", fake_release)
+    monkeypatch.setattr(canonical_files.db, "replace_file_record", fake_replace)
+    monkeypatch.setattr(canonical_files, "schedule_touch_file_record", fake_schedule)
+
+    source_msg = SimpleNamespace(
+        id=9,
+        chat=SimpleNamespace(id=5),
+        document=SimpleNamespace(file_unique_id="uid-1", file_size=1234, file_name="video.mp4"),
+        audio=None, photo=None, sticker=None, animation=None, video=None, voice=None, video_note=None,
+    )
+    record, stored_msg, reused = await canonical_files.get_or_create_canonical_file(
+        as_message(source_msg), fake_copy)
+
+    assert record is None, "the stale record was not replaced"
+    assert stored_msg is as_message(new_stored), "the new copy must stay usable"
+    assert reused is False
+    assert touched == [], "the dead record must not be re-cached as reusable"
+    assert replaced_with == [77], "the replacement is conditional on the record it replaces"
+    assert released == [("uid-1", "token")]
     canonical_files._cache_by_unique_id.clear()
     canonical_files._cache_by_hash.clear()
     canonical_files._cache_by_message_id.clear()
@@ -1137,3 +1308,221 @@ async def test_failed_canonical_lookup_is_not_cached(monkeypatch):
     with pytest.raises(PyMongoError):
         await canonical_files.get_file_by_hash("a" * 20)
     assert canonical_files._cache_by_hash == {}
+
+
+def _clear_canonical_caches(canonical_files) -> None:
+    canonical_files._cache_by_unique_id.clear()
+    canonical_files._cache_by_hash.clear()
+    canonical_files._cache_by_message_id.clear()
+
+
+def _ingest_source():
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        id=9,
+        chat=SimpleNamespace(id=5),
+        document=SimpleNamespace(file_unique_id="uid-1", file_size=1234, file_name="video.mp4"),
+        audio=None,
+        photo=None,
+        sticker=None,
+        animation=None,
+        video=None,
+        voice=None,
+        video_note=None,
+    )
+
+
+def _ingest_stored(message_id: int):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(
+        id=message_id,
+        document=SimpleNamespace(
+            file_unique_id="uid-1", file_size=1234, file_name="video.mp4", mime_type="video/mp4"),
+        audio=None,
+        photo=None,
+        sticker=None,
+        animation=None,
+        video=None,
+        voice=None,
+        video_note=None,
+    )
+
+
+async def test_ambiguous_canonical_write_keeps_the_committed_copy(monkeypatch):
+    """Regression: a CSOT expiry after commit must not delete the canonical BIN copy."""
+    from pymongo.errors import ExecutionTimeout
+
+    from Thunder.utils import canonical_files
+
+    committed: dict = {}
+    released = []
+    touched = []
+
+    async def fake_get_by_uid(_uid, **_kwargs):
+        return committed.get("record")
+
+    async def fake_claim(_uid, ttl_seconds=None):
+        return True, "token"
+
+    async def fake_release(uid, owner_token=None):
+        released.append((uid, owner_token))
+
+    async def fake_create(record):
+        committed["record"] = record
+        raise ExecutionTimeout("write timed out", 50)
+
+    def fake_schedule(record, *, reused=False):
+        touched.append((record, reused))
+
+    stored = _ingest_stored(88)
+
+    async def fake_copy(_msg):
+        return as_message(stored)
+
+    _clear_canonical_caches(canonical_files)
+    monkeypatch.setattr(canonical_files.db, "get_file_by_unique_id", fake_get_by_uid)
+    monkeypatch.setattr(canonical_files.db, "acquire_file_ingest_claim", fake_claim)
+    monkeypatch.setattr(canonical_files.db, "release_file_ingest_claim", fake_release)
+    monkeypatch.setattr(canonical_files.db, "create_file_record", fake_create)
+    monkeypatch.setattr(canonical_files, "schedule_touch_file_record", fake_schedule)
+
+    record, stored_msg, reused = await canonical_files.get_or_create_canonical_file(
+        as_message(_ingest_source()), fake_copy)
+
+    assert record is committed["record"]
+    assert record["canonical_message_id"] == 88
+    assert stored_msg is None, "the stored copy is canonical and must not be deleted"
+    assert reused is False
+    assert touched == []
+    assert released == [("uid-1", "token")]
+    _clear_canonical_caches(canonical_files)
+
+
+@pytest.mark.parametrize("other_is_live", [True, False], ids=["live", "stale"])
+async def test_ambiguous_canonical_write_yields_only_to_a_live_record(monkeypatch, other_is_live):
+    """When someone else's record won, return our copy for the caller to delete."""
+    from pymongo.errors import ExecutionTimeout
+
+    from Thunder.utils import canonical_files
+
+    other = {
+        "file_unique_id": "uid-1",
+        "public_hash": "0" * 20,
+        "canonical_message_id": 77,
+        "seen_count": 1,
+        "reuse_count": 0,
+    }
+    committed: dict = {}
+    touched = []
+
+    async def fake_get_by_uid(_uid, **_kwargs):
+        return committed.get("record")
+
+    async def fake_claim(_uid, ttl_seconds=None):
+        return True, "token"
+
+    async def fake_release(_uid, owner_token=None):
+        return True
+
+    async def fake_create(_record):
+        committed["record"] = other
+        raise ExecutionTimeout("write timed out", 50)
+
+    async def fake_is_valid(_record, _uid):
+        return other_is_live
+
+    def fake_schedule(record, *, reused=False):
+        touched.append((record, reused))
+
+    stored = _ingest_stored(88)
+
+    async def fake_copy(_msg):
+        return as_message(stored)
+
+    _clear_canonical_caches(canonical_files)
+    monkeypatch.setattr(canonical_files.db, "get_file_by_unique_id", fake_get_by_uid)
+    monkeypatch.setattr(canonical_files.db, "acquire_file_ingest_claim", fake_claim)
+    monkeypatch.setattr(canonical_files.db, "release_file_ingest_claim", fake_release)
+    monkeypatch.setattr(canonical_files.db, "create_file_record", fake_create)
+    monkeypatch.setattr(canonical_files, "schedule_touch_file_record", fake_schedule)
+    monkeypatch.setattr(canonical_files, "_is_canonical_record_valid", fake_is_valid)
+
+    record, stored_msg, reused = await canonical_files.get_or_create_canonical_file(
+        as_message(_ingest_source()), fake_copy)
+
+    if other_is_live:
+        assert record is other
+        assert stored_msg is as_message(stored), "an ambiguous insert keeps our copy"
+        assert reused is False, "do not authorize deletion without a compare-and-swap"
+        assert touched == [(other, False)]
+    else:
+        assert record is None
+        assert stored_msg is as_message(stored), "a dead record must not displace our copy"
+        assert reused is False
+        assert touched == []
+    _clear_canonical_caches(canonical_files)
+
+
+async def test_a_cancelled_touch_drain_keeps_the_remaining_touches(monkeypatch):
+    """Regression: shutdown cancellation must not start another flush past the deadline."""
+    from Thunder.utils import canonical_files
+
+    started = []
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def blocking_touch(public_hash, *, reused=False):
+        started.append(public_hash)
+        entered.set()
+        await release.wait()
+
+    monkeypatch.setattr(canonical_files.db, "touch_file_record", blocking_touch)
+    monkeypatch.setattr(canonical_files, "_FLUSH_DELAY_SECONDS", 0)
+    canonical_files._pending_touches.clear()
+    for name in ("hash-1", "hash-2", "hash-3"):
+        canonical_files._pending_touches[name] = ({}, False)
+    flush_task = asyncio.create_task(canonical_files._flush_pending_touches())
+    canonical_files._flush_task = flush_task
+
+    await asyncio.wait_for(entered.wait(), 1)
+
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(canonical_files.drain_background_touch_tasks(), 0.5)
+
+    assert started == ["hash-1", "hash-2"], "the third touch must stay queued"
+    assert set(canonical_files._pending_touches) == {"hash-1", "hash-2", "hash-3"}, \
+        "every interrupted touch stays accounted for"
+    release.set()
+    await asyncio.gather(flush_task, return_exceptions=True)
+    canonical_files._pending_touches.clear()
+
+
+async def test_a_failed_ban_lookup_refuses_the_request_and_tells_the_user(monkeypatch):
+    """Regression: a ban-check failure must never let the request through."""
+    from Thunder.utils import decorators
+    from Thunder.utils.messages import MSG_ERROR_GENERIC
+
+    async def boom(_user_id):
+        raise RuntimeError("db down")
+
+    class Msg:
+        from_user = User(id=7, first_name="Ada")
+
+        def __init__(self):
+            self.replies = []
+
+        async def reply_text(self, text, **_kwargs):
+            self.replies.append(text)
+
+    class Unreachable(Msg):
+        async def reply_text(self, text, **_kwargs):
+            raise RuntimeError("telegram down")
+
+    msg = Msg()
+    monkeypatch.setattr(decorators.db, "is_user_banned", boom)
+    assert await decorators.check_banned(None, as_message(msg)) is False
+    assert msg.replies == [MSG_ERROR_GENERIC]
+
+    assert await decorators.check_banned(None, as_message(Unreachable())) is False

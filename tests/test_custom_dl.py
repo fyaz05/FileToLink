@@ -260,6 +260,29 @@ async def test_flood_retries_stop_after_cap(sleeps):
     assert sleeps == [FLOOD_SECONDS] * 3, "the fourth flood is refused, not slept"
 
 
+async def test_a_wait_over_the_idle_budget_is_refused_with_its_value(sleeps):
+    client = FloodingClient(4, floods_after=[0])
+
+    with pytest.raises(StreamThrottled) as caught:
+        async for _ in streamer_for(client).stream_file(media(), max_flood_wait=3):
+            pass
+
+    assert caught.value.retry_after == FLOOD_SECONDS
+    assert sleeps == [], "a wait over the budget must not be slept"
+
+
+async def test_the_setup_deadline_caps_a_flood_before_the_first_chunk(sleeps):
+    client = FloodingClient(4, floods_after=[0], error_factory=lambda: FloodWait(value=30))
+
+    with pytest.raises(StreamThrottled) as caught:
+        async for _ in streamer_for(client).stream_file(
+                media(), max_flood_wait=60, deadline=flood_wait.Deadline(0.5)):
+            pass
+
+    assert caught.value.retry_after == 30
+    assert sleeps == [], "the wait must be refused, not slept past the deadline"
+
+
 async def test_cumulative_flood_wait_aborts_before_exceeding_budget(sleeps):
     remaining = [200, 200]
     client = FloodingClient(

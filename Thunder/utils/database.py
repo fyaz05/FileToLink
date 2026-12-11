@@ -2,20 +2,32 @@
 
 import asyncio
 import datetime
+import secrets
 from typing import Any
 
 from pymongo import AsyncMongoClient, WriteConcern
 from pymongo.asynchronous.collection import AsyncCollection
-from pymongo.errors import ConfigurationError, DuplicateKeyError, InvalidURI
+from pymongo.errors import ConfigurationError, DuplicateKeyError, InvalidURI, PyMongoError
 
 from Thunder.utils.config_values import ConfigError
 from Thunder.utils.logger import logger
+from Thunder.utils.timeouts import (
+    DB_INDEX_TIMEOUT_SECONDS,
+    DB_OPERATION_TIMEOUT_SECONDS,
+    db_timeout,
+)
 from Thunder.vars import Var
 
 PREFLIGHT_COLLECTION = "_preflight"
 
+_UNCONDITIONAL = object()
+
+
 class Database:
     def __init__(self, uri: str, database_name: str, *args, **kwargs):
+        # CSOT bounds each operation end to end. The legacy options below are
+        # connection settings only: while CSOT is active it supersedes them.
+        kwargs.setdefault("timeoutMS", int(DB_OPERATION_TIMEOUT_SECONDS * 1000))
         kwargs.setdefault("serverSelectionTimeoutMS", 10000)
         kwargs.setdefault("connectTimeoutMS", 20000)
         try:
@@ -50,26 +62,28 @@ class Database:
 
     async def ensure_indexes(self, *, raise_on_error: bool = True) -> bool:
         try:
-            await self.banned_users_col.create_index("user_id", unique=True)
-            await self.banned_channels_col.create_index("channel_id", unique=True)
-            await self.token_col.create_index("token", unique=True)
-            await self.authorized_users_col.create_index("user_id", unique=True)
-            try:
-                await self.col.create_index("id", unique=True)
-            except DuplicateKeyError:
-                logger.warning("Duplicate users found, deduplicating...")
-                await self._deduplicate_users()
-                await self.col.create_index("id", unique=True)
-            await self.token_col.create_index("expires_at", expireAfterSeconds=0)
-            await self.token_col.create_index("activated")
-            await self.restart_message_col.create_index("message_id", unique=True)
-            await self.restart_message_col.create_index("timestamp", expireAfterSeconds=3600)
-            await self.files_col.create_index("file_unique_id", unique=True)
-            await self.files_col.create_index("public_hash", unique=True)
-            await self.files_col.create_index("canonical_message_id", unique=True)
-            await self.files_col.create_index("created_at")
-            await self.files_col.create_index("last_seen_at")
-            await self.file_ingest_locks_col.create_index("expires_at", expireAfterSeconds=0)
+            # One absolute budget for the whole build; each index gets what is left.
+            with db_timeout(DB_INDEX_TIMEOUT_SECONDS):
+                await self.banned_users_col.create_index("user_id", unique=True)
+                await self.banned_channels_col.create_index("channel_id", unique=True)
+                await self.token_col.create_index("token", unique=True)
+                await self.authorized_users_col.create_index("user_id", unique=True)
+                try:
+                    await self.col.create_index("id", unique=True)
+                except DuplicateKeyError:
+                    logger.warning("Duplicate users found, deduplicating...")
+                    await self._deduplicate_users()
+                    await self.col.create_index("id", unique=True)
+                await self.token_col.create_index("expires_at", expireAfterSeconds=0)
+                await self.token_col.create_index("activated")
+                await self.restart_message_col.create_index("message_id", unique=True)
+                await self.restart_message_col.create_index("timestamp", expireAfterSeconds=3600)
+                await self.files_col.create_index("file_unique_id", unique=True)
+                await self.files_col.create_index("public_hash", unique=True)
+                await self.files_col.create_index("canonical_message_id", unique=True)
+                await self.files_col.create_index("created_at")
+                await self.files_col.create_index("last_seen_at")
+                await self.file_ingest_locks_col.create_index("expires_at", expireAfterSeconds=0)
 
             logger.debug("Database indexes ensured.")
             return True
@@ -88,11 +102,14 @@ class Database:
             write_concern=WriteConcern(w=1)
         )
         marker = {"_id": "preflight"}
-        await collection.replace_one(marker, {"_id": "preflight"}, upsert=True)
-        try:
-            await collection.drop()
-        except Exception as e:
-            logger.debug(f"Could not drop {PREFLIGHT_COLLECTION}: {e}")
+        # One budget for both commands: two independent 8 s bounds would
+        # outlast preflight's 12 s guard.
+        with db_timeout():
+            await collection.replace_one(marker, {"_id": "preflight"}, upsert=True)
+            try:
+                await collection.drop()
+            except Exception as e:
+                logger.debug(f"Could not drop {PREFLIGHT_COLLECTION}: {e}")
 
     def new_user(self, user_id: int) -> dict:
         try:
@@ -218,11 +235,8 @@ class Database:
             return False
 
     async def is_user_banned(self, user_id: int) -> dict[str, Any] | None:
-        try:
-            return await self.banned_users_col.find_one({"user_id": user_id})
-        except Exception as e:
-            logger.error(f"Error in is_user_banned for user {user_id}: {e}", exc_info=True)
-            return None
+        # Errors propagate: a failed lookup must never read as "not banned".
+        return await self.banned_users_col.find_one({"user_id": user_id})
 
     async def add_banned_channel(
         self, channel_id: int, banned_by: int | None = None,
@@ -257,11 +271,8 @@ class Database:
             return False
 
     async def is_channel_banned(self, channel_id: int) -> dict[str, Any] | None:
-        try:
-            return await self.banned_channels_col.find_one({"channel_id": channel_id})
-        except Exception as e:
-            logger.error(f"Error in is_channel_banned for channel {channel_id}: {e}", exc_info=True)
-            return None
+        # Errors propagate: a failed lookup must never read as "not banned".
+        return await self.banned_channels_col.find_one({"channel_id": channel_id})
 
     async def save_main_token(
         self,
@@ -322,11 +333,9 @@ class Database:
             return False
 
     async def get_file_by_unique_id(self, file_unique_id: str) -> dict[str, Any] | None:
-        try:
-            return await self.files_col.find_one({"file_unique_id": file_unique_id})
-        except Exception as e:
-            logger.error(f"Error getting file by unique_id {file_unique_id}: {e}", exc_info=True)
-            return None
+        # Errors propagate: a lookup failure must not read as "no record",
+        # which would trigger a duplicate upload.
+        return await self.files_col.find_one({"file_unique_id": file_unique_id})
 
     async def get_file_by_hash(self, public_hash: str) -> dict[str, Any] | None:
         return await self.files_col.find_one({"public_hash": public_hash})
@@ -351,13 +360,35 @@ class Database:
             )
             raise
 
-    async def replace_file_record(self, file_record: dict[str, Any]) -> None:
+    async def replace_file_record(
+        self,
+        file_record: dict[str, Any],
+        *,
+        expected_canonical_message_id: int | None | object = _UNCONDITIONAL,
+    ) -> bool:
+        """Replace a record; optionally only if it still points at the expected message.
+
+        A timed-out replacement can still be applied by the server later. The
+        expected id makes that late write a no-op once another worker committed
+        a different canonical message. A conditional replacement never upserts:
+        before the unique indexes exist, an unmatched upsert would insert a
+        second record for the same file. Pass ``None`` to condition on a
+        missing canonical_message_id; omit the argument for an unconditional
+        upsert.
+
+        Returns False when a conditional replacement no longer matched.
+        """
+        query: dict[str, Any] = {"file_unique_id": file_record["file_unique_id"]}
         try:
-            await self.files_col.replace_one(
-                {"file_unique_id": file_record["file_unique_id"]},
-                file_record,
-                upsert=True
-            )
+            if expected_canonical_message_id is _UNCONDITIONAL:
+                await self.files_col.replace_one(query, file_record, upsert=True)
+                return True
+            query["canonical_message_id"] = expected_canonical_message_id
+            # matched_count needs an acknowledged write concern; DATABASE_URL
+            # may set w=0.
+            collection = self.files_col.with_options(write_concern=WriteConcern(w=1))
+            result = await collection.replace_one(query, file_record, upsert=False)
+            return bool(result.matched_count)
         except Exception as e:
             logger.error(
                 f"Error replacing canonical file record for {file_record.get('file_unique_id')}: {e}",
@@ -392,18 +423,38 @@ class Database:
         file_unique_id: str,
         *,
         ttl_seconds: int = 60
-    ) -> bool:
+    ) -> tuple[bool, str | None]:
+        """Acquire a lease; return (acquired, owner_token).
+
+        A CSOT timeout can mean the server applied the write just before the
+        client gave up. The ownership token lets us reconcile that outcome by
+        reading the lease back, so an applied insert is never treated as a
+        failure that blocks this file for the whole TTL.
+        """
+        owner_token = secrets.token_hex(8)
         now = datetime.datetime.now(datetime.UTC)
         claim_fields = {
             "created_at": now,
-            "expires_at": now + datetime.timedelta(seconds=ttl_seconds)
+            "expires_at": now + datetime.timedelta(seconds=ttl_seconds),
+            "owner_token": owner_token,
         }
+
+        async def reconcile() -> tuple[bool, str | None]:
+            try:
+                claim = await self.file_ingest_locks_col.find_one({"_id": file_unique_id})
+            except Exception as e:
+                logger.error(f"Error reconciling ingest claim for {file_unique_id}: {e}", exc_info=True)
+                return False, None
+            if claim and claim.get("owner_token") == owner_token:
+                return True, owner_token
+            return False, None
+
         try:
             await self.file_ingest_locks_col.insert_one({
                 "_id": file_unique_id,
                 **claim_fields
             })
-            return True
+            return True, owner_token
         except DuplicateKeyError:
             try:
                 result = await self.file_ingest_locks_col.find_one_and_update(
@@ -419,17 +470,23 @@ class Database:
                     },
                     return_document=False
                 )
-                return bool(result)
+                return (True, owner_token) if result else (False, None)
             except Exception as e:
+                if isinstance(e, PyMongoError) and e.timeout:
+                    return await reconcile()
                 logger.error(f"Error updating ingest claim for {file_unique_id}: {e}", exc_info=True)
                 raise
         except Exception as e:
+            if isinstance(e, PyMongoError) and e.timeout:
+                return await reconcile()
             logger.error(f"Error acquiring ingest claim for {file_unique_id}: {e}", exc_info=True)
             raise
 
-    async def release_file_ingest_claim(self, file_unique_id: str) -> bool:
+    async def release_file_ingest_claim(self, file_unique_id: str, owner_token: str) -> bool:
+        """Release our lease; the token prevents deleting another worker's claim."""
         try:
-            await self.file_ingest_locks_col.delete_one({"_id": file_unique_id})
+            await self.file_ingest_locks_col.delete_one(
+                {"_id": file_unique_id, "owner_token": owner_token})
             return True
         except Exception as e:
             logger.error(f"Error releasing ingest claim for {file_unique_id}: {e}", exc_info=True)
@@ -452,17 +509,19 @@ class Database:
     async def close(self):
         if not self._client:
             return
-        await self._client.close()
-        # pymongo can leave its cursor task pending; drain it, bounded.
-        current = asyncio.current_task()
-        pending = [
-            task for task in asyncio.all_tasks()
-            if task is not current and not task.done()
-            and "pymongo" in task.get_name()
-        ]
-        for task in pending:
-            task.cancel()
-        if pending:
-            await asyncio.wait(pending, timeout=2)
+        try:
+            await self._client.close()
+        finally:
+            # pymongo can leave its cursor task pending; drain it, bounded.
+            current = asyncio.current_task()
+            pending = [
+                task for task in asyncio.all_tasks()
+                if task is not current and not task.done()
+                and "pymongo" in task.get_name()
+            ]
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.wait(pending, timeout=2)
 
 db = Database(Var.DATABASE_URL, Var.DATABASE_NAME)

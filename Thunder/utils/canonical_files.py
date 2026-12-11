@@ -8,13 +8,18 @@ from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
-from pymongo.errors import DuplicateKeyError
+from pymongo.errors import DuplicateKeyError, PyMongoError
 from pyrogram.types import Message
 
 from Thunder.bot import StreamBot
 from Thunder.utils.database import db
 from Thunder.utils.file_properties import fetch_message, get_fname, get_media, get_uniqid, mime_from_media
-from Thunder.utils.flood_wait import FLOOD_WAIT_ERRORS, with_flood_retry
+from Thunder.utils.flood_wait import (
+    DEFAULT_MAX_FLOOD_WAIT_SECONDS,
+    FLOOD_WAIT_ERRORS,
+    Deadline,
+    with_flood_retry,
+)
 from Thunder.utils.logger import logger
 from Thunder.vars import Var
 
@@ -174,13 +179,17 @@ async def touch_file_record(record: dict[str, Any], *, reused: bool = False) -> 
 
 
 async def _flush_touch_items() -> None:
-    if not _pending_touches:
-        return
-    items = list(_pending_touches.items())
-    _pending_touches.clear()
-    for public_hash, (_record, reused) in items:
+    # Pop one at a time: a cancellation mid-flush must leave the rest queued
+    # for the final drain instead of dropping the whole batch.
+    while _pending_touches:
+        public_hash, (_record, reused) = next(iter(_pending_touches.items()))
+        _pending_touches.pop(public_hash, None)
         try:
             await db.touch_file_record(public_hash, reused=reused)
+        except asyncio.CancelledError:
+            # The write may not have been applied; keep the touch accounted for.
+            _pending_touches.setdefault(public_hash, (_record, reused))
+            raise
         except Exception as e:
             logger.error(f"Failed to flush touch for {public_hash}: {e}", exc_info=True)
 
@@ -231,7 +240,11 @@ async def drain_background_touch_tasks() -> None:
         try:
             await task
         except asyncio.CancelledError:
-            pass
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                # The drain itself was cancelled (shutdown deadline): stop now
+                # and let the unprocessed touches stay queued.
+                raise
 
     await _flush_touch_items()
 
@@ -242,8 +255,13 @@ async def _fetch_canonical_message(record: dict[str, Any]) -> Message | None:
         return None
 
     try:
+        deadline = Deadline(Var.OPERATION_SETUP_DEADLINE)
         message = await with_flood_retry(
-            lambda: fetch_message(StreamBot, int(Var.BIN_CHANNEL), int(canonical_message_id))
+            lambda: fetch_message(
+                StreamBot, int(Var.BIN_CHANNEL), int(canonical_message_id),
+                deadline=deadline),
+            max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
+            deadline=deadline,
         )
     except Exception as e:
         logger.warning(
@@ -272,11 +290,15 @@ async def _get_reusable_canonical_record(
 
     try:
         is_valid = await _is_canonical_record_valid(existing, file_unique_id)
-    except FLOOD_WAIT_ERRORS as e:
+    except (*FLOOD_WAIT_ERRORS, TimeoutError) as e:
+        # A deadline expiry says nothing about validity. Treat it like a
+        # throttle: hand the record back as reusable rather than letting the
+        # caller copy the media again without one.
         logger.warning(
-            f"Canonical validation throttled for {file_unique_id}; preserving existing record: {e}",
+            f"Canonical validation could not finish for {file_unique_id}; "
+            f"reusing existing record unvalidated: {type(e).__name__}",
         )
-        return None, None, True
+        return existing, None, True
     except Exception as e:
         logger.warning(
             f"Falling back to BIN re-copy for {file_unique_id} after canonical validation failed: {e}",
@@ -299,8 +321,6 @@ async def _wait_for_other_worker_canonical_record(file_unique_id: str) -> dict[s
         reusable_record, _, throttled = await _get_reusable_canonical_record(file_unique_id)
         if reusable_record:
             return reusable_record
-        if throttled:
-            return None
 
         if not await db.is_file_ingest_claim_active(file_unique_id):
             break
@@ -308,6 +328,52 @@ async def _wait_for_other_worker_canonical_record(file_unique_id: str) -> dict[s
         await asyncio.sleep(_INGEST_CLAIM_POLL_SECONDS)
 
     return None
+
+
+async def _recover_ambiguous_write(
+    file_unique_id: str,
+    stored_message: Message | None,
+    previous_record: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any] | None, Message | None, bool] | None:
+    """Resolve a record write whose outcome is unknown; None when it cannot be.
+
+    A timed-out write may still have committed. Re-reading by unique id tells
+    "our copy is canonical" apart from "another worker won" without copying again.
+    """
+    try:
+        existing = await db.get_file_by_unique_id(file_unique_id)
+    except Exception as e:
+        logger.error(
+            f"Could not verify canonical write for {file_unique_id}: {e}", exc_info=True)
+        return None
+    if not existing:
+        return None
+    if stored_message is not None and existing.get("canonical_message_id") == stored_message.id:
+        # The write landed after all; the stored copy is the canonical message.
+        _remember(existing)
+        return existing, None, False
+    if (previous_record is not None
+            and existing.get("canonical_message_id") == previous_record.get("canonical_message_id")):
+        # The replacement did not commit: the stale record is still stored.
+        # Keep the new copy so the caller can serve it instead of the dead one.
+        return None
+    # Only authorize deleting our copy if the other record still resolves to
+    # this file; a dead canonical message must not displace a valid copy.
+    try:
+        still_valid = await _is_canonical_record_valid(existing, file_unique_id)
+    except Exception as e:
+        logger.error(
+            f"Could not validate the other canonical record for {file_unique_id}: {e}",
+            exc_info=True)
+        return None
+    if not still_valid:
+        logger.warning(f"Other canonical record for {file_unique_id} is stale; keeping our copy")
+        return None
+    schedule_touch_file_record(existing, reused=previous_record is not None)
+    # Only a conditional replacement (previous_record set) is a compare-and-
+    # swap. An ambiguous insert may have raced another worker when indexes are
+    # absent, so keep our uploaded copy and never authorize deleting it.
+    return existing, stored_message, previous_record is not None
 
 
 def _merge_replacement_record(
@@ -370,12 +436,14 @@ async def get_or_create_canonical_file(
 
             reusable_record, stale_record, throttled = await _get_reusable_canonical_record(file_unique_id)
             if throttled:
-                return None, None, False
+                # Validation could not complete; serve the record we have
+                # instead of copying the media without one.
+                return reusable_record, None, True
             if reusable_record:
                 schedule_touch_file_record(reusable_record, reused=True)
                 return reusable_record, None, True
 
-            claim_acquired = await db.acquire_file_ingest_claim(
+            claim_acquired, owner_token = await db.acquire_file_ingest_claim(
                 file_unique_id,
                 ttl_seconds=_INGEST_CLAIM_TTL_SECONDS
             )
@@ -385,11 +453,14 @@ async def get_or_create_canonical_file(
                     schedule_touch_file_record(reusable_record, reused=True)
                     return reusable_record, None, True
                 continue
+            # An acquired lease always carries a token; if one ever did not,
+            # an empty token would make release match nothing (TTL cleans up).
+            claim_token = owner_token or ""
 
             try:
                 reusable_record, stale_record, throttled = await _get_reusable_canonical_record(file_unique_id)
                 if throttled:
-                    return None, None, False
+                    return reusable_record, None, True
                 if reusable_record:
                     schedule_touch_file_record(reusable_record, reused=True)
                     return reusable_record, None, True
@@ -409,7 +480,17 @@ async def get_or_create_canonical_file(
                 try:
                     if stale_record:
                         record = _merge_replacement_record(stale_record, record)
-                        await db.replace_file_record(record)
+                        replaced = await db.replace_file_record(
+                            record,
+                            expected_canonical_message_id=stale_record.get("canonical_message_id"),
+                        )
+                        if not replaced:
+                            # Another worker committed a different record first.
+                            recovered = await _recover_ambiguous_write(
+                                file_unique_id, stored_message, stale_record)
+                            if recovered is not None:
+                                return recovered
+                            return None, stored_message, False
                     else:
                         await db.create_file_record(record)
                     _remember(record)
@@ -429,10 +510,18 @@ async def get_or_create_canonical_file(
                             )
                     raise
                 except Exception as e:
+                    if isinstance(e, PyMongoError) and e.timeout:
+                        # The write may have committed before the CSOT expiry.
+                        # If it did not, the stored copy stays orphaned rather
+                        # than risk deleting the real canonical message.
+                        recovered = await _recover_ambiguous_write(
+                            file_unique_id, stored_message, stale_record)
+                        if recovered is not None:
+                            return recovered
                     logger.error(f"Error creating canonical file for {file_unique_id}: {e}", exc_info=True)
                     return None, stored_message, False
             finally:
-                await db.release_file_ingest_claim(file_unique_id)
+                await db.release_file_ingest_claim(file_unique_id, claim_token)
 
         logger.error(f"Max ingest retries ({_MAX_INGEST_RETRIES}) exhausted for {file_unique_id}")
         return None, None, False

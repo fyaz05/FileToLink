@@ -1,12 +1,12 @@
 """HTTP downloads, Range streaming, and player pages."""
 
+import asyncio
 import gzip
 import hashlib
 import re
 import secrets
 import time
 from collections.abc import Awaitable, Callable, Mapping
-from contextlib import aclosing
 from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import quote, unquote
@@ -14,6 +14,7 @@ from urllib.parse import quote, unquote
 from aiohttp import web
 from bson.errors import BSONError
 from pymongo.errors import PyMongoError
+from pyrogram.errors import Flood, MessageIdInvalid
 from pyrogram.types import Message
 
 from Thunder import StartTime, __version__
@@ -25,7 +26,7 @@ from Thunder.utils.canonical_files import (
     get_file_by_hash,
 )
 from Thunder.utils.custom_dl import CHUNK_SIZE, ByteStreamer
-from Thunder.utils.flood_wait import FloodBudget
+from Thunder.utils.flood_wait import Deadline, FloodBudget, flood_wait_seconds
 from Thunder.utils.logger import logger
 from Thunder.utils.render_template import render_media_page, render_page
 from Thunder.utils.time_format import get_readable_time
@@ -36,6 +37,7 @@ routes = web.RouteTableDef()
 SECURE_HASH_LENGTH = 6
 MAX_CONCURRENT_PER_CLIENT = 8
 OVERLOAD_RETRY_AFTER_SECONDS = 2
+STREAM_CLOSE_TIMEOUT_SECONDS = 5
 RANGE_SPEC_REGEX = re.compile(r"^(?P<start>[0-9]*)-(?P<end>[0-9]*)$")
 PATTERN_HASH_FIRST = re.compile(
     rf"^([a-zA-Z0-9_-]{{{SECURE_HASH_LENGTH}}})(\d+)(?:/.*)?$")
@@ -272,6 +274,7 @@ async def _serve_media_response(
     media_ref: int | Message,
     unique_id: str,
     budget: FloodBudget | None = None,
+    deadline: Deadline | None = None,
 ):
     file_size = int(file_info.get('file_size', 0) or 0)
     if file_size <= 0:
@@ -329,18 +332,39 @@ async def _serve_media_response(
 
     bytes_sent = 0
     bytes_to_skip = start % CHUNK_SIZE
+    idle_timeout = float(Var.STREAM_IDLE_TIMEOUT)
 
     # Prepare only when the first payload bytes are ready so a throttled or
     # missing Telegram source still surfaces as 503/404 instead of an aborted 200.
-    async with aclosing(
-        streamer.stream_file(
-            media_ref,
-            offset=start,
-            limit=content_length,
-            budget=budget,
-        )
-    ) as stream:
-        async for chunk in stream:
+    stream = streamer.stream_file(
+        media_ref,
+        offset=start,
+        limit=content_length,
+        budget=budget,
+        max_flood_wait=idle_timeout,
+        deadline=deadline,
+    )
+    first_chunk = True
+    try:
+        iterator = stream.__aiter__()
+        while True:
+            # Only the source fetch may use the setup budget. Every client
+            # write gets the idle budget, so a slow reader cannot hold a slot
+            # for the whole setup deadline.
+            if first_chunk and deadline is not None:
+                fetch_wait = deadline.remaining()
+            else:
+                fetch_wait = idle_timeout
+            if fetch_wait <= 0:
+                raise TimeoutError("the setup deadline expired before the first chunk")
+
+            try:
+                async with asyncio.timeout(fetch_wait):
+                    chunk = await anext(iterator)
+                    first_chunk = False
+            except StopAsyncIteration:
+                break
+
             if bytes_to_skip > 0:
                 if len(chunk) <= bytes_to_skip:
                     bytes_to_skip -= len(chunk)
@@ -353,15 +377,22 @@ async def _serve_media_response(
                 chunk = chunk[:remaining]
 
             if chunk:
-                if not request.get(HEADERS_SENT_KEY):
-                    await response.prepare(request)
-                    # After prepare(), an HTTPException wedges the connection instead of aborting it.
-                    request[HEADERS_SENT_KEY] = True
-                await response.write(chunk)
+                async with asyncio.timeout(idle_timeout):
+                    if not request.get(HEADERS_SENT_KEY):
+                        await response.prepare(request)
+                        # After prepare(), an HTTPException wedges the connection instead of aborting it.
+                        request[HEADERS_SENT_KEY] = True
+                    await response.write(chunk)
                 bytes_sent += len(chunk)
 
             if bytes_sent >= content_length:
                 break
+    finally:
+        try:
+            await asyncio.wait_for(stream.aclose(), STREAM_CLOSE_TIMEOUT_SECONDS)
+        except Exception as e:
+            # Never mask the error that unwound the stream.
+            logger.error(f"Media stream close failed: {type(e).__name__}", exc_info=True)
 
     if bytes_sent < content_length:
         media_label = media_ref.id if isinstance(media_ref, Message) else media_ref
@@ -583,10 +614,19 @@ async def media_preview(request: web.Request):
         return response
 
     except (InvalidHash, FileNotFound) as e:
-        logger.debug(
-            f"Client error in preview: {type(e).__name__} - {e}",
-            exc_info=True)
+        logger.debug(f"Preview client error: {type(e).__name__} - {e}")
         raise web.HTTPNotFound(text="Resource not found", headers=CORS_HEADERS) from e
+    except MessageIdInvalid as e:
+        logger.debug("Preview message id is invalid")
+        raise web.HTTPNotFound(text="Resource not found", headers=CORS_HEADERS) from e
+    except Flood as e:
+        logger.warning(f"Preview throttled by Telegram; retry after {flood_wait_seconds(e)}s")
+        raise _unavailable(
+            "Telegram is throttling this request. Please retry shortly.",
+            flood_wait_seconds(e)) from e
+    except TimeoutError as e:
+        logger.warning("Preview timed out waiting for Telegram")
+        raise _unavailable("Telegram did not answer in time. Please retry shortly.") from e
     except Exception as e:
         error_id = secrets.token_hex(6)
         logger.error(f"Preview error {error_id}: {e}", exc_info=True)
@@ -597,13 +637,14 @@ async def media_preview(request: web.Request):
 async def _deliver_media(
     request: web.Request,
     label: str,
-    serve: Callable[[ByteStreamer], Awaitable[web.StreamResponse]],
+    serve: Callable[[ByteStreamer, Deadline], Awaitable[web.StreamResponse]],
 ) -> web.StreamResponse:
     client_id: int | None = None
+    deadline = Deadline(Var.OPERATION_SETUP_DEADLINE)
     try:
         client_id, streamer = select_optimal_client()
         work_loads[client_id] += 1
-        return await serve(streamer)
+        return await serve(streamer, deadline)
     except StreamThrottled as e:
         if request.get(HEADERS_SENT_KEY):
             logger.debug(f"{label} stream throttled after headers sent: {e}")
@@ -624,9 +665,18 @@ async def _deliver_media(
         raise web.HTTPNotFound(text="Resource not found", headers=CORS_HEADERS) from e
     except web.HTTPException as e:
         if request.get(HEADERS_SENT_KEY):
-            raise
+            # aiohttp appends an HTTPException body to the already-prepared
+            # response; a non-HTTP error aborts the connection instead.
+            logger.debug(f"{label} HTTP error after headers sent: {e}")
+            raise ConnectionResetError(f"{label} stream failed after headers were sent") from e
         logger.warning(f"HTTP exception in {label} stream: {e}")
         raise
+    except TimeoutError as e:
+        if request.get(HEADERS_SENT_KEY):
+            logger.debug(f"{label} stream timed out after headers sent: {e}")
+            raise
+        logger.warning(f"{label} stream timed out during setup: {e}")
+        raise _unavailable("Telegram did not prepare this file in time. Please retry shortly.") from e
     except Exception as e:
         if request.get(HEADERS_SENT_KEY):
             logger.debug(f"{label} stream failed after headers sent: {type(e).__name__} - {e}")
@@ -663,21 +713,29 @@ async def canonical_media_delivery(request: web.Request):
     return await _deliver_media(
         request,
         "canonical",
-        lambda streamer: _serve_media_response(
+        lambda streamer, deadline: _serve_media_response(
             request,
             file_info=file_record,
             streamer=streamer,
             media_ref=media_ref,
             unique_id=unique_id,
+            deadline=deadline,
         ),
     )
 
 
 @routes.get(r"/{path:.+}", allow_head=True)
 async def media_delivery(request: web.Request):
-    async def serve(streamer: ByteStreamer) -> web.StreamResponse:
+    async def serve(streamer: ByteStreamer, deadline: Deadline) -> web.StreamResponse:
         budget = FloodBudget()
-        target = await streamer.get_message(message_id, budget)
+        # resolve_peer() has no flood threshold of its own; the deadline is the
+        # only wall-clock bound when the peer is not cached yet. Pass the real
+        # remainder as the flood budget so an oversized wait keeps its value.
+        remaining = deadline.remaining()
+        if remaining <= 0:
+            raise TimeoutError("the setup deadline expired before the metadata fetch")
+        async with asyncio.timeout(remaining):
+            target = await streamer.get_message(message_id, budget, deadline=deadline)
         file_info = streamer.get_file_info_sync(target)
         unique_id = _resolve_unique_id(file_info)
 
@@ -690,6 +748,7 @@ async def media_delivery(request: web.Request):
             media_ref=target,
             unique_id=unique_id,
             budget=budget,
+            deadline=deadline,
         )
 
     try:

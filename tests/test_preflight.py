@@ -6,6 +6,7 @@ import pytest
 from pymongo import WriteConcern
 from pymongo.asynchronous.database import AsyncDatabase
 from pymongo.errors import OperationFailure, ServerSelectionTimeoutError
+from pyrogram import raw
 from pyrogram.enums import ChatMemberStatus
 from pyrogram.errors import (
     AccessTokenExpired,
@@ -54,6 +55,8 @@ class FakeClient:
         self._member_error = member_error
         self._chat_result = chat_result
         self.message_calls = []
+        self.sleep_thresholds = []
+        self._resolved_peer = None
 
     async def get_me(self):
         if self._me_error:
@@ -67,14 +70,17 @@ class FakeClient:
             raise self._member_result
         return self._member_result
 
-    async def get_messages(self, chat_id, message_ids=None):
-        self.message_calls.append((chat_id, message_ids))
-        # Match the real message_ids signature so misuse is not misreported as permissions.
-        if message_ids is None:
-            raise TypeError("message_ids is required")
+    async def resolve_peer(self, chat_id):
+        self._resolved_peer = chat_id
+        return raw.types.InputPeerChannel(channel_id=abs(chat_id), access_hash=1)
+
+    async def invoke(self, rpc, sleep_threshold=None):
+        self.message_calls.append((self._resolved_peer, [m.id for m in getattr(rpc, "id", [])]))
+        self.sleep_thresholds.append(sleep_threshold)
         if self._messages_error:
             raise self._messages_error
-        return None
+        return raw.types.messages.ChannelMessages(
+            pts=1, count=0, messages=[], chats=[], topics=[], users=[])
 
     async def get_users(self, user_id):
         return self._me
@@ -201,15 +207,10 @@ async def test_owner_status_is_accepted():
 
 
 async def test_a_bot_cannot_use_get_history_so_the_probe_reads_an_id():
-    from pyrogram.errors import BadRequest
-
-    class BotLike(FakeClient):
-        async def get_chat_history(self, *args, **kwargs):
-            raise BadRequest("Telegram says: [400 BOT_METHOD_INVALID]")
-
-    client = BotLike(member_result=chat_member(ChatMemberStatus.ADMINISTRATOR))
+    client = FakeClient(member_result=chat_member(ChatMemberStatus.ADMINISTRATOR))
     results = await preflight.check_storage_channel(client, CHANNEL, sample_message_id=123015)
-    assert client.message_calls == [(CHANNEL, 123015)]
+    assert client.message_calls == [(CHANNEL, [123015])]
+    assert client.sleep_thresholds == [0], "a raw invoke must surface flood waits"
     assert any(status == preflight.OK for status, _text in results)
 
 
@@ -472,9 +473,30 @@ async def test_unreachable_database_warns_because_it_may_be_a_blip():
     assert results[0][0] == preflight.WARN
 
 
-def test_check_timeout_outlasts_pymongo_server_selection():
-    """pymongo's 10 s timeout must fire first so its rich guidance is reachable."""
-    assert preflight.CHECK_TIMEOUT_SECONDS > 10
+def test_check_timeout_outlasts_the_database_csot_bound():
+    """The driver's classified timeout must fire first so its guidance is reachable."""
+    from Thunder.utils.timeouts import DB_OPERATION_TIMEOUT_SECONDS
+
+    assert preflight.CHECK_TIMEOUT_SECONDS > DB_OPERATION_TIMEOUT_SECONDS
+
+
+async def test_a_csot_timeout_is_a_transient_warning_not_a_login_failure():
+    from pymongo.errors import ExecutionTimeout, NetworkTimeout
+
+    for error in (ExecutionTimeout("ping timed out", 50), NetworkTimeout("read timed out")):
+        status, text = (await preflight.check_database(FakeDatabase(ping_error=error)))[0]
+        assert status == preflight.WARN, type(error).__name__
+        assert "did not answer in time" in text
+        assert "login" not in text.lower()
+        assert type(error).__name__ not in text
+
+
+def test_csot_timeouts_are_described_and_classified_as_transient():
+    from pymongo.errors import ExecutionTimeout, NetworkTimeout
+
+    for error in (ExecutionTimeout("ping timed out", 50), NetworkTimeout("read timed out")):
+        assert preflight._describe(error) == "the database did not answer in time"
+        assert preflight.is_transient(error)
 
 
 def test_asyncio_timeout_is_described_without_a_class_name():
