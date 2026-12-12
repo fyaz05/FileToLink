@@ -468,7 +468,9 @@ async def _maintain_ingest_claim(
         yield renew
     finally:
         stop.set()
-        task.cancel()
+        # Do not cancel an in-flight renewal: a cancelled PyMongo operation is a
+        # fatal interrupt for its connections. The loop exits after the current
+        # CSOT-bounded call, at most one timeout away.
         try:
             await task
         except asyncio.CancelledError:
