@@ -327,6 +327,17 @@ def test_database_uri_errors_are_aggregated_with_other_parse_errors():
     assert "DATABASE_URL is malformed" in text
 
 
+def test_unacknowledged_database_write_concern_is_rejected():
+    uri = "mongodb://localhost:27017/thunder_test?w=0"
+    problem = cv.mongo_uri_problem(uri)
+    assert problem is not None
+    assert "w=0" in problem
+    assert "acknowledged" in problem
+
+    text = problems({"DATABASE_URL": uri})
+    assert "DATABASE_URL uses unacknowledged write concern (w=0)" in text
+
+
 def test_an_unusable_force_channel_only_turns_the_feature_off():
     probe = (
         "import Thunder.vars as v;"

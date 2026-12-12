@@ -4,7 +4,7 @@ import asyncio
 import datetime
 import hashlib
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -421,6 +421,60 @@ async def file_ingest_lock(file_unique_id: str):
                 _upload_lock_counts[file_unique_id] = remaining
 
 
+@asynccontextmanager
+async def _maintain_ingest_claim(
+    file_unique_id: str,
+    owner_token: str,
+    ttl_seconds: int,
+) -> AsyncGenerator[Callable[[], Awaitable[bool]]]:
+    """Keep a live distributed claim fresh until the protected work finishes."""
+    stop = asyncio.Event()
+    lost = asyncio.Event()
+    renew_lock = asyncio.Lock()
+    interval = max(ttl_seconds / 3, 0.001)
+
+    async def renew() -> bool:
+        async with renew_lock:
+            if lost.is_set():
+                return False
+            try:
+                still_owned = await db.renew_file_ingest_claim(
+                    file_unique_id,
+                    owner_token,
+                    ttl_seconds=ttl_seconds,
+                )
+            except Exception as e:
+                logger.error(
+                    f"Error maintaining ingest claim for {file_unique_id}: {type(e).__name__}"
+                )
+                still_owned = False
+            if not still_owned:
+                lost.set()
+            return still_owned
+
+    async def renew_loop() -> None:
+        while True:
+            try:
+                stopped = await asyncio.wait_for(stop.wait(), timeout=interval)
+            except TimeoutError:
+                stopped = False
+            if stopped:
+                return
+            if not await renew():
+                return
+
+    task = asyncio.create_task(renew_loop(), name="ingest_claim_renewal")
+    try:
+        yield renew
+    finally:
+        stop.set()
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+
 async def get_or_create_canonical_file(
     source_message: Message,
     copy_media: Callable[[Message], Awaitable[Message | None]]
@@ -458,68 +512,92 @@ async def get_or_create_canonical_file(
             claim_token = owner_token or ""
 
             try:
-                reusable_record, stale_record, throttled = await _get_reusable_canonical_record(file_unique_id)
-                if throttled:
-                    return reusable_record, None, True
-                if reusable_record:
-                    schedule_touch_file_record(reusable_record, reused=True)
-                    return reusable_record, None, True
+                async with _maintain_ingest_claim(
+                    file_unique_id,
+                    claim_token,
+                    _INGEST_CLAIM_TTL_SECONDS,
+                ) as renew_claim:
+                    reusable_record, stale_record, throttled = await _get_reusable_canonical_record(file_unique_id)
+                    if throttled:
+                        return reusable_record, None, True
+                    if reusable_record:
+                        schedule_touch_file_record(reusable_record, reused=True)
+                        return reusable_record, None, True
 
-                stored_message = await copy_media(source_message)
-                if not stored_message:
-                    return None, None, False
+                    # Validation can take longer than the lease; renew before copying.
+                    if not await renew_claim():
+                        continue
 
-                record = build_file_record(
-                    stored_message,
-                    source_chat_id=source_message.chat.id if source_message.chat else None,
-                    source_message_id=source_message.id
-                )
-                if not record:
-                    return None, stored_message, False
+                    stored_message = await copy_media(source_message)
+                    claim_owned = await renew_claim()
+                    if not stored_message:
+                        if not claim_owned:
+                            reusable_record = await _wait_for_other_worker_canonical_record(file_unique_id)
+                            if reusable_record:
+                                schedule_touch_file_record(reusable_record, reused=True)
+                                return reusable_record, None, True
+                            continue
+                        return None, None, False
 
-                try:
-                    if stale_record:
-                        record = _merge_replacement_record(stale_record, record)
-                        replaced = await db.replace_file_record(
-                            record,
-                            expected_canonical_message_id=stale_record.get("canonical_message_id"),
-                        )
-                        if not replaced:
-                            # Another worker committed a different record first.
+                    # A stale owner must not publish a canonical record after takeover.
+                    if not claim_owned:
+                        reusable_record = await _wait_for_other_worker_canonical_record(file_unique_id)
+                        if reusable_record:
+                            schedule_touch_file_record(reusable_record, reused=True)
+                            return reusable_record, stored_message, True
+                        return None, stored_message, False
+
+                    record = build_file_record(
+                        stored_message,
+                        source_chat_id=source_message.chat.id if source_message.chat else None,
+                        source_message_id=source_message.id
+                    )
+                    if not record:
+                        return None, stored_message, False
+
+                    try:
+                        if stale_record:
+                            record = _merge_replacement_record(stale_record, record)
+                            replaced = await db.replace_file_record(
+                                record,
+                                expected_canonical_message_id=stale_record.get("canonical_message_id"),
+                            )
+                            if not replaced:
+                                # Another worker committed a different record first.
+                                recovered = await _recover_ambiguous_write(
+                                    file_unique_id, stored_message, stale_record)
+                                if recovered is not None:
+                                    return recovered
+                                return None, stored_message, False
+                        else:
+                            await db.create_file_record(record)
+                        _remember(record)
+                        return record, stored_message, False
+                    except DuplicateKeyError:
+                        reusable_record = await _wait_for_other_worker_canonical_record(file_unique_id)
+                        if reusable_record:
+                            schedule_touch_file_record(reusable_record, reused=True)
+                            return reusable_record, stored_message, True
+                        if stored_message:
+                            try:
+                                await stored_message.delete()
+                            except Exception as e:
+                                logger.warning(
+                                    f"Failed to delete stored message {stored_message.id} in BIN_CHANNEL: {e}",
+                                    exc_info=True,
+                                )
+                        raise
+                    except Exception as e:
+                        if isinstance(e, PyMongoError) and e.timeout:
+                            # The write may have committed before the CSOT expiry.
+                            # If it did not, the stored copy stays orphaned rather
+                            # than risk deleting the real canonical message.
                             recovered = await _recover_ambiguous_write(
                                 file_unique_id, stored_message, stale_record)
                             if recovered is not None:
                                 return recovered
-                            return None, stored_message, False
-                    else:
-                        await db.create_file_record(record)
-                    _remember(record)
-                    return record, stored_message, False
-                except DuplicateKeyError:
-                    reusable_record = await _wait_for_other_worker_canonical_record(file_unique_id)
-                    if reusable_record:
-                        schedule_touch_file_record(reusable_record, reused=True)
-                        return reusable_record, stored_message, True
-                    if stored_message:
-                        try:
-                            await stored_message.delete()
-                        except Exception as e:
-                            logger.warning(
-                                f"Failed to delete stored message {stored_message.id} in BIN_CHANNEL: {e}",
-                                exc_info=True,
-                            )
-                    raise
-                except Exception as e:
-                    if isinstance(e, PyMongoError) and e.timeout:
-                        # The write may have committed before the CSOT expiry.
-                        # If it did not, the stored copy stays orphaned rather
-                        # than risk deleting the real canonical message.
-                        recovered = await _recover_ambiguous_write(
-                            file_unique_id, stored_message, stale_record)
-                        if recovered is not None:
-                            return recovered
-                    logger.error(f"Error creating canonical file for {file_unique_id}: {e}", exc_info=True)
-                    return None, stored_message, False
+                        logger.error(f"Error creating canonical file for {file_unique_id}: {e}", exc_info=True)
+                        return None, stored_message, False
             finally:
                 await db.release_file_ingest_claim(file_unique_id, claim_token)
 

@@ -1,4 +1,6 @@
 """Mid-stream FloodWait/FloodPremiumWait resume and windowing behaviour of ByteStreamer."""
+import asyncio
+import logging
 from typing import cast
 
 import pytest
@@ -15,7 +17,7 @@ from pyrogram.file_id import FileId
 from pyrogram.types import Message
 
 from Thunder.server.exceptions import FileNotFound, StreamRetryable, StreamThrottled
-from Thunder.utils import flood_wait
+from Thunder.utils import custom_dl, flood_wait
 from Thunder.utils.custom_dl import ByteStreamer
 from Thunder.utils.flood_wait import FloodBudget
 
@@ -271,6 +273,35 @@ async def test_a_wait_over_the_idle_budget_is_refused_with_its_value(sleeps):
     assert sleeps == [], "a wait over the budget must not be slept"
 
 
+async def test_wzgram_internal_flood_waits_share_the_stream_budget(sleeps):
+    logger = logging.getLogger(custom_dl._GET_FILE_LOGGER)
+
+    class WzgramLikeClient(FloodingClient):
+        async def stream_media(self, target, offset=0, limit=0):
+            async def hidden_retry(wait, *, alternate_format=False):
+                if alternate_format:
+                    logger.warning("WZGram waiting for %s seconds before upload.GetFile", wait)
+                else:
+                    logger.warning(custom_dl._WZGRAM_FLOOD_WAIT_LOG, "test", wait)
+                await asyncio.sleep(wait)
+
+            await asyncio.create_task(hidden_retry(3))
+            await asyncio.create_task(hidden_retry(2, alternate_format=True))
+            yield b"chunk"
+
+    budget = FloodBudget(max_retries=3, max_seconds=4)
+    client = WzgramLikeClient(1)
+
+    with pytest.raises(StreamThrottled) as caught:
+        async for _ in streamer_for(client).stream_file(media(), budget=budget):
+            pass
+
+    assert caught.value.retry_after == 2
+    assert budget.retries == 1
+    assert budget.total_wait == 3
+    assert sleeps == [3], "the second hidden wait must be rejected before its sleep"
+
+
 async def test_the_setup_deadline_caps_a_flood_before_the_first_chunk(sleeps):
     client = FloodingClient(4, floods_after=[0], error_factory=lambda: FloodWait(value=30))
 
@@ -281,6 +312,27 @@ async def test_the_setup_deadline_caps_a_flood_before_the_first_chunk(sleeps):
 
     assert caught.value.retry_after == 30
     assert sleeps == [], "the wait must be refused, not slept past the deadline"
+
+
+async def test_deadline_exhausted_fetch_flood_is_retryable_with_the_wait_value(monkeypatch, sleeps):
+    async def flooded_fetch(*_args, **_kwargs):
+        raise FloodWait(value=7)
+
+    class DeadlineExpiredByWait:
+        def capped(self, max_wait):
+            return 7 if max_wait is None else min(7, max_wait)
+
+        def remaining(self):
+            return 0
+
+    monkeypatch.setattr(custom_dl, "fetch_message", flooded_fetch)
+    streamer = streamer_for(FloodingClient(1))
+
+    with pytest.raises(StreamThrottled) as caught:
+        await streamer.get_message(42, FloodBudget(), deadline=DeadlineExpiredByWait())
+
+    assert caught.value.retry_after == 7
+    assert sleeps == [7]
 
 
 async def test_cumulative_flood_wait_aborts_before_exceeding_budget(sleeps):

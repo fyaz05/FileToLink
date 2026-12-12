@@ -1166,6 +1166,7 @@ async def test_confirmed_stale_canonical_record_still_replaces_record(monkeypatc
     monkeypatch.setattr(canonical_files, "StreamBot", EmptyMessageClient())
     monkeypatch.setattr(canonical_files.db, "get_file_by_unique_id", fake_get_by_uid)
     monkeypatch.setattr(canonical_files.db, "acquire_file_ingest_claim", fake_claim)
+    _install_claim_renewal(monkeypatch, canonical_files)
     monkeypatch.setattr(canonical_files.db, "release_file_ingest_claim", fake_release)
     monkeypatch.setattr(canonical_files.db, "replace_file_record", fake_replace)
 
@@ -1271,6 +1272,7 @@ async def test_a_failed_stale_replacement_keeps_the_new_bin_copy(monkeypatch, ou
     monkeypatch.setattr(canonical_files, "StreamBot", EmptyMessageClient())
     monkeypatch.setattr(canonical_files.db, "get_file_by_unique_id", fake_get_by_uid)
     monkeypatch.setattr(canonical_files.db, "acquire_file_ingest_claim", fake_claim)
+    _install_claim_renewal(monkeypatch, canonical_files)
     monkeypatch.setattr(canonical_files.db, "release_file_ingest_claim", fake_release)
     monkeypatch.setattr(canonical_files.db, "replace_file_record", fake_replace)
     monkeypatch.setattr(canonical_files, "schedule_touch_file_record", fake_schedule)
@@ -1316,6 +1318,13 @@ def _clear_canonical_caches(canonical_files) -> None:
     canonical_files._cache_by_message_id.clear()
 
 
+def _install_claim_renewal(monkeypatch, canonical_files, *, result=True):
+    async def fake_renew(*_args, **_kwargs):
+        return result
+
+    monkeypatch.setattr(canonical_files.db, "renew_file_ingest_claim", fake_renew)
+
+
 def _ingest_source():
     from types import SimpleNamespace
 
@@ -1348,6 +1357,54 @@ def _ingest_stored(message_id: int):
         voice=None,
         video_note=None,
     )
+
+
+async def test_ingest_claim_is_renewed_during_a_long_copy(monkeypatch):
+    from Thunder.utils import canonical_files
+
+    renewals = []
+    created = []
+    released = []
+    stored = as_message(_ingest_stored(88))
+
+    async def fake_reusable(_uid):
+        return None, None, False
+
+    async def fake_claim(_uid, *, ttl_seconds):
+        return True, "token"
+
+    async def fake_renew(_uid, token, *, ttl_seconds):
+        renewals.append((token, ttl_seconds))
+        return True
+
+    async def fake_release(uid, token):
+        released.append((uid, token))
+
+    async def fake_copy(_msg):
+        await asyncio.sleep(0.75)
+        return stored
+
+    async def fake_create(record):
+        created.append(record)
+
+    _clear_canonical_caches(canonical_files)
+    monkeypatch.setattr(canonical_files, "_INGEST_CLAIM_TTL_SECONDS", 1)
+    monkeypatch.setattr(canonical_files, "_get_reusable_canonical_record", fake_reusable)
+    monkeypatch.setattr(canonical_files.db, "acquire_file_ingest_claim", fake_claim)
+    monkeypatch.setattr(canonical_files.db, "renew_file_ingest_claim", fake_renew)
+    monkeypatch.setattr(canonical_files.db, "release_file_ingest_claim", fake_release)
+    monkeypatch.setattr(canonical_files.db, "create_file_record", fake_create)
+
+    record, stored_message, reused = await canonical_files.get_or_create_canonical_file(
+        as_message(_ingest_source()), fake_copy)
+
+    assert record is not None
+    assert stored_message is stored
+    assert reused is False
+    assert len(renewals) >= 3, "the 1 s lease must be renewed while the 750 ms copy is active"
+    assert created == [record]
+    assert released == [("uid-1", "token")]
+    _clear_canonical_caches(canonical_files)
 
 
 async def test_ambiguous_canonical_write_keeps_the_committed_copy(monkeypatch):
@@ -1384,6 +1441,7 @@ async def test_ambiguous_canonical_write_keeps_the_committed_copy(monkeypatch):
     _clear_canonical_caches(canonical_files)
     monkeypatch.setattr(canonical_files.db, "get_file_by_unique_id", fake_get_by_uid)
     monkeypatch.setattr(canonical_files.db, "acquire_file_ingest_claim", fake_claim)
+    _install_claim_renewal(monkeypatch, canonical_files)
     monkeypatch.setattr(canonical_files.db, "release_file_ingest_claim", fake_release)
     monkeypatch.setattr(canonical_files.db, "create_file_record", fake_create)
     monkeypatch.setattr(canonical_files, "schedule_touch_file_record", fake_schedule)
@@ -1444,6 +1502,7 @@ async def test_ambiguous_canonical_write_yields_only_to_a_live_record(monkeypatc
     _clear_canonical_caches(canonical_files)
     monkeypatch.setattr(canonical_files.db, "get_file_by_unique_id", fake_get_by_uid)
     monkeypatch.setattr(canonical_files.db, "acquire_file_ingest_claim", fake_claim)
+    _install_claim_renewal(monkeypatch, canonical_files)
     monkeypatch.setattr(canonical_files.db, "release_file_ingest_claim", fake_release)
     monkeypatch.setattr(canonical_files.db, "create_file_record", fake_create)
     monkeypatch.setattr(canonical_files, "schedule_touch_file_record", fake_schedule)

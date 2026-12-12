@@ -143,6 +143,57 @@ async def test_writability_probe_shares_one_csot_budget():
     assert seen[1] <= seen[0]
 
 
+async def test_ingest_claim_renewal_is_owner_and_expiry_guarded():
+    from types import SimpleNamespace
+
+    now = database.datetime.datetime.now(database.datetime.UTC)
+    stored = {
+        "_id": "uid-1",
+        "owner_token": "owner",
+        "expires_at": now + database.datetime.timedelta(seconds=10),
+    }
+
+    class Locks:
+        async def update_one(self, query, update):
+            expiry_filter = query["expires_at"]["$gt"]
+            matches = (
+                stored.get("_id") == query.get("_id")
+                and stored.get("owner_token") == query.get("owner_token")
+                and stored.get("expires_at") > expiry_filter
+            )
+            if matches:
+                stored.update(update["$max"])
+            return SimpleNamespace(matched_count=int(matches))
+
+    instance = database.Database.__new__(database.Database)
+    instance.file_ingest_locks_col = cast(AsyncCollection, Locks())
+    original_expiry = stored["expires_at"]
+
+    assert await instance.renew_file_ingest_claim("uid-1", "owner", ttl_seconds=60)
+    assert stored["expires_at"] > original_expiry
+    assert not await instance.renew_file_ingest_claim("uid-1", "other", ttl_seconds=60)
+
+    stored["expires_at"] = database.datetime.datetime.now(database.datetime.UTC)
+    assert not await instance.renew_file_ingest_claim("uid-1", "owner", ttl_seconds=60)
+
+
+@pytest.mark.parametrize("acknowledged", [False, True])
+async def test_claim_insert_uses_the_write_acknowledgement(acknowledged):
+    from types import SimpleNamespace
+
+    class Locks:
+        async def insert_one(self, _document):
+            return SimpleNamespace(acknowledged=acknowledged)
+
+    instance = database.Database.__new__(database.Database)
+    instance.file_ingest_locks_col = cast(AsyncCollection, Locks())
+
+    acquired, owner_token = await instance.acquire_file_ingest_claim("uid-1")
+
+    assert acquired is acknowledged
+    assert (owner_token is not None) is acknowledged
+
+
 async def test_an_ambiguous_claim_insert_is_reconciled_by_its_owner_token():
     """A committed claim that times out must not block the file for the TTL."""
     stored = {}

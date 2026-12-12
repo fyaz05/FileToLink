@@ -38,6 +38,8 @@ class FakeStreamer:
         self.get_message_calls.append((message_id, budget))
         if self.mode == "throttled_fetch":
             raise StreamThrottled(240)
+        if self.mode == "flood_wait_fetch":
+            raise FloodWait(value=5)
         if self.mode == "fail_info":
             raise RuntimeError("metadata fetch failed")
         return self.message
@@ -233,6 +235,7 @@ async def test_malformed_range_is_rejected(server):
     ("mode", "expected_retry_after"),
     [
         ("throttled_fetch", "240"),
+        ("flood_wait_fetch", "5"),
         ("throttled_stream_start", "240"),
         ("stale_stream_start", "2"),
     ],

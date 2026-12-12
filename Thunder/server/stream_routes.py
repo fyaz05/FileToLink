@@ -26,7 +26,12 @@ from Thunder.utils.canonical_files import (
     get_file_by_hash,
 )
 from Thunder.utils.custom_dl import CHUNK_SIZE, ByteStreamer
-from Thunder.utils.flood_wait import Deadline, FloodBudget, flood_wait_seconds
+from Thunder.utils.flood_wait import (
+    FLOOD_WAIT_ERRORS,
+    Deadline,
+    FloodBudget,
+    flood_wait_seconds,
+)
 from Thunder.utils.logger import logger
 from Thunder.utils.render_template import render_media_page, render_page
 from Thunder.utils.time_format import get_readable_time
@@ -657,6 +662,14 @@ async def _deliver_media(
             raise
         logger.warning(f"Telegram stream unavailable in {label} stream: {e}")
         raise _retryable(e, "Telegram could not prepare this file; retry shortly.") from e
+    except FLOOD_WAIT_ERRORS as e:
+        if request.get(HEADERS_SENT_KEY):
+            logger.debug(f"{label} flood wait after headers sent: {type(e).__name__}")
+            raise
+        wait = flood_wait_seconds(e)
+        logger.warning(f"Telegram flood wait in {label} stream; retry after {wait}s")
+        raise _unavailable(
+            "Telegram is throttling this file; retry shortly.", wait) from e
     except (InvalidHash, FileNotFound) as e:
         if request.get(HEADERS_SENT_KEY):
             logger.debug(f"{label} stream raised {type(e).__name__} after headers sent: {e}")
