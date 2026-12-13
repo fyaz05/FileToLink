@@ -1,0 +1,7 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# Reviews run only on request: comment @coderabbitai review (incremental) or
+# @coderabbitai full review (from scratch) on a pull request.
+reviews:
+  auto_review:
+    enabled: false
+    auto_incremental_review: false

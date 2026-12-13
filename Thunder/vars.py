@@ -45,6 +45,10 @@ class Var:
 
     SLEEP_THRESHOLD: int = int_env("SLEEP_THRESHOLD", 600, minimum=0)
     WORKERS: int = int_env("WORKERS", 8, minimum=1)
+    # Bounds peer resolution, message fetch and the first media chunk.
+    OPERATION_SETUP_DEADLINE: int = int_env("OPERATION_SETUP_DEADLINE", 360, minimum=1)
+    # Aborts a stream that makes no progress; not a total-download cap.
+    STREAM_IDLE_TIMEOUT: int = int_env("STREAM_IDLE_TIMEOUT", 60, minimum=1)
 
     # A channel id is always negative; a positive value would resolve to a user
     # chat, and every upload would fail with a confusing copy error.

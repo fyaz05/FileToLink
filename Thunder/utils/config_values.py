@@ -294,11 +294,16 @@ def mongo_uri_problem(uri: str) -> str | None:
         # constructor, including SRV syntax validation without DNS lookups.
         from pymongo.uri_parser_shared import _validate_uri
 
-        _validate_uri(uri, validate=True, warn=False, normalize=False)
+        parsed = _validate_uri(uri, validate=True, warn=False, normalize=False)
     except Exception as exc:
         return (
             f"DATABASE_URL is malformed ({type(exc).__name__}); "
             "use a mongodb:// or mongodb+srv:// connection string"
+        )
+    if parsed["options"].get("w") == 0:
+        return (
+            "DATABASE_URL uses unacknowledged write concern (w=0); "
+            "this application requires acknowledged database writes"
         )
     return None
 

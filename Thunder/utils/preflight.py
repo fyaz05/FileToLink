@@ -10,6 +10,7 @@ from pymongo.errors import (
     ConfigurationError,
     ConnectionFailure,
     OperationFailure,
+    PyMongoError,
     ServerSelectionTimeoutError,
 )
 from pyrogram.enums import ChatMemberStatus
@@ -31,6 +32,7 @@ from pyrogram.errors import (
 )
 
 from Thunder.utils.config_values import FOOTER, HEADER
+from Thunder.utils.file_properties import fetch_message
 from Thunder.utils.flood_wait import flood_wait_seconds
 from Thunder.utils.logger import logger
 from Thunder.utils.messages import (
@@ -70,13 +72,17 @@ from Thunder.utils.messages import (
     MSG_PREFLIGHT_URL_NON_JSON,
     MSG_PREFLIGHT_URL_UNREACHABLE,
 )
+from Thunder.utils.timeouts import (
+    DB_SAMPLE_TIMEOUT_SECONDS,
+    db_timeout,
+)
 
 OK = "ok"
 WARN = "warn"
 FAIL = "fail"
 
-# Outlast pymongo's serverSelectionTimeoutMS (10000 ms) so its own rich
-# ServerSelectionTimeoutError is raised instead of our bare wait_for timeout.
+# Outlast the driver's CSOT bound so its classified timeout error is raised
+# instead of our bare wait_for timeout, with margin for driver cleanup.
 CHECK_TIMEOUT_SECONDS = 12
 
 Result = tuple[str, str]
@@ -180,6 +186,10 @@ def _describe(exc: BaseException, subject: str = "the database") -> str:
         # wait_for can still win the race if pymongo's own timeout is raised
         # later than ours; describe it the same way, not as a class name.
         return f"{subject} did not answer in time"
+    if isinstance(exc, PyMongoError) and getattr(exc, "timeout", False):
+        # CSOT expiry (ExecutionTimeout, NetworkTimeout) before the generic
+        # OperationFailure branch would misreport it as a login rejection.
+        return f"{subject} did not answer in time"
     if isinstance(exc, ConfigurationError):
         return f"the connection string is malformed ({type(exc).__name__})"
     if isinstance(exc, OperationFailure):
@@ -197,6 +207,8 @@ def _describe(exc: BaseException, subject: str = "the database") -> str:
 
 def is_transient(exc: BaseException) -> bool:
     """Whether a failed live check should warn instead of stopping startup."""
+    if isinstance(exc, PyMongoError) and getattr(exc, "timeout", False):
+        return True
     # asyncio.TimeoutError is TimeoutError, a subclass of OSError.
     return isinstance(exc, (Flood, AutoReconnect, ConnectionFailure, InternalServerError,
                             aiohttp.ClientError, OSError, ServerSelectionTimeoutError))
@@ -449,8 +461,9 @@ def token_bot_id(token: str) -> int | None:
 async def sample_message_id(database) -> int | None:
     """Return a stored message ID for the read probe, or None."""
     try:
-        record = await asyncio.wait_for(
-            database.files_col.find_one({}, sort=[("created_at", -1)]), timeout=5)
+        with db_timeout(DB_SAMPLE_TIMEOUT_SECONDS):
+            record = await asyncio.wait_for(
+                database.files_col.find_one({}, sort=[("created_at", -1)]), timeout=5)
     except Exception:
         return None
     if not record:
@@ -463,8 +476,8 @@ async def sample_message_id(database) -> int | None:
 
 
 async def _can_read_history(client, channel_id: int, message_id: int | None = None) -> None:
-    """Read one message; bots cannot use GetHistory."""
-    await client.get_messages(channel_id, message_id or 1)
+    """Read one message; bots cannot use GetHistory. The caller adds the timeout."""
+    await fetch_message(client, channel_id, message_id or 1)
 
 
 async def check_secondary_client(client, key: str, channel_id: int,
@@ -532,6 +545,8 @@ async def check_database(database) -> list[Result]:
     except ServerSelectionTimeoutError as e:
         return [(WARN, MSG_PREFLIGHT_DB_TIMEOUT.format(reason=_describe(e)))]
     except OperationFailure as e:
+        if getattr(e, "timeout", False):
+            return [(WARN, f"⚠ DATABASE_URL: {_describe(e)}.")]
         return [(FAIL, MSG_PREFLIGHT_DB_LOGIN_REJECTED.format(reason=_describe(e)))]
     except ConfigurationError as e:
         return [(FAIL, MSG_PREFLIGHT_DB_MALFORMED_URL.format(reason=_describe(e)))]
@@ -543,6 +558,8 @@ async def check_database(database) -> list[Result]:
     try:
         await _timed(database.verify_writable())
     except OperationFailure as e:
+        if getattr(e, "timeout", False):
+            return [(WARN, f"⚠ DATABASE_URL: the write could not be checked ({_describe(e)}).")]
         code = getattr(e, "code", None)
         if code == 13:
             return [(FAIL, MSG_PREFLIGHT_DB_READ_ONLY)]

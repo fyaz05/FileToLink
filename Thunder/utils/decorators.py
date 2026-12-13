@@ -7,9 +7,14 @@ refusal and returns falsy so the caller stops.
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from Thunder.utils.database import db
-from Thunder.utils.flood_wait import with_flood_retry
+from Thunder.utils.flood_wait import DEFAULT_MAX_FLOOD_WAIT_SECONDS, with_flood_retry
 from Thunder.utils.logger import logger
-from Thunder.utils.messages import MSG_DECORATOR_BANNED, MSG_ERROR_UNAUTHORIZED, MSG_TOKEN_INVALID
+from Thunder.utils.messages import (
+    MSG_DECORATOR_BANNED,
+    MSG_ERROR_GENERIC,
+    MSG_ERROR_UNAUTHORIZED,
+    MSG_TOKEN_INVALID,
+)
 from Thunder.utils.shortener import shorten
 from Thunder.utils.tokens import allowed, check, generate
 from Thunder.vars import Var
@@ -42,8 +47,15 @@ async def check_banned(client, message: Message):
             return False
         return True
     except Exception as e:
-        logger.error(f"Error in check_banned: {e}", exc_info=True)
-        return True
+        logger.error(f"Error in check_banned; refusing the request: {e}", exc_info=True)
+        try:
+            await with_flood_retry(
+                lambda: message.reply_text(MSG_ERROR_GENERIC, quote=True),
+                max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
+            )
+        except Exception as reply_error:
+            logger.error(f"Could not tell the user the ban check failed: {reply_error}", exc_info=True)
+        return False
 
 async def require_token(client, message: Message):
     try:

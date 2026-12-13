@@ -1,4 +1,6 @@
 """FloodWait policy: sleep the integer wait, retry once by default, re-raise after `attempts`."""
+from typing import cast
+
 import pytest
 from pyrogram.errors import FloodPremiumWait, FloodWait
 
@@ -186,6 +188,64 @@ async def test_with_flood_retry_also_sleeps_out_a_premium_wait(sleeps):
     assert await flood_wait.with_flood_retry(call) == "ok"
     assert calls == [1, 1]
     assert sleeps == [4]
+
+
+async def test_a_wait_over_the_budget_is_raised_instead_of_slept(sleeps):
+    calls = []
+
+    async def call():
+        calls.append(1)
+        raise FloodWait(value=3600)
+
+    with pytest.raises(FloodWait):
+        await flood_wait.with_flood_retry(call, max_wait=300)
+    assert calls == [1], "no retry after an unbounded wait"
+    assert sleeps == [], "a wait over the budget must never be slept"
+
+
+async def test_a_flood_that_consumes_the_deadline_keeps_its_value(sleeps):
+    """Regression: after sleeping, do not retry with an already-expired deadline."""
+    calls = []
+
+    async def call():
+        calls.append(1)
+        raise FloodWait(value=5)
+
+    class Expiring:
+        def __init__(self):
+            self.values = [20, 0]
+
+        def remaining(self):
+            return self.values.pop(0)
+
+        def capped(self, max_wait):
+            remaining = self.remaining()
+            return remaining if max_wait is None else min(max_wait, remaining)
+
+    deadline = cast(flood_wait.Deadline, Expiring())
+    with pytest.raises(FloodWait) as caught:
+        await flood_wait.with_flood_retry(call, deadline=deadline)
+    assert caught.value.value == 5
+    assert calls == [1], "the flood is re-raised instead of retried into a timeout"
+    assert sleeps == [5]
+
+
+async def test_a_deadline_counts_down():
+    deadline = flood_wait.Deadline(30)
+    assert 0 < deadline.remaining() <= 30
+
+
+async def test_a_wait_within_the_budget_is_slept(sleeps):
+    calls = []
+
+    async def call():
+        calls.append(1)
+        if len(calls) == 1:
+            raise FloodWait(value=5)
+        return "ok"
+
+    assert await flood_wait.with_flood_retry(call, max_wait=5) == "ok"
+    assert sleeps == [5]
 
 
 async def test_with_flood_retry_rejects_non_positive_attempts():

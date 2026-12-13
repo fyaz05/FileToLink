@@ -3,7 +3,8 @@ aiohttp>=3.14
 cloudscraper
 minijinja
 wzgram
-pymongo
+# AsyncMongoClient + CSOT; 4.20.1 carries the async cancellation fixes this app relies on.
+pymongo>=4.20.1
 psutil
 python-dotenv
 speedtest-cli

@@ -14,6 +14,7 @@ import pyrogram.errors
 
 from Thunder.utils.database import db
 from Thunder.utils.logger import logger
+from Thunder.utils.timeouts import DB_BULK_TIMEOUT_SECONDS, db_timeout
 from Thunder.vars import Var
 
 
@@ -149,7 +150,8 @@ async def list_allowed() -> list[dict[str, Any]]:
             {},
             {"user_id": 1, "authorized_by": 1, "authorized_at": 1}
         )
-        return await cursor.to_list(length=None)
+        with db_timeout(DB_BULK_TIMEOUT_SECONDS):
+            return await cursor.to_list(length=None)
     except Exception as e:
         logger.error(f"Error in list_allowed: {e}", exc_info=True)
         return []
@@ -161,7 +163,8 @@ async def list_tokens() -> list[dict[str, Any]]:
             {"expires_at": {"$gt": current_time}},
             {"user_id": 1, "expires_at": 1, "created_at": 1, "activated": 1}
         )
-        return await cursor.to_list(length=None)
+        with db_timeout(DB_BULK_TIMEOUT_SECONDS):
+            return await cursor.to_list(length=None)
     except Exception as e:
         logger.error(f"Error in list_tokens: {e}", exc_info=True)
         return []

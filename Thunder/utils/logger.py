@@ -7,11 +7,14 @@ import atexit
 import logging
 import os
 import queue
+import re
 import stat
 import sys
 import tempfile
+from functools import lru_cache
 from logging.handlers import QueueHandler, QueueListener, RotatingFileHandler
 from pathlib import Path
+from urllib.parse import unquote_plus
 
 from Thunder.utils.config_values import clean_env_str, load_config_env
 
@@ -30,7 +33,56 @@ logging.logProcesses = False
 
 log_queue = queue.Queue(maxsize=10000)
 
-formatter = logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
+
+@lru_cache(maxsize=4)
+def _database_secrets(uri: str) -> frozenset[str]:
+    """Credential fragments of one connection string."""
+    _scheme, separator, rest = uri.partition("://")
+    if not separator:
+        return frozenset()
+    # Isolate the authority first: "@" may legitimately appear in the path
+    # or query (for example ?appName=bot@prod). A raw "#" is kept because
+    # MongoDB passwords may contain it.
+    authority = rest.split("/", 1)[0].split("?", 1)[0]
+    userinfo, at, _host = authority.rpartition("@")
+    if not at or not userinfo:
+        return frozenset()
+    user, colon, password = userinfo.partition(":")
+    if not colon:
+        # A bare username is not a credential; redacting it would mangle
+        # ordinary words such as "admin" in every log line.
+        return frozenset()
+    secrets = {userinfo}
+    # Match PyMongo's own decoding (unquote_plus) so space-encoded passwords
+    # are covered in both raw and decoded form.
+    for candidate in (password, unquote_plus(password)):
+        if candidate:
+            secrets.add(candidate)
+    return frozenset(secrets)
+
+
+def redact_secrets(text: str) -> str:
+    """Hide configured database credentials, including inside tracebacks."""
+    secrets = _database_secrets(os.getenv("DATABASE_URL", "").strip())
+    for secret in sorted(secrets, key=len, reverse=True):
+        if len(secret) >= 4:
+            text = text.replace(secret, "***")
+        else:
+            # Short secrets must not mangle every word that contains them;
+            # redact them only as standalone tokens.
+            text = re.sub(
+                rf"(?<![0-9A-Za-z]){re.escape(secret)}(?![0-9A-Za-z])", "***", text)
+    return text
+
+
+class RedactingFormatter(logging.Formatter):
+    """Format first, so credentials are stripped from messages and tracebacks alike."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        return redact_secrets(super().format(record))
+
+
+formatter = RedactingFormatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 
 first_warning: str | None = None
 
