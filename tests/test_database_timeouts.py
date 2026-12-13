@@ -39,6 +39,25 @@ def test_database_client_carries_the_default_csot_timeout(monkeypatch):
     assert captured["timeoutMS"] == 1234
 
 
+async def test_database_client_keeps_an_explicit_uri_timeout(monkeypatch):
+    captured = {}
+
+    class FakeDatabaseHandle:
+        def __getattr__(self, name):
+            return object()
+
+    class FakeClient:
+        def __init__(self, uri, *args, **kwargs):
+            captured.update(kwargs)
+
+        def __getitem__(self, name):
+            return FakeDatabaseHandle()
+
+    monkeypatch.setattr(database, "AsyncMongoClient", FakeClient)
+    database.Database("mongodb://localhost:27017/test?timeoutMS=1000", "test")
+    assert "timeoutMS" not in captured
+
+
 async def test_sample_lookup_runs_under_its_own_budget():
     """The sample's 5 s wait_for must outlast the driver bound, not lose to it."""
     seen = []
@@ -237,6 +256,48 @@ async def test_an_ambiguous_claim_insert_is_reconciled_by_its_owner_token():
     stored["owner_token"] = token
     assert await instance.release_file_ingest_claim("uid-1", token) is True
     assert stored == {}
+
+
+async def test_renewal_round_trips_bson_millisecond_precision():
+    """A committed then timed-out renewal must not be marked lost due to BSON precision."""
+
+    from bson import BSON, codec_options
+
+    now = database.datetime.datetime.now(database.datetime.UTC)
+    stored = {"expires_at": now + database.datetime.timedelta(seconds=120)}
+
+    class Locks:
+        async def update_one(self, *_args, **_kwargs):
+            raise ExecutionTimeout("update timed out", 50)
+
+        async def find_one(self, query, projection=None):
+            encoded = BSON.encode({"value": stored["expires_at"]})
+            return {"expires_at": BSON(encoded).decode(
+                codec_options=codec_options.CodecOptions(tz_aware=True))["value"]}
+
+    instance = database.Database.__new__(database.Database)
+    instance.file_ingest_locks_col = cast(AsyncCollection, Locks())
+
+    assert await instance.renew_file_ingest_claim("uid-1", "owner", ttl_seconds=60)
+
+
+async def test_claim_recovery_read_uses_the_primary(monkeypatch):
+    from pymongo import ReadPreference
+
+    options = {}
+
+    class Collection:
+        def with_options(self, **kwargs):
+            options.update(kwargs)
+            return self
+
+        async def find_one(self, *_args, **_kwargs):
+            return None
+
+    instance = database.Database.__new__(database.Database)
+    instance.files_col = cast(AsyncCollection, Collection())
+    assert await instance.get_file_by_unique_id("uid-1", primary=True) is None
+    assert options == {"read_preference": ReadPreference.PRIMARY}
 
 
 def test_pymongo_has_the_csot_support_requirements_ask_for():

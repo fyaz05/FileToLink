@@ -1032,7 +1032,7 @@ async def test_throttled_canonical_validation_preserves_existing_record(monkeypa
         fake_copy,
     )
 
-    assert (record, stored_msg, reused) == (existing, None, True)
+    assert (record, stored_msg, reused) == (None, None, True)
     assert copied == []
     assert replaced == []
     assert canonical_files._cache_get(canonical_files._cache_by_hash, "0" * 20) == existing
@@ -1085,7 +1085,7 @@ async def test_a_canonical_validation_timeout_preserves_the_record(monkeypatch):
 
     record, stored_msg, reused = await canonical_files._get_reusable_canonical_record("uid-1")
 
-    assert (record, stored_msg, reused) == (existing, None, True)
+    assert (record, stored_msg, reused) == (None, None, True)
     assert copied == []
     assert canonical_files._cache_get(canonical_files._cache_by_hash, "0" * 20) == existing
     canonical_files._cache_by_unique_id.clear()
@@ -1357,6 +1357,49 @@ def _ingest_stored(message_id: int):
         voice=None,
         video_note=None,
     )
+
+
+async def test_a_lost_claim_with_a_failed_competing_lookup_keeps_the_copy(monkeypatch):
+    """A lookup failure must not cost an already-uploaded BIN copy."""
+    from Thunder.utils import canonical_files
+
+    stored = as_message(_ingest_stored(88))
+
+    async def fake_reusable(_uid):
+        return None, None, False
+
+    async def fake_claim(_uid, *, ttl_seconds):
+        return True, "token"
+
+    renewals = []
+
+    async def fake_renew(*_args, **_kwargs):
+        renewals.append(1)
+        return len(renewals) == 1
+
+    async def fake_copy(_msg):
+        return stored
+
+    async def broken_competing(_uid):
+        raise RuntimeError("lookup down")
+
+    async def fake_release(*_args):
+        return True
+
+    _clear_canonical_caches(canonical_files)
+    monkeypatch.setattr(canonical_files, "_get_reusable_canonical_record", fake_reusable)
+    monkeypatch.setattr(canonical_files.db, "acquire_file_ingest_claim", fake_claim)
+    monkeypatch.setattr(canonical_files.db, "renew_file_ingest_claim", fake_renew)
+    monkeypatch.setattr(canonical_files.db, "release_file_ingest_claim", fake_release)
+    monkeypatch.setattr(canonical_files, "_wait_for_other_worker_canonical_record", broken_competing)
+
+    record, stored_msg, reused = await canonical_files.get_or_create_canonical_file(
+        as_message(_ingest_source()), fake_copy)
+
+    assert record is None
+    assert stored_msg is stored
+    assert reused is False
+    _clear_canonical_caches(canonical_files)
 
 
 async def test_ingest_claim_is_renewed_during_a_long_copy(monkeypatch):

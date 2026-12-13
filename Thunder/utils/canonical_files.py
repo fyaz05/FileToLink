@@ -187,8 +187,13 @@ async def _flush_touch_items() -> None:
         try:
             await db.touch_file_record(public_hash, reused=reused)
         except asyncio.CancelledError:
-            # The write may not have been applied; keep the touch accounted for.
-            _pending_touches.setdefault(public_hash, (_record, reused))
+            # The write may not have been applied; keep the touch accounted for
+            # and merge the flags like schedule_touch_file_record does.
+            queued = _pending_touches.get(public_hash)
+            if queued is not None:
+                _pending_touches[public_hash] = (queued[0], queued[1] or reused)
+            else:
+                _pending_touches[public_hash] = (_record, reused)
             raise
         except Exception as e:
             logger.error(f"Failed to flush touch for {public_hash}: {e}", exc_info=True)
@@ -291,14 +296,13 @@ async def _get_reusable_canonical_record(
     try:
         is_valid = await _is_canonical_record_valid(existing, file_unique_id)
     except (*FLOOD_WAIT_ERRORS, TimeoutError) as e:
-        # A deadline expiry says nothing about validity. Treat it like a
-        # throttle: hand the record back as reusable rather than letting the
-        # caller copy the media again without one.
+        # Validation could not finish, so the BIN message is unconfirmed.
+        # Return a distinguishable "throttled" outcome; callers must not serve
+        # this record as a confirmed reuse or copy the media again.
         logger.warning(
-            f"Canonical validation could not finish for {file_unique_id}; "
-            f"reusing existing record unvalidated: {type(e).__name__}",
+            f"Canonical validation could not finish for {file_unique_id}: {type(e).__name__}",
         )
-        return existing, None, True
+        return None, None, True
     except Exception as e:
         logger.warning(
             f"Falling back to BIN re-copy for {file_unique_id} after canonical validation failed: {e}",
@@ -319,6 +323,8 @@ async def _wait_for_other_worker_canonical_record(file_unique_id: str) -> dict[s
 
     while loop.time() < deadline:
         reusable_record, _, throttled = await _get_reusable_canonical_record(file_unique_id)
+        if throttled:
+            return None
         if reusable_record:
             return reusable_record
 
@@ -328,6 +334,19 @@ async def _wait_for_other_worker_canonical_record(file_unique_id: str) -> dict[s
         await asyncio.sleep(_INGEST_CLAIM_POLL_SECONDS)
 
     return None
+
+
+async def _safe_competing_record(file_unique_id: str) -> dict[str, Any] | None:
+    """A failed competing-record lookup must not cost an already-uploaded copy."""
+    try:
+        return await _wait_for_other_worker_canonical_record(file_unique_id)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        logger.warning(
+            f"Could not look up a competing canonical record for {file_unique_id}: "
+            f"{type(e).__name__}")
+        return None
 
 
 async def _recover_ambiguous_write(
@@ -341,7 +360,7 @@ async def _recover_ambiguous_write(
     "our copy is canonical" apart from "another worker won" without copying again.
     """
     try:
-        existing = await db.get_file_by_unique_id(file_unique_id)
+        existing = await db.get_file_by_unique_id(file_unique_id, primary=True)
     except Exception as e:
         logger.error(
             f"Could not verify canonical write for {file_unique_id}: {e}", exc_info=True)
@@ -445,8 +464,7 @@ async def _maintain_ingest_claim(
                 )
             except Exception as e:
                 logger.error(
-                    f"Error maintaining ingest claim for {file_unique_id}: {type(e).__name__}"
-                )
+                    f"Error maintaining ingest claim for {file_unique_id}: {e}", exc_info=True)
                 still_owned = False
             if not still_owned:
                 lost.set()
@@ -469,12 +487,16 @@ async def _maintain_ingest_claim(
     finally:
         stop.set()
         # Do not cancel an in-flight renewal: a cancelled PyMongo operation is a
-        # fatal interrupt for its connections. The loop exits after the current
-        # CSOT-bounded call, at most one timeout away.
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
+        # fatal interrupt for its connections. Wait for the CSOT-bounded call
+        # to finish, then propagate any cancellation of this caller.
+        cancelled = False
+        while not task.done():
+            try:
+                await task
+            except asyncio.CancelledError:
+                cancelled = True
+        if cancelled:
+            raise asyncio.CancelledError
 
 
 async def get_or_create_canonical_file(
@@ -492,9 +514,8 @@ async def get_or_create_canonical_file(
 
             reusable_record, stale_record, throttled = await _get_reusable_canonical_record(file_unique_id)
             if throttled:
-                # Validation could not complete; serve the record we have
-                # instead of copying the media without one.
-                return reusable_record, None, True
+                # Unconfirmed record: callers must not serve it or copy again.
+                return None, None, True
             if reusable_record:
                 schedule_touch_file_record(reusable_record, reused=True)
                 return reusable_record, None, True
@@ -504,7 +525,7 @@ async def get_or_create_canonical_file(
                 ttl_seconds=_INGEST_CLAIM_TTL_SECONDS
             )
             if not claim_acquired:
-                reusable_record = await _wait_for_other_worker_canonical_record(file_unique_id)
+                reusable_record = await _safe_competing_record(file_unique_id)
                 if reusable_record:
                     schedule_touch_file_record(reusable_record, reused=True)
                     return reusable_record, None, True
@@ -521,7 +542,8 @@ async def get_or_create_canonical_file(
                 ) as renew_claim:
                     reusable_record, stale_record, throttled = await _get_reusable_canonical_record(file_unique_id)
                     if throttled:
-                        return reusable_record, None, True
+                        # Unconfirmed record: callers must not serve it or copy again.
+                        return None, None, True
                     if reusable_record:
                         schedule_touch_file_record(reusable_record, reused=True)
                         return reusable_record, None, True
@@ -534,7 +556,7 @@ async def get_or_create_canonical_file(
                     claim_owned = await renew_claim()
                     if not stored_message:
                         if not claim_owned:
-                            reusable_record = await _wait_for_other_worker_canonical_record(file_unique_id)
+                            reusable_record = await _safe_competing_record(file_unique_id)
                             if reusable_record:
                                 schedule_touch_file_record(reusable_record, reused=True)
                                 return reusable_record, None, True
@@ -543,7 +565,7 @@ async def get_or_create_canonical_file(
 
                     # A stale owner must not publish a canonical record after takeover.
                     if not claim_owned:
-                        reusable_record = await _wait_for_other_worker_canonical_record(file_unique_id)
+                        reusable_record = await _safe_competing_record(file_unique_id)
                         if reusable_record:
                             schedule_touch_file_record(reusable_record, reused=True)
                             return reusable_record, stored_message, True
@@ -576,7 +598,7 @@ async def get_or_create_canonical_file(
                         _remember(record)
                         return record, stored_message, False
                     except DuplicateKeyError:
-                        reusable_record = await _wait_for_other_worker_canonical_record(file_unique_id)
+                        reusable_record = await _safe_competing_record(file_unique_id)
                         if reusable_record:
                             schedule_touch_file_record(reusable_record, reused=True)
                             return reusable_record, stored_message, True

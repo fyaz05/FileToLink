@@ -287,13 +287,23 @@ async def channel_receive_handler(bot: Client, msg: Message):
         notification_msg = handler_kwargs.get('notification_msg')
 
         is_banned_statically = hasattr(Var, 'BANNED_CHANNELS') and chat_id in Var.BANNED_CHANNELS
-        is_banned_dynamically = await db.is_channel_banned(chat_id) is not None
-
-        if is_banned_statically or is_banned_dynamically:
+        if is_banned_statically:
             try:
                 await with_flood_retry(lambda: client.leave_chat(chat_id))
             except Exception as e:
-                logger.error(f"Error leaving banned channel {chat_id}: {e}")
+                logger.error(f"Error leaving banned channel {chat_id}: {e}", exc_info=True)
+            return
+
+        try:
+            is_banned_dynamically = await db.is_channel_banned(chat_id) is not None
+        except Exception as e:
+            logger.error(f"Ban lookup failed for channel {chat_id}: {e}", exc_info=True)
+            return
+        if is_banned_dynamically:
+            try:
+                await with_flood_retry(lambda: client.leave_chat(chat_id))
+            except Exception as e:
+                logger.error(f"Error leaving banned channel {chat_id}: {e}", exc_info=True)
             return
         if not await is_admin(client, chat_id):
             logger.debug(
@@ -304,6 +314,10 @@ async def channel_receive_handler(bot: Client, msg: Message):
         try:
             shortener_val = await get_shortener_status(client, message)
             canonical_record, stored_msg, reused_existing = await get_or_create_canonical_file(message, fwd_media)
+            if reused_existing and not canonical_record and not stored_msg:
+                # Validation was throttled: no confirmed copy to serve and no
+                # reason to create an unrecorded duplicate in BIN.
+                return
             if reused_existing and stored_msg:
                 await safe_delete_message(stored_msg)
                 stored_msg = None
@@ -406,6 +420,10 @@ async def process_single(
                 await safe_delete_message(status_msg)
             return None
         canonical_record, stored_msg, reused_existing = await get_or_create_canonical_file(file_msg, fwd_media)
+        if reused_existing and not canonical_record and not stored_msg:
+            # Validation was throttled: neither serve an unconfirmed record nor
+            # duplicate the upload in BIN.
+            return None
         if reused_existing and stored_msg:
             await safe_delete_message(stored_msg)
             stored_msg = None

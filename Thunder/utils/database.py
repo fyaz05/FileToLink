@@ -4,8 +4,9 @@ import asyncio
 import datetime
 import secrets
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
-from pymongo import AsyncMongoClient, WriteConcern
+from pymongo import AsyncMongoClient, ReadPreference, WriteConcern
 from pymongo.asynchronous.collection import AsyncCollection
 from pymongo.errors import ConfigurationError, DuplicateKeyError, InvalidURI, PyMongoError
 
@@ -25,9 +26,13 @@ _UNCONDITIONAL = object()
 
 class Database:
     def __init__(self, uri: str, database_name: str, *args, **kwargs):
-        # CSOT bounds each operation end to end. The legacy options below are
-        # connection settings only: while CSOT is active it supersedes them.
-        kwargs.setdefault("timeoutMS", int(DB_OPERATION_TIMEOUT_SECONDS * 1000))
+        # CSOT bounds each operation end to end, but an explicit URI timeout
+        # must win over our default.
+        uri_options = parse_qs(urlsplit(uri).query)
+        if not any(key.lower() == "timeoutms" for key in uri_options):
+            kwargs.setdefault("timeoutMS", int(DB_OPERATION_TIMEOUT_SECONDS * 1000))
+        # CSOT bounds network waits, so the legacy options below are connection
+        # settings only: while CSOT is active it supersedes them.
         kwargs.setdefault("serverSelectionTimeoutMS", 10000)
         kwargs.setdefault("connectTimeoutMS", 20000)
         try:
@@ -332,10 +337,16 @@ class Database:
             logger.error(f"Error in is_user_authorized for user {user_id}: {e}", exc_info=True)
             return False
 
-    async def get_file_by_unique_id(self, file_unique_id: str) -> dict[str, Any] | None:
+    async def get_file_by_unique_id(
+        self, file_unique_id: str, *, primary: bool = False
+    ) -> dict[str, Any] | None:
         # Errors propagate: a lookup failure must not read as "no record",
         # which would trigger a duplicate upload.
-        return await self.files_col.find_one({"file_unique_id": file_unique_id})
+        collection = (
+            self.files_col.with_options(read_preference=ReadPreference.PRIMARY)
+            if primary else self.files_col
+        )
+        return await collection.find_one({"file_unique_id": file_unique_id})
 
     async def get_file_by_hash(self, public_hash: str) -> dict[str, Any] | None:
         return await self.files_col.find_one({"public_hash": public_hash})
@@ -445,7 +456,7 @@ class Database:
             try:
                 claim = await self.file_ingest_locks_col.find_one({"_id": file_unique_id})
             except Exception as e:
-                logger.error(f"Error reconciling ingest claim for {file_unique_id}: {type(e).__name__}")
+                logger.error(f"Error reconciling ingest claim for {file_unique_id}: {e}", exc_info=True)
                 return False, None
             if claim and claim.get("owner_token") == owner_token:
                 return True, owner_token
@@ -479,12 +490,12 @@ class Database:
             except Exception as e:
                 if isinstance(e, PyMongoError) and e.timeout:
                     return await reconcile()
-                logger.error(f"Error updating ingest claim for {file_unique_id}: {type(e).__name__}")
+                logger.error(f"Error updating ingest claim for {file_unique_id}: {e}", exc_info=True)
                 raise
         except Exception as e:
             if isinstance(e, PyMongoError) and e.timeout:
                 return await reconcile()
-            logger.error(f"Error acquiring ingest claim for {file_unique_id}: {type(e).__name__}")
+            logger.error(f"Error acquiring ingest claim for {file_unique_id}: {e}", exc_info=True)
             raise
 
     async def renew_file_ingest_claim(
@@ -500,6 +511,9 @@ class Database:
 
         now = datetime.datetime.now(datetime.UTC)
         expires_at = now + datetime.timedelta(seconds=ttl_seconds)
+        # BSON stores milliseconds; match that precision when comparing a
+        # readback after an ambiguous write.
+        expires_at = expires_at.replace(microsecond=(expires_at.microsecond // 1000) * 1000)
         try:
             result = await self.file_ingest_locks_col.update_one(
                 {
@@ -520,7 +534,8 @@ class Database:
                 except Exception as reconcile_error:
                     logger.error(
                         f"Error reconciling ingest claim renewal for {file_unique_id}: "
-                        f"{type(reconcile_error).__name__}",
+                        f"{reconcile_error}",
+                        exc_info=True,
                     )
                     return False
                 current_expiry = claim.get("expires_at") if claim else None
@@ -528,12 +543,15 @@ class Database:
                     return False
                 if current_expiry.tzinfo is None:
                     current_expiry = current_expiry.replace(tzinfo=datetime.UTC)
+                current_expiry = current_expiry.replace(
+                    microsecond=(current_expiry.microsecond // 1000) * 1000)
                 return (
                     current_expiry >= expires_at
                     and current_expiry > datetime.datetime.now(datetime.UTC)
                 )
             logger.error(
-                f"Error renewing ingest claim for {file_unique_id}: {type(e).__name__}"
+                f"Error renewing ingest claim for {file_unique_id}: {e}",
+                exc_info=True,
             )
             return False
 
@@ -544,7 +562,7 @@ class Database:
                 {"_id": file_unique_id, "owner_token": owner_token})
             return True
         except Exception as e:
-            logger.error(f"Error releasing ingest claim for {file_unique_id}: {type(e).__name__}")
+            logger.error(f"Error releasing ingest claim for {file_unique_id}: {e}", exc_info=True)
             return False
 
     async def is_file_ingest_claim_active(self, file_unique_id: str) -> bool:
@@ -558,7 +576,7 @@ class Database:
             )
             return bool(claim)
         except Exception as e:
-            logger.error(f"Error checking ingest claim for {file_unique_id}: {type(e).__name__}")
+            logger.error(f"Error checking ingest claim for {file_unique_id}: {e}", exc_info=True)
             raise
 
     async def close(self):
