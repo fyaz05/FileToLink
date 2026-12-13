@@ -19,9 +19,13 @@ from Thunder.utils.timeouts import (
 def test_database_client_carries_the_default_csot_timeout(monkeypatch):
     captured = {}
 
+    class FakeCollection:
+        def with_options(self, **_kwargs):
+            return self
+
     class FakeDatabaseHandle:
         def __getattr__(self, name):
-            return object()
+            return FakeCollection()
 
     class FakeClient:
         def __init__(self, uri, *args, **kwargs):
@@ -42,9 +46,13 @@ def test_database_client_carries_the_default_csot_timeout(monkeypatch):
 async def test_database_client_keeps_an_explicit_uri_timeout(monkeypatch):
     captured = {}
 
+    class FakeCollection:
+        def with_options(self, **_kwargs):
+            return self
+
     class FakeDatabaseHandle:
         def __getattr__(self, name):
-            return object()
+            return FakeCollection()
 
     class FakeClient:
         def __init__(self, uri, *args, **kwargs):
@@ -143,10 +151,10 @@ async def test_writability_probe_shares_one_csot_budget():
         def with_options(self, **_kwargs):
             return self
 
-        async def replace_one(self, *_args, **_kwargs):
+        async def insert_one(self, *_args, **_kwargs):
             seen.append(_csot.remaining())
 
-        async def drop(self):
+        async def delete_one(self, *_args, **_kwargs):
             seen.append(_csot.remaining())
 
     class FakeDB:

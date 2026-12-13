@@ -52,7 +52,11 @@ class Database:
         self.authorized_users_col: AsyncCollection = self.db.authorized_users
         self.restart_message_col: AsyncCollection = self.db.restart_message
         self.files_col: AsyncCollection = self.db.files
-        self.file_ingest_locks_col: AsyncCollection = self.db.file_ingest_locks
+        # Claims need acknowledged writes for matched/deleted counts, even if
+        # DATABASE_URL sets an unacknowledged default.
+        self.file_ingest_locks_col: AsyncCollection = self.db.file_ingest_locks.with_options(
+            write_concern=WriteConcern(w=1)
+        )
 
     async def _deduplicate_users(self) -> None:
         pipeline = [
@@ -113,15 +117,21 @@ class Database:
         # outlast preflight's 12 s guard.
         with db_timeout():
             marker_id = f"preflight:{uuid.uuid4().hex}"
+            marker_written = False
             try:
                 await collection.insert_one({"_id": marker_id})
+                marker_written = True
             finally:
-                try:
-                    await collection.delete_one({"_id": marker_id})
-                except Exception as e:
-                    # Best-effort cleanup: a failed delete must not mask the
-                    # write result or turn a successful write into a report.
-                    logger.debug(f"Could not delete {PREFLIGHT_COLLECTION} marker: {e}")
+                # Only clean up a marker that may exist, and never let cleanup
+                # outlive the caller's timeout after a failed write.
+                if marker_written:
+                    try:
+                        await collection.delete_one({"_id": marker_id})
+                    except Exception as e:
+                        # Best-effort cleanup: a failed delete must not mask
+                        # the write result or turn success into a failure.
+                        logger.debug(
+                            f"Could not delete {PREFLIGHT_COLLECTION} marker: {type(e).__name__}")
 
     def new_user(self, user_id: int) -> dict:
         try:
