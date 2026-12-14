@@ -271,6 +271,8 @@ URL_SHORTENER_API_KEY=your_api_key
 URL_SHORTENER_SITE=shortener.example.com
 ```
 
+Cloudflare JavaScript challenges are not solved; such shorteners fall back to the original URL.
+
 ### Rate Limiting System
 
 Thunder uses a multi-tier rate limiting system:

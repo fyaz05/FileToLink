@@ -654,20 +654,21 @@ def test_cleanup_budget_scales_with_host(tmp_path, dyno, expected_budget):
     code = (
         "import Thunder.__main__ as entry; "
         "print(entry.CLEANUP_BUDGET_SECONDS, entry.REQUEST_DRAIN_SECONDS, "
-        "entry.WEB_SHUTDOWN_TIMEOUT, entry.THREAD_JOIN_TIMEOUT)"
+        "entry.WEB_SHUTDOWN_TIMEOUT, entry.SHUTDOWN_STEP_TIMEOUT)"
     )
     env = runtime_env(**({"DYNO": dyno} if dyno else {}))
     result = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=env,
                             capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr[-500:]
-    budget, drain, web, thread_join = (int(value) for value in result.stdout.split())
+    budget, drain, web, step_timeout = (int(value) for value in result.stdout.split())
     assert budget == expected_budget
-    assert thread_join == (2 if dyno else 30)
+    assert step_timeout == (1 if dyno else 30)
     assert 0 < drain < budget
     assert 0 < web < budget
     if dyno:
         assert drain < 25
         assert web < 25
+        assert budget + 2 * step_timeout < 30
     else:
         assert drain == 25
         assert web == 25
@@ -679,9 +680,16 @@ def test_cleanup_services_respects_global_deadline(tmp_path):
     code = r'''
 import asyncio, time
 import Thunder.__main__ as entry
+from Thunder.utils import shortener
 
 entry.CLEANUP_BUDGET_SECONDS = 4
 closed = []
+class GuardPlugin:
+    async def shorten(self, url, api_key):
+        raise AssertionError("begin_close_shortener should stop shorten calls")
+
+shortener._system.ready = True
+shortener._system.plugin = GuardPlugin()
 
 async def slow():
     await asyncio.sleep(30)
@@ -689,18 +697,21 @@ async def slow():
 async def close():
     closed.append("database")
 
-async def close_shortener():
-    pass
+async def slow_shortener():
+    closed.append("shortener_ran")
+    await asyncio.sleep(30)
 
 entry.rate_limiter.shutdown = slow
 entry.cleanup_clients = slow
 entry.db.close = close
-entry.close_shortener = close_shortener
+entry.close_shortener = slow_shortener
 entry.drain_background_touch_tasks = lambda: asyncio.sleep(0)
 
 async def run():
     started = time.monotonic()
     await entry._cleanup_services({"app_runner": None, "background_tasks": []})
+    # begin_close_shortener marks the module closed synchronously before the budgeted step.
+    assert await shortener.shorten("https://example.com/a") == "https://example.com/a"
     return time.monotonic() - started
 
 elapsed = entry.LOOP.run_until_complete(run())
@@ -719,42 +730,85 @@ print(f"CLOSED={','.join(closed)}")
     assert "CLOSED=database" in result.stdout, result.stdout
 
 
-def test_the_loop_joins_the_default_executor_before_closing(tmp_path):
+def test_close_loop_joins_default_executor(tmp_path):
     pytest.importorskip("pyrogram")
     pytest.importorskip("warpcrypto")
     code = r'''
-import asyncio
+import asyncio, threading, time
 import Thunder.__main__ as entry
-calls = []
-# A plain loop: uvloop's Loop is a cdef class without __dict__, so its
-# methods cannot be replaced on Linux.
-loop = asyncio.new_event_loop()
-real_close = loop.close
+from Thunder.utils.logger import listener
 
-async def fake_asyncgens():
-    calls.append("asyncgens")
+finished = threading.Event()
+release_hang = threading.Event()
 
-async def fake_executor(timeout=None):
-    calls.append(("executor", timeout))
+def quick_work():
+    time.sleep(0.05)
+    finished.set()
 
-def fake_close():
-    calls.append("close")
+async def run_quick():
+    entry.LOOP.run_in_executor(None, quick_work)
+    await asyncio.sleep(0)
 
-loop.shutdown_asyncgens = fake_asyncgens
-loop.shutdown_default_executor = fake_executor
-loop.close = fake_close
-entry._close_loop(loop)
-loop.close = real_close
-loop.close()
-print(calls)
-print(entry.THREAD_JOIN_TIMEOUT)
+entry.LOOP.run_until_complete(run_quick())
+entry._close_loop(entry.LOOP)
+assert finished.is_set(), "default executor work must finish before loop close"
+assert entry.LOOP.is_closed()
+
+# A stalled executor thread must not block loop close.
+bounded_loop = getattr(entry, "uvloop", asyncio).new_event_loop()
+entry.SHUTDOWN_STEP_TIMEOUT = 0.1
+
+def hung_work():
+    release_hang.wait(timeout=10)
+
+async def run_hung():
+    bounded_loop.run_in_executor(None, hung_work)
+    await asyncio.sleep(0)
+
+bounded_loop.run_until_complete(run_hung())
+started = time.monotonic()
+entry._close_loop(bounded_loop)
+elapsed = time.monotonic() - started
+release_hang.set()
+assert elapsed < 3, f"_close_loop blocked {elapsed:.2f}s"
+assert bounded_loop.is_closed()
+
+# A failing step must not skip loop.close().
+broken_loop = asyncio.new_event_loop()
+async def boom():
+    raise RuntimeError("asyncgen boom")
+broken_loop.shutdown_asyncgens = boom
+entry._close_loop(broken_loop)
+assert broken_loop.is_closed()
+
+# A stalled async generator must not block close.
+gen_holder = []
+async def hanging_gen():
+    try:
+        yield 1
+    finally:
+        await asyncio.Event().wait()
+
+async def run_gen():
+    gen = hanging_gen()
+    gen_holder.append(gen)
+    await gen.__anext__()
+
+gen_loop = asyncio.new_event_loop()
+gen_loop.run_until_complete(run_gen())
+started = time.monotonic()
+entry._close_loop(gen_loop)
+elapsed = time.monotonic() - started
+assert elapsed < 3, f"asyncgen shutdown blocked {elapsed:.2f}s"
+assert gen_loop.is_closed()
+
+listener.stop()
+print("LOOP_CLOSE_OK")
 '''
     result = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=runtime_env(),
                             capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr[-500:]
-    calls, timeout = result.stdout.splitlines()
-    assert calls == f"['asyncgens', ('executor', {timeout}), 'close']"
-    assert timeout == "30"  # DYNO is removed from the subprocess environment
+    assert "LOOP_CLOSE_OK" in result.stdout, result.stdout
 
 
 async def test_send_with_flood_retry_stops_after_three_attempts(monkeypatch):

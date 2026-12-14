@@ -4,7 +4,7 @@ from typing import cast
 
 import pytest
 from pymongo import WriteConcern
-from pymongo.asynchronous.database import AsyncDatabase
+from pymongo.asynchronous.collection import AsyncCollection
 from pymongo.errors import OperationFailure, ServerSelectionTimeoutError
 from pyrogram import raw
 from pyrogram.enums import ChatMemberStatus
@@ -436,14 +436,16 @@ async def test_database_ok():
 
 
 class PreflightCollection:
-    """In-memory _preflight collection that records marker lifecycles."""
+    """In-memory _preflight collection recording marker lifecycle."""
 
-    def __init__(self, *, on_insert=None, on_delete=None, delete_error=None):
-        self.write_concern = WriteConcern(w=0)
+    def __init__(
+        self, *, write_concern=None, insert_error=None, on_insert=None, on_delete=None, delete_error=None
+    ):
+        self.write_concern = write_concern or WriteConcern(w=0)
         self.docs: dict[str, object] = {}
         self.inserted: list[str] = []
         self.deleted: list[str] = []
-        self.dropped = False
+        self._insert_error = insert_error
         self._on_insert = on_insert
         self._on_delete = on_delete
         self._delete_error = delete_error
@@ -453,6 +455,8 @@ class PreflightCollection:
         return self
 
     async def insert_one(self, document):
+        if self._insert_error is not None:
+            raise self._insert_error
         self.docs[document["_id"]] = document
         self.inserted.append(document["_id"])
         if self._on_insert is not None:
@@ -468,28 +472,18 @@ class PreflightCollection:
         self.docs.pop(marker_id, None)
 
     async def drop(self):
-        self.dropped = True
         raise AssertionError("verify_writable must not drop the collection")
-
-
-class PreflightDB:
-    def __init__(self, collection):
-        self.collection = collection
-
-    def __getitem__(self, name):
-        assert name == "_preflight"
-        return self.collection
 
 
 def preflight_database(collection):
     from Thunder.utils.database import Database
 
     database = Database.__new__(Database)
-    database.db = cast(AsyncDatabase, PreflightDB(collection))
+    database.preflight_col = cast(AsyncCollection, collection)
     return database
 
 
-async def test_writability_probe_uses_acknowledged_write_concern_and_cleans_its_marker():
+async def test_writability_probe_acknowledges_and_cleans_marker():
     collection = PreflightCollection()
 
     await preflight_database(collection).verify_writable()
@@ -497,10 +491,19 @@ async def test_writability_probe_uses_acknowledged_write_concern_and_cleans_its_
     assert collection.write_concern.acknowledged
     assert collection.inserted == collection.deleted
     assert collection.docs == {}
-    assert not collection.dropped
 
 
-async def test_overlapping_writability_probes_keep_each_others_markers():
+async def test_writability_probe_preserves_majority_concern():
+    majority = WriteConcern(w="majority")
+    collection = PreflightCollection(write_concern=majority)
+
+    await preflight_database(collection).verify_writable()
+
+    assert collection.write_concern == majority
+    assert collection.inserted == collection.deleted
+
+
+async def test_overlapping_probes_keep_all_markers():
     collection = PreflightCollection()
     both_inserted = asyncio.Event()
     both_deleting = asyncio.Event()
@@ -534,7 +537,7 @@ async def test_overlapping_writability_probes_keep_each_others_markers():
     assert collection.docs == {}
 
 
-async def test_a_foreign_preflight_marker_survives():
+async def test_foreign_preflight_marker_survives():
     collection = PreflightCollection()
     collection.docs["preflight:other-instance"] = {"_id": "preflight:other-instance"}
 
@@ -543,20 +546,21 @@ async def test_a_foreign_preflight_marker_survives():
     assert set(collection.docs) == {"preflight:other-instance"}
 
 
-async def test_a_read_only_write_error_is_not_masked_by_cleanup():
+async def test_read_only_error_is_not_masked_by_cleanup():
     error = OperationFailure("not authorized", code=13)
-    collection = PreflightCollection(delete_error=OperationFailure("not authorized", code=13))
+    collection = PreflightCollection(
+        insert_error=error,
+        delete_error=OperationFailure("not authorized", code=13),
+    )
 
-    async def fail_insert(_document):
-        raise error
-
-    collection._on_insert = fail_insert
     with pytest.raises(OperationFailure) as raised:
         await preflight_database(collection).verify_writable()
     assert raised.value.code == 13
+    assert collection.deleted == []
+    assert collection.docs == {}
 
 
-async def test_a_cancelled_probe_does_not_start_cleanup():
+async def test_cancelled_probe_deletes_marker():
     collection = PreflightCollection()
 
     async def cancel_insert(_document):
@@ -566,13 +570,18 @@ async def test_a_cancelled_probe_does_not_start_cleanup():
     with pytest.raises(asyncio.CancelledError):
         await preflight_database(collection).verify_writable()
 
-    assert collection.deleted == []
+    assert collection.deleted == collection.inserted
+    assert collection.docs == {}
 
 
-async def test_a_delete_failure_after_a_successful_write_does_not_fail_the_probe():
+async def test_delete_failure_does_not_fail_probe():
     collection = PreflightCollection(delete_error=OperationFailure("network", code=89))
 
     await preflight_database(collection).verify_writable()
+
+    assert len(collection.inserted) == 1
+    assert collection.deleted == []
+    assert len(collection.docs) == 1  # best-effort cleanup leaves the marker
 
 
 async def test_unreachable_database_warns_because_it_may_be_a_blip():
