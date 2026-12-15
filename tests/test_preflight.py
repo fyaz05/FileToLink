@@ -483,7 +483,7 @@ def preflight_database(collection):
     return database
 
 
-async def test_writability_probe_acknowledges_and_cleans_marker():
+async def test_probe_acknowledges_and_cleans_marker():
     collection = PreflightCollection()
 
     await preflight_database(collection).verify_writable()
@@ -493,7 +493,7 @@ async def test_writability_probe_acknowledges_and_cleans_marker():
     assert collection.docs == {}
 
 
-async def test_writability_probe_preserves_majority_concern():
+async def test_probe_preserves_majority_concern():
     majority = WriteConcern(w="majority")
     collection = PreflightCollection(write_concern=majority)
 
@@ -581,7 +581,7 @@ async def test_delete_failure_does_not_fail_probe():
 
     assert len(collection.inserted) == 1
     assert collection.deleted == []
-    assert len(collection.docs) == 1  # best-effort cleanup leaves the marker
+    assert len(collection.docs) == 1
 
 
 async def test_unreachable_database_warns_because_it_may_be_a_blip():

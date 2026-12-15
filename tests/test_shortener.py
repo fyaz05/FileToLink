@@ -1,7 +1,4 @@
-"""URL shortener: provider selection, transport safety, and session ownership.
-
-Provider sessions are stubbed; failures must fall back to the original URL.
-"""
+"""URL shortener: selection, transport safety, session ownership, and fallback."""
 import asyncio
 import warnings
 from typing import Any, cast
@@ -324,7 +321,7 @@ class TestShortUrl:
         await close_task
         assert order == ["request", "close"]
 
-    async def test_cancelled_request_drains_for_next_calls_and_close(self):
+    async def test_cancelled_request_drains_before_close(self):
         entered = asyncio.Event()
 
         class SlowFirstSession(FakeSession):
@@ -351,7 +348,7 @@ class TestShortUrl:
         await asyncio.wait_for(system.aclose(), timeout=1)
         assert session.close_count == 1
 
-    async def test_failed_close_logs_and_clears_ownership(self, caplog):
+    async def test_failed_close_logs_and_clears_session(self, caplog):
         session = FakeSession(close_raises=RuntimeError("close failed"))
         system, _session = make_system(GenericShortenerPlugin, session=session)
 
@@ -502,7 +499,7 @@ class TestPlugins:
             assert kwargs["headers"][name] == value
 
     @pytest.mark.parametrize("status_code", [200, 201])
-    async def test_bitly_accepts_existing_and_created_bitlinks(self, status_code):
+    async def test_bitly_accepts_200_and_201(self, status_code):
         plugin = BitlyPlugin()
         plugin.session = FakeSession(FakeResponse(status_code=status_code, payload={"link": "https://bit.ly/new"}))
         assert await plugin.shorten(ORIGINAL, "k") == "https://bit.ly/new"
@@ -558,7 +555,7 @@ class TestPlugins:
         plugin.session = FakeSession(response)
         assert await plugin.shorten(ORIGINAL, "k") == ORIGINAL
 
-    async def test_ouo_uses_first_line_of_multiline_body(self):
+    async def test_ouo_uses_first_line(self):
         plugin = OuoIoPlugin()
         plugin.session = FakeSession(FakeResponse(text="https://ouo.io/x\nerror"))
         assert await plugin.shorten(ORIGINAL, "k") == "https://ouo.io/x"
@@ -579,7 +576,7 @@ class TestPlugins:
         (BitlyPlugin, 401),
         (GenericShortenerPlugin, 302),
     ])
-    async def test_http_errors_and_redirects_fall_back_and_warn(self, plugin_class, status_code, caplog):
+    async def test_http_errors_warn_and_fall_back(self, plugin_class, status_code, caplog):
         plugin = plugin_class()
         plugin.domain = "sh.example"
         plugin.session = FakeSession(FakeResponse(status_code=status_code))
@@ -587,7 +584,7 @@ class TestPlugins:
             assert await plugin.shorten(ORIGINAL, "k") == ORIGINAL
         assert f"HTTP {status_code}" in caplog.text
 
-    async def test_generic_accepts_scheme_prefixed_domain(self):
+    async def test_generic_accepts_scheme_domain(self):
         plugin = GenericShortenerPlugin()
         plugin.domain = "https://sh.example/base/"
         plugin.session = FakeSession(FakeResponse(payload={"shortenedUrl": "https://s.example/x"}))
@@ -610,7 +607,7 @@ class TestPlugins:
         assert await plugin.shorten(ORIGINAL, "k") == ORIGINAL
         assert plugin.session.calls == []
 
-    async def test_linkvertise_builds_https_domains_with_quoted_key(self, monkeypatch):
+    async def test_linkvertise_quotes_key(self, monkeypatch):
         expected = {"link-to.net", "up-to-down.net", "direct-link.net", "file-link.net"}
         seen = set()
         for index in range(4):
@@ -629,7 +626,7 @@ class TestPlugins:
             await plugin.shorten(ORIGINAL, "k")
         assert "challenge" in caplog.text.lower()
 
-    async def test_provider_failures_do_not_log_api_key(self, caplog):
+    async def test_provider_errors_hide_api_key(self, caplog):
         key = "secret-api-key"
         system, _session = make_system(
             GenericShortenerPlugin,

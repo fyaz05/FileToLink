@@ -3,7 +3,7 @@ import asyncio
 from typing import cast
 
 import pytest
-from pymongo import _csot
+from pymongo import ReadPreference, _csot
 from pymongo.asynchronous.collection import AsyncCollection
 from pymongo.errors import DuplicateKeyError, ExecutionTimeout
 
@@ -41,7 +41,7 @@ def install_fake_client(monkeypatch):
     return captured
 
 
-def test_database_client_carries_the_default_csot_timeout(monkeypatch):
+def test_database_client_sets_default_csot_timeout(monkeypatch):
     captured = install_fake_client(monkeypatch)
     database.Database("mongodb://localhost:27017", "test")
     assert captured["timeoutMS"] == int(DB_OPERATION_TIMEOUT_SECONDS * 1000)
@@ -51,15 +51,13 @@ def test_database_client_carries_the_default_csot_timeout(monkeypatch):
     assert captured["timeoutMS"] == 1234
 
 
-async def test_database_client_keeps_an_explicit_uri_timeout(monkeypatch):
+async def test_database_client_keeps_uri_timeout(monkeypatch):
     captured = install_fake_client(monkeypatch)
     database.Database("mongodb://localhost:27017/test?timeoutMS=1000", "test")
     assert "timeoutMS" not in captured
 
 
-def test_database_preserves_majority_concern_and_primary_claims():
-    from pymongo import ReadPreference
-
+def test_database_keeps_majority_and_primary_claims():
     db = database.Database(
         "mongodb://localhost:27017/test?w=majority&readPreference=secondaryPreferred",
         "test",
