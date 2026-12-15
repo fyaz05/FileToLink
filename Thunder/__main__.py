@@ -598,8 +598,14 @@ def _close_loop(loop: asyncio.AbstractEventLoop) -> None:
             ),
         ),
         (
+            # uvloop's timeout only bounds its final thread join, not the wait itself.
             "default executor shutdown",
-            lambda: loop.run_until_complete(shutdown_executor(SHUTDOWN_STEP_TIMEOUT)),
+            lambda: loop.run_until_complete(
+                asyncio.wait_for(
+                    shutdown_executor(SHUTDOWN_STEP_TIMEOUT),
+                    timeout=SHUTDOWN_STEP_TIMEOUT,
+                )
+            ),
         ),
         # uvloop#777: close() can still block on a stalled resolver; it is synchronous C code.
         ("event loop close", loop.close),
