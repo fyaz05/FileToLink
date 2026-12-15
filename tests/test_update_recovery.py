@@ -1,9 +1,7 @@
 """Regression tests for the update.py defects found in review."""
 import os
-import shutil
 import subprocess
 import sys
-from pathlib import Path
 
 import pytest
 
@@ -11,6 +9,7 @@ from update_helpers import (
     BASE_ENV,
     GIT_ENV,
     force_rmtree,
+    git_path_entries,
     load_update,
     make_deployment,
     make_source_deployment,
@@ -32,8 +31,8 @@ def test_source_only_deployment_bootstraps_and_keeps_generated_state():
         assert (app / "config.env").read_text(encoding="utf-8") == "KEEP_ME=1\n"
         assert (app / "Thunder" / "logs" / "bot.txt").read_text(encoding="utf-8").startswith("live log\n")
     finally:
-        shutil.rmtree(deploy_root, ignore_errors=True)
-        shutil.rmtree(upstream_root, ignore_errors=True)
+        force_rmtree(deploy_root)
+        force_rmtree(upstream_root)
 
 
 def test_empty_checkout_left_by_a_killed_bootstrap_is_repaired():
@@ -52,8 +51,8 @@ def test_empty_checkout_left_by_a_killed_bootstrap_is_repaired():
         assert (app / "UPSTREAM_MARKER.txt").is_file()
         assert (app / "config.env").read_text(encoding="utf-8") == "KEEP_ME=1\n"
     finally:
-        shutil.rmtree(deploy_root, ignore_errors=True)
-        shutil.rmtree(upstream_root, ignore_errors=True)
+        force_rmtree(deploy_root)
+        force_rmtree(upstream_root)
 
 
 def test_empty_checkout_without_a_bootstrap_marker_is_left_alone():
@@ -71,8 +70,8 @@ def test_empty_checkout_without_a_bootstrap_marker_is_left_alone():
         assert (app / ".git").is_dir(), "an unmarked checkout belongs to the user"
         assert (app / "update.py").read_bytes() == before
     finally:
-        shutil.rmtree(deploy_root, ignore_errors=True)
-        shutil.rmtree(upstream_root, ignore_errors=True)
+        force_rmtree(deploy_root)
+        force_rmtree(upstream_root)
 
 
 def test_bootstrap_failure_removes_the_partial_checkout(tmp_path, monkeypatch):
@@ -117,8 +116,8 @@ def test_bootstrap_validation_failure_restores_source_only_tree():
         assert (app / "config.env").read_text(encoding="utf-8") == "KEEP_ME=1\n"
         assert (app / "Thunder" / "logs" / "bot.txt").read_text(encoding="utf-8").startswith("live log\n")
     finally:
-        shutil.rmtree(deploy_root, ignore_errors=True)
-        shutil.rmtree(upstream_root, ignore_errors=True)
+        force_rmtree(deploy_root)
+        force_rmtree(upstream_root)
 
 
 def test_a_failed_update_restores_the_original_git_history():
@@ -228,11 +227,7 @@ def test_dependency_failure_rolls_back_and_blocks_startup(tmp_path):
         fakepip.mkdir()
         (fakepip / "pip.py").write_text("raise SystemExit(1)\n", encoding="utf-8")
 
-        git_bin = shutil.which("git")
-        path_parts = [str(fakebin)]
-        if git_bin:
-            path_parts.append(str(Path(git_bin).parent))
-        path_parts.append(os.defpath)
+        path_parts = [str(fakebin), *(str(entry) for entry in git_path_entries()), os.defpath]
 
         env = {
             **BASE_ENV,

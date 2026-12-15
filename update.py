@@ -620,18 +620,36 @@ def _stale_sessions() -> list[str]:
     wzgram migrates v6 and v7. The library is tried on a snapshot, so the original
     is untouched.
     """
+    session_dir, _ = clean_env_str(environ.get("SESSION_DIR"), ".")
+    if not path.isdir(session_dir):
+        return []
+    try:
+        entries = listdir(session_dir)
+    except OSError:
+        return []
+
+    sqlite_candidates: list[str] = []
+    for name in entries:
+        if not name.endswith(".session"):
+            continue
+        session_path = path.join(session_dir, name) if session_dir != "." else name
+        if not path.isfile(session_path):
+            continue
+        try:
+            with open(session_path, "rb") as handle:
+                if handle.read(15) == b"SQLite format 3":
+                    sqlite_candidates.append(session_path)
+        except Exception:
+            continue
+    if not sqlite_candidates:
+        return []
+
     try:
         import asyncio
 
         from pyrogram.storage import FileStorage
     except Exception:
         return []
-
-    session_dir, _ = clean_env_str(environ.get("SESSION_DIR"), ".")
-    if not path.isdir(session_dir):
-        return []
-
-    stale: list[str] = []
 
     def snapshot(source: str, destination: str) -> None:
         """Write a consistent copy of a SQLite database, WAL included.
@@ -673,19 +691,17 @@ def _stale_sessions() -> list[str]:
                 except Exception:
                     pass
 
-    for name in listdir(session_dir):
-        if not name.endswith(".session"):
-            continue
-        session_path = path.join(session_dir, name) if session_dir != "." else name
-        try:
-            with open(session_path, "rb") as handle:
-                if handle.read(15) != b"SQLite format 3":
-                    continue
-            if asyncio.run(unreadable(session_path)):
-                stale.append(session_path)
-        except Exception:
-            continue
-    return stale
+    async def collect_stale() -> list[str]:
+        stale: list[str] = []
+        for session_path in sqlite_candidates:
+            try:
+                if await unreadable(session_path):
+                    stale.append(session_path)
+            except Exception:
+                continue
+        return stale
+
+    return asyncio.run(collect_stale())
 
 
 def _acquire_lock() -> int | None:

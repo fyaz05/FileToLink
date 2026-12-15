@@ -676,10 +676,10 @@ Contributions welcome. To contribute:
 
 1. Fork the repository.
 2. Create a new feature branch (`git checkout -b feature/amazing-feature`).
-3. Make your change and run the suite, linter, and type checker (`ty` runs on Linux; Windows omits `uvloop`):
+3. Make your change and run the suite, linter, and type checker:
    ```bash
    pip install -r requirements-dev.txt
-   python -m pytest -q
+   python -m pytest -q -n auto
    python -m ruff check .
    python -m ty check
    ```

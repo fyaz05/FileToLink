@@ -13,9 +13,7 @@ from types import SimpleNamespace
 import pytest
 
 from Thunder.vars import Var
-from update_helpers import CONFIG_VARIABLES, load_update, stub_installers
-
-REPO = pathlib.Path(__file__).resolve().parent.parent
+from update_helpers import CONFIG_VARIABLES, REPO, load_update, require_bash, stub_installers
 
 
 def runtime_env(**overrides):
@@ -69,8 +67,8 @@ class TestDatabaseName:
 
         assert database_module.db.db.name == Var.DATABASE_NAME
 
-    def test_sanitizer_output_is_always_legal(self):
-        env = runtime_env()
+    def test_sanitizer_output_is_always_legal(self, tmp_path):
+        env = runtime_env(LOG_DIR=str(tmp_path / "logs"))
         code = r'''
 import importlib, os
 from pymongo.database_shared import _check_name
@@ -219,31 +217,34 @@ def test_sandbox_copies_exclude_generated_state_and_nothing_else():
             f"{name} no longer copies a sandbox using the shared patterns"
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="thunder.sh requires bash")
 def test_thunder_script_resolves_python_from_its_own_directory(tmp_path):
+    bash = require_bash()
     app_dir = tmp_path / "app"
     other_cwd = tmp_path / "elsewhere"
     app_dir.mkdir()
     other_cwd.mkdir()
     script = app_dir / "thunder.sh"
-    script.write_text((REPO / "thunder.sh").read_text(encoding="utf-8"), encoding="utf-8")
+    script.write_text((REPO / "thunder.sh").read_text(encoding="utf-8"),
+                      encoding="utf-8", newline="\n")
 
     call_log = tmp_path / "calls.txt"
     fake_python = app_dir / ".venv" / "bin" / "python"
     fake_python.parent.mkdir(parents=True)
+    pwd_flag = " -W" if os.name == "nt" else ""
     fake_python.write_text(
-        '#!/usr/bin/env bash\npwd > "$PWD_LOG"\nprintf \'%s\\n\' "$*" > "$CALL_LOG"\n',
+        f'#!/usr/bin/env bash\npwd{pwd_flag} > "$PWD_LOG"\nprintf \'%s\\n\' "$*" > "$CALL_LOG"\n',
         encoding="utf-8",
+        newline="\n",
     )
     fake_python.chmod(0o755)
     env = runtime_env(CALL_LOG=str(call_log), PWD_LOG=str(tmp_path / "pwd.txt"),
                       SELF_UPDATE_ENABLED="0")
 
-    result = subprocess.run(["bash", str(script), "--check"], cwd=other_cwd, env=env,
+    result = subprocess.run([bash, str(script), "--check"], cwd=other_cwd, env=env,
                             capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr[-400:]
     assert call_log.read_text(encoding="utf-8").strip() == "-m Thunder --check"
-    assert pathlib.Path((tmp_path / "pwd.txt").read_text(encoding="utf-8").strip()) == app_dir
+    assert pathlib.Path((tmp_path / "pwd.txt").read_text(encoding="utf-8").strip()).resolve() == app_dir.resolve()
 
 
 def test_logger_honors_runtime_log_dir(tmp_path):
@@ -256,6 +257,21 @@ def test_logger_honors_runtime_log_dir(tmp_path):
     assert result.returncode == 0, result.stderr[-500:]
     assert result.stdout.strip() == str(log_dir / "bot.txt")
     assert (log_dir / "bot.txt").is_file()
+
+
+def test_conftest_overrides_host_log_and_session_dirs(tmp_path):
+    host_logs = tmp_path / "host_logs"
+    host_sessions = tmp_path / "host_sessions"
+    env = runtime_env(LOG_DIR=str(host_logs), SESSION_DIR=str(host_sessions))
+    env = {key: value for key, value in env.items() if not key.startswith("PYTEST_")}
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+         "tests/test_runtime_safety.py::test_server_package_exports_routes_lazily"],
+        cwd=REPO, env=env, capture_output=True, text=True, timeout=120,
+    )
+    assert result.returncode == 0, (result.stdout + result.stderr)[-600:]
+    assert not host_logs.exists(), "host LOG_DIR leaked into the test suite"
+    assert not host_sessions.exists(), "host SESSION_DIR leaked into the test suite"
 
 
 def test_logger_honors_config_env_log_dir_and_stringio_stream(tmp_path):
@@ -396,7 +412,7 @@ def test_session_fallback_validates_parent_and_target_modes(tmp_path, monkeypatc
 
 def test_bot_honors_runtime_session_dir(tmp_path):
     session_dir = tmp_path / "sessions"
-    env = runtime_env(SESSION_DIR=str(session_dir))
+    env = runtime_env(SESSION_DIR=str(session_dir), LOG_DIR=str(tmp_path / "logs"))
     result = subprocess.run(
         [sys.executable, "-c", "from Thunder.bot import StreamBot; print(StreamBot.workdir)"],
         cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30,
@@ -407,7 +423,7 @@ def test_bot_honors_runtime_session_dir(tmp_path):
 
 
 def test_empty_session_dir_falls_back_to_current_directory(tmp_path):
-    env = runtime_env(SESSION_DIR="   ")
+    env = runtime_env(SESSION_DIR="   ", LOG_DIR=str(tmp_path / "logs"))
     result = subprocess.run(
         [sys.executable, "-c", "from Thunder.bot import SESSION_DIR; print(SESSION_DIR)"],
         cwd=tmp_path, env=env, capture_output=True, text=True, timeout=30,
@@ -416,23 +432,25 @@ def test_empty_session_dir_falls_back_to_current_directory(tmp_path):
     assert result.stdout.strip() == "."
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="docker-entrypoint.sh requires bash")
 def test_docker_entrypoint_forwards_zero_args_flags_and_replacement_commands(tmp_path):
+    bash = require_bash()
     wrapper = tmp_path / "docker-entrypoint.sh"
-    wrapper.write_text((REPO / "docker-entrypoint.sh").read_text(encoding="utf-8"), encoding="utf-8")
+    wrapper.write_text((REPO / "docker-entrypoint.sh").read_text(encoding="utf-8"),
+                       encoding="utf-8", newline="\n")
     calls = tmp_path / "thunder-calls.txt"
     thunder = tmp_path / "thunder.sh"
     thunder.write_text(
         '#!/usr/bin/env bash\nprintf \'%s|%s\\n\' "$(umask)" "$*" >> "$CALL_LOG"\n',
         encoding="utf-8",
+        newline="\n",
     )
     env = runtime_env(CALL_LOG=str(calls))
 
-    zero_args = subprocess.run(["bash", str(wrapper)], cwd=tmp_path, env=env,
+    zero_args = subprocess.run([bash, str(wrapper)], cwd=tmp_path, env=env,
                                capture_output=True, text=True, timeout=30)
-    flagged = subprocess.run(["bash", str(wrapper), "--check"], cwd=tmp_path, env=env,
+    flagged = subprocess.run([bash, str(wrapper), "--check"], cwd=tmp_path, env=env,
                              capture_output=True, text=True, timeout=30)
-    replacement = subprocess.run(["bash", str(wrapper), "printf", "replacement"], cwd=tmp_path,
+    replacement = subprocess.run([bash, str(wrapper), "printf", "replacement"], cwd=tmp_path,
                                  env=env, capture_output=True, text=True, timeout=30)
 
     assert zero_args.returncode == 0, zero_args.stderr[-500:]
@@ -442,7 +460,6 @@ def test_docker_entrypoint_forwards_zero_args_flags_and_replacement_commands(tmp
     assert replacement.stdout == "replacement"
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="thunder.sh requires bash")
 @pytest.mark.parametrize(("self_update", "has_checkout", "expect_update"), [
     (None, True, True),
     ("1", True, True),
@@ -456,13 +473,16 @@ def test_docker_entrypoint_forwards_zero_args_flags_and_replacement_commands(tmp
     (None, False, True),
 ])
 def test_startup_update_gate(tmp_path, self_update, has_checkout, expect_update):
+    bash = require_bash()
     script = tmp_path / "thunder.sh"
-    script.write_text((REPO / "thunder.sh").read_text(encoding="utf-8"), encoding="utf-8")
+    script.write_text((REPO / "thunder.sh").read_text(encoding="utf-8"),
+                      encoding="utf-8", newline="\n")
     python = tmp_path / ".venv" / "bin" / "python"
     python.parent.mkdir(parents=True)
     python.write_text(
         '#!/usr/bin/env bash\nprintf \'%s\\n\' "$*" >> "$CALL_LOG"\n',
         encoding="utf-8",
+        newline="\n",
     )
     python.chmod(0o755)
     if has_checkout:
@@ -476,7 +496,7 @@ def test_startup_update_gate(tmp_path, self_update, has_checkout, expect_update)
     else:
         env["SELF_UPDATE_ENABLED"] = self_update
 
-    result = subprocess.run(["bash", str(script), "--check"], cwd=tmp_path, env=env,
+    result = subprocess.run([bash, str(script), "--check"], cwd=tmp_path, env=env,
                             capture_output=True, text=True, timeout=30)
 
     assert result.returncode == 0, result.stderr[-500:]
@@ -484,10 +504,11 @@ def test_startup_update_gate(tmp_path, self_update, has_checkout, expect_update)
     assert call_log.read_text(encoding="utf-8").splitlines() == expected
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="thunder.sh requires bash")
 def test_dependency_failure_does_not_start_the_bot(tmp_path):
+    bash = require_bash()
     script = tmp_path / "thunder.sh"
-    script.write_text((REPO / "thunder.sh").read_text(encoding="utf-8"), encoding="utf-8")
+    script.write_text((REPO / "thunder.sh").read_text(encoding="utf-8"),
+                      encoding="utf-8", newline="\n")
     python = tmp_path / ".venv" / "bin" / "python"
     python.parent.mkdir(parents=True)
     python.write_text(
@@ -495,13 +516,14 @@ def test_dependency_failure_does_not_start_the_bot(tmp_path):
         'if [ "$1" = "update.py" ]; then exit 2; fi\n'
         'printf \'%s\\n\' "$*" >> "$CALL_LOG"\n',
         encoding="utf-8",
+        newline="\n",
     )
     python.chmod(0o755)
     (tmp_path / ".git").mkdir()
     call_log = tmp_path / "python-calls.txt"
     env = runtime_env(CALL_LOG=str(call_log), SELF_UPDATE_ENABLED="1")
 
-    result = subprocess.run(["bash", str(script)], cwd=tmp_path, env=env,
+    result = subprocess.run([bash, str(script)], cwd=tmp_path, env=env,
                             capture_output=True, text=True, timeout=30)
 
     assert result.returncode == 2
@@ -641,7 +663,8 @@ print("SIGTERM_OK")
 '''
     if not hasattr(__import__("signal"), "SIGTERM"):
         pytest.skip("SIGTERM unavailable on this platform")
-    result = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=runtime_env(DYNO="web.1"),
+    result = subprocess.run([sys.executable, "-c", code], cwd=tmp_path,
+                            env=runtime_env(DYNO="web.1", LOG_DIR=str(tmp_path / "logs")),
                             capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
     assert "SIGTERM_OK" in result.stdout
@@ -656,7 +679,7 @@ def test_cleanup_budget_scales_with_host(tmp_path, dyno, expected_budget):
         "print(entry.CLEANUP_BUDGET_SECONDS, entry.REQUEST_DRAIN_SECONDS, "
         "entry.WEB_SHUTDOWN_TIMEOUT, entry.SHUTDOWN_STEP_TIMEOUT)"
     )
-    env = runtime_env(**({"DYNO": dyno} if dyno else {}))
+    env = runtime_env(LOG_DIR=str(tmp_path / "logs"), **({"DYNO": dyno} if dyno else {}))
     result = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=env,
                             capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr[-500:]
@@ -725,7 +748,8 @@ entry.LOOP.close()
 print(f"ELAPSED={elapsed:.3f}")
 print(f"CLOSED={','.join(closed)}")
 '''
-    result = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=runtime_env(),
+    result = subprocess.run([sys.executable, "-c", code], cwd=tmp_path,
+                            env=runtime_env(LOG_DIR=str(tmp_path / "logs")),
                             capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr[-500:]
     elapsed = [line for line in result.stdout.splitlines() if line.startswith("ELAPSED=")]
@@ -777,7 +801,8 @@ listener.stop()
 entry.LOOP.close()
 print("SHORTENER_CLEANUP_OK")
 '''
-    result = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=runtime_env(),
+    result = subprocess.run([sys.executable, "-c", code], cwd=tmp_path,
+                            env=runtime_env(LOG_DIR=str(tmp_path / "logs")),
                             capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr[-500:]
     assert "SHORTENER_CLEANUP_OK" in result.stdout, result.stdout
@@ -812,7 +837,7 @@ assert finished.is_set(), "default executor work must finish before loop close"
 assert entry.LOOP.is_closed()
 
 # A stalled executor thread must not block loop close past one timeout.
-bounded_loop = getattr(entry, "uvloop", asyncio).new_event_loop()
+bounded_loop = (getattr(entry, "_LOOP_BACKEND", None) or asyncio).new_event_loop()
 bounded_executor = ThreadPoolExecutor(thread_name_prefix="test")
 bounded_loop.set_default_executor(bounded_executor)
 entry.SHUTDOWN_STEP_TIMEOUT = 0.3
@@ -859,7 +884,7 @@ async def run_gen():
     gen_holder.append(gen)
     await gen.__anext__()
 
-gen_loop = asyncio.new_event_loop()
+gen_loop = (getattr(entry, "_LOOP_BACKEND", None) or asyncio).new_event_loop()
 gen_loop.run_until_complete(run_gen())
 started = time.monotonic()
 entry._close_loop(gen_loop)
@@ -870,10 +895,94 @@ assert gen_loop.is_closed()
 listener.stop()
 print("LOOP_CLOSE_OK")
 '''
-    result = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=runtime_env(),
+    result = subprocess.run([sys.executable, "-c", code], cwd=tmp_path,
+                            env=runtime_env(LOG_DIR=str(tmp_path / "logs")),
                             capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr[-500:]
     assert "LOOP_CLOSE_OK" in result.stdout, result.stdout
+
+
+def test_loop_backend_selection_and_fallback(tmp_path):
+    pytest.importorskip("pyrogram")
+    pytest.importorskip("warpcrypto")
+    select_code = (
+        "import sys; import Thunder.__main__ as entry; "
+        "from Thunder.utils.logger import listener; "
+        "expected = 'winloop' if sys.platform == 'win32' "
+        "else ('uvloop' if sys.platform != 'cygwin' else None); "
+        "actual = entry._LOOP_BACKEND.__name__ if entry._LOOP_BACKEND is not None else None; "
+        "assert actual == expected, (actual, expected); "
+        "assert expected is None or type(entry.LOOP).__module__.startswith(expected), "
+        "(entry.LOOP, expected); "
+        "listener.stop(); entry._close_loop(entry.LOOP)"
+    )
+    selected = subprocess.run(
+        [sys.executable, "-c", select_code],
+        cwd=tmp_path,
+        env=runtime_env(LOG_DIR=str(tmp_path / "logs")),
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert selected.returncode == 0, selected.stderr[-500:]
+
+    stub = tmp_path / "broken_backends"
+    stub.mkdir()
+    for name in ("uvloop.py", "winloop.py"):
+        (stub / name).write_text(
+            "def new_event_loop():\n    raise OSError('loop init failed')\n",
+            encoding="utf-8",
+        )
+    fallback_code = (
+        "import asyncio; import Thunder.__main__ as entry; "
+        "from Thunder.utils.logger import listener; "
+        "assert entry._LOOP_BACKEND is None; "
+        "assert isinstance(entry.LOOP, asyncio.AbstractEventLoop); "
+        "assert asyncio.get_event_loop() is entry.LOOP; "
+        "listener.stop(); entry._close_loop(entry.LOOP)"
+    )
+    env = runtime_env(LOG_DIR=str(tmp_path / "logs2"))
+    env["PYTHONPATH"] = f"{stub}{os.pathsep}{REPO}"
+    fallback = subprocess.run(
+        [sys.executable, "-c", fallback_code],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert fallback.returncode == 0, fallback.stderr[-500:]
+
+    next_stub = tmp_path / "next_backend"
+    next_stub.mkdir()
+    (next_stub / "uvloop.py").write_text(
+        "def new_event_loop():\n    raise ImportError('lazy backend failure')\n",
+        encoding="utf-8",
+    )
+    (next_stub / "winloop.py").write_text(
+        "import asyncio\n\ndef new_event_loop():\n    return asyncio.new_event_loop()\n",
+        encoding="utf-8",
+    )
+    next_code = (
+        "import asyncio; import Thunder.__main__ as entry; "
+        "from Thunder.utils.logger import listener; "
+        "assert entry._LOOP_BACKEND is not None; "
+        "assert entry._LOOP_BACKEND.__name__ == 'winloop'; "
+        "assert isinstance(entry.LOOP, asyncio.AbstractEventLoop); "
+        "assert asyncio.get_event_loop() is entry.LOOP; "
+        "listener.stop(); entry._close_loop(entry.LOOP)"
+    )
+    env = runtime_env(LOG_DIR=str(tmp_path / "logs3"))
+    env["PYTHONPATH"] = f"{next_stub}{os.pathsep}{REPO}"
+    next_run = subprocess.run(
+        [sys.executable, "-c", next_code],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert next_run.returncode == 0, next_run.stderr[-500:]
 
 
 async def test_send_with_flood_retry_stops_after_three_attempts(monkeypatch):

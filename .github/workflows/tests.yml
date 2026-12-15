@@ -26,8 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Windows earns its place: the uvloop marker and update.py's chmod
-        # fallback never execute on Linux.
+        # Windows covers winloop and update.py's chmod fallback; Linux covers uvloop.
         os: [ubuntu-latest, windows-latest]
         # Must match .python-version and the Dockerfile's minor;
         # tests/test_ci_workflow.py asserts that.
@@ -45,14 +44,14 @@ jobs:
           pip install -r requirements-dev.txt
           pip check
       - name: Test
-        run: python -m pytest -q
+        run: python -m pytest -q -n auto
       - name: Lint
         run: python -m ruff check .
 
   typecheck:
     # Runs on the upstream repository, not in every fork.
     if: github.repository == 'fyaz05/FileToLink'
-    # Linux only: uvloop is excluded on Windows (and wzgram/warpcrypto may lack wheels), causing import-not-found.
+    # Linux only: ty checks python-platform = "all".
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

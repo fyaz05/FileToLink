@@ -12,11 +12,10 @@ invisible to an ordinary import check:
 Both need the loop to run: Dispatcher.add_handler only *schedules* registration,
 so counting handlers synchronously always reports the conversation handler alone.
 
-The check runs in a subprocess for the same reason Thunder starts the way it
-does: importing Thunder.__main__ installs the uvloop policy and sets a current
-event loop, and neither belongs in the test process. The subprocess also gets
-the production import order, where Thunder.__main__ comes before Thunder.bot so
-the dispatcher binds to the loop the app actually runs.
+The check runs in a subprocess because importing Thunder.__main__ creates and
+sets the event loop, which does not belong in the test process. It also gets
+the production import order: Thunder.__main__ before Thunder.bot, so the
+dispatcher binds to the loop the app runs.
 """
 import json
 import os
@@ -103,8 +102,13 @@ entry.LOOP.run_until_complete(main())
 '''
 
 
-def run_probe():
-    env = {**os.environ, **PLACEHOLDER_ENV}
+def run_probe(tmp_path: Path):
+    env = {
+        **os.environ,
+        **PLACEHOLDER_ENV,
+        "LOG_DIR": str(tmp_path / "logs"),
+        "SESSION_DIR": str(tmp_path / "sessions"),
+    }
     result = subprocess.run([sys.executable, "-c", PROBE], cwd=REPO, env=env,
                             capture_output=True, timeout=600,
                             encoding="utf-8", errors="replace")
@@ -116,11 +120,11 @@ def run_probe():
     return json.loads(line[len(MARKER):])
 
 
-def test_importing_the_plugins_registers_every_advertised_command():
+def test_importing_the_plugins_registers_every_advertised_command(tmp_path):
     expected_plugins = len(list(PLUGINS_DIR.glob("*.py")))
     assert expected_plugins, "no plugin files found, so this test proves nothing"
 
-    outcome = run_probe()
+    outcome = run_probe(tmp_path)
 
     assert outcome["imported"] == expected_plugins, (
         f"only {outcome['imported']} of {expected_plugins} plugins imported; a "

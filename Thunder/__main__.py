@@ -2,6 +2,7 @@
 
 import asyncio
 import glob
+import importlib
 import importlib.util
 import os
 import signal
@@ -19,13 +20,20 @@ VERBOSE = "--verbose" in sys.argv[1:] or CHECK_ONLY
 
 # wzgram binds a client to the loop at creation, and Thunder.bot creates one on
 # import, so the loop must exist first.
-try:
-    import uvloop
-    LOOP = uvloop.new_event_loop()
-except (ImportError, OSError, RuntimeError):
+_LOOP_BACKEND: Any = None
+LOOP: Any = None
+for _backend_name in ("uvloop", "winloop"):
+    try:
+        _backend = importlib.import_module(_backend_name)
+        LOOP = _backend.new_event_loop()
+    except (ImportError, OSError, RuntimeError):
+        continue
+    _LOOP_BACKEND = _backend
+    break
+if LOOP is None:
     LOOP = asyncio.new_event_loop()
 asyncio.set_event_loop(LOOP)
-# Own the default executor so shutdown does not rely on uvloop's helper thread.
+# Own the default executor so shutdown does not rely on the loop's helper thread.
 DEFAULT_EXECUTOR = ThreadPoolExecutor(thread_name_prefix="thunder")
 LOOP.set_default_executor(DEFAULT_EXECUTOR)
 

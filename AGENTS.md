@@ -70,11 +70,11 @@ Container runs use uid `10001` without a build toolchain; `.dockerignore` exclud
 pip install -r requirements-dev.txt
 python -m ruff check .
 python -m ty check
-python -m pytest -q
+python -m pytest -q -n auto
 ```
 
-- Run fast static checks first and iterate with targeted `pytest <file>` runs; save full `pytest -q` for pre-push (~3m on Windows due to subprocess/git tests vs ~30s on Linux).
-- All three gate CI (`ruff` + `pytest` on Linux/Windows; `ty` on Linux only since `requirements.txt` skips `uvloop` on Windows). Locally on Windows run `ty` via `--python .venv --exclude Thunder/__main__.py`.
+- Run fast static checks first and iterate with targeted `pytest <file>` runs; save full `pytest -q -n auto` for pre-push.
+- All three gate CI (`ruff` + `pytest` on Linux/Windows; `ty` on Linux with `python-platform = "all"`). Locally on Windows run `ty` via `--python .venv`.
 - No `uv.lock` by design; floating requirements plus the weekly CI schedule catch broken releases.
 - `tests/test_ci_workflow.py` enforces those gates (no suppressions, standalone configs, or extra `[tool.ty]` keys) and checks command/version parity across `.python-version`, `Dockerfile`, CI, and `pyproject.toml`.
 - Write behavioral tests (avoid mocking away the unit under test) and include a regression test for each bug fix that fails before it and passes after.

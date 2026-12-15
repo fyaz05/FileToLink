@@ -1,6 +1,11 @@
 """Shared fixtures for the Thunder test suite."""
+import atexit
 import os
+import shutil
 import sys
+import tempfile
+
+import pytest
 
 # Var validates required configuration at import time, so set placeholders
 # before any Thunder module is imported. Tests never reach the network.
@@ -11,16 +16,34 @@ os.environ.setdefault("BIN_CHANNEL", "-1001234567890")
 os.environ.setdefault("OWNER_ID", "123456")
 os.environ.setdefault("DATABASE_URL", "mongodb://localhost:27017/thunder_test")
 
+# Isolate logs and sessions from the repo and host config.
+_test_state_dir = tempfile.mkdtemp(prefix="thunder_test_state_")
+os.environ["LOG_DIR"] = os.path.join(_test_state_dir, "logs")
+os.environ["SESSION_DIR"] = os.path.join(_test_state_dir, "sessions")
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-import pytest
 
-from Thunder.bot import cleanup_registry, multi_clients, work_loads
+def _cleanup_test_state_dir() -> None:
+    logger_mod = sys.modules.get("Thunder.utils.logger")
+    if logger_mod is not None:
+        for target, action in ((logger_mod.listener, "stop"), (logger_mod.file_handler, "close")):
+            if target is not None:
+                try:
+                    getattr(target, action)()
+                except Exception:
+                    pass
+    shutil.rmtree(_test_state_dir, ignore_errors=True)
+
+
+atexit.register(_cleanup_test_state_dir)
 
 
 @pytest.fixture(autouse=True)
 def clean_workloads():
     """Every test starts and ends with an empty workload table."""
+    from Thunder.bot import cleanup_registry, multi_clients, work_loads
+
     work_loads.clear()
     multi_clients.clear()
     cleanup_registry.clear()

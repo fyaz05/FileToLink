@@ -1,4 +1,5 @@
 """Shared isolated repositories and subprocess fixtures for update.py tests."""
+import atexit
 import importlib.util
 import os
 import shutil
@@ -7,6 +8,8 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+
+import pytest
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -73,25 +76,75 @@ def stub_installers(monkeypatch, module, *, pip=True, uv=True):
     monkeypatch.setattr(module, "which", lambda name: "uv" if uv and name == "uv" else None)
 
 
-def bash_executable():
-    """A POSIX shell that can run thunder.sh."""
-    for candidate in (
-        r"C:\Program Files\Git\bin\bash.exe",
-        r"C:\Program Files (x86)\Git\bin\bash.exe",
-        shutil.which("bash"),
-    ):
-        if candidate and Path(candidate).is_file() and "system32" not in candidate.lower():
-            return candidate
-    return None
+def require_bash():
+    """Return a bash path for POSIX scripts, or skip."""
+    if os.name != "nt":
+        bash = shutil.which("bash")
+    else:
+        candidates: list[str | None] = [
+            r"C:\Program Files\Git\bin\bash.exe",
+            r"C:\Program Files (x86)\Git\bin\bash.exe",
+        ]
+        git = shutil.which("git")
+        if git:
+            bin_dir = Path(git).resolve().parent
+            for root in (bin_dir.parent, bin_dir.parent.parent):
+                candidates.append(str(root / "bin" / "bash.exe"))
+        candidates.append(shutil.which("bash"))
+        bad_parts = {"system32", "windowsapps", "wsl"}
+        bash = next(
+            (
+                c for c in candidates
+                if c and Path(c).is_file()
+                and not bad_parts & set(Path(c).as_posix().lower().split("/"))
+            ),
+            None,
+        )
+    if bash is None:
+        pytest.skip("bash is required")
+    return bash
+
+
+def git_path_entries():
+    """Directories needed to run git from an isolated PATH."""
+    git = shutil.which("git")
+    if not git:
+        return []
+    bin_dir = Path(git).resolve().parent
+    entries = [bin_dir]
+    if os.name == "nt":
+        for root in (bin_dir.parent, bin_dir.parent.parent):
+            usr_bin = root / "usr" / "bin"
+            if usr_bin.is_dir():
+                entries.append(usr_bin)
+                break
+        system_root = os.environ.get("SystemRoot") or os.environ.get("WINDIR")
+        if system_root:
+            entries.append(Path(system_root) / "System32")
+    return entries
 
 
 def force_rmtree(target):
-    """Remove a tree that may contain read-only files.
+    """Remove a tree or directory link, handling read-only files."""
+    target = Path(target)
+    if target.is_junction():
+        try:
+            os.rmdir(target)
+        except FileNotFoundError:
+            pass
+        return
+    if target.is_symlink():
+        target.unlink(missing_ok=True)
+        return
+    try:
+        resolved = target.resolve()
+        cwd = Path.cwd().resolve()
+    except OSError:
+        resolved = cwd = None
+    if resolved is not None and cwd is not None and (
+            cwd == resolved or resolved in cwd.parents):
+        os.chdir(resolved.parent)
 
-    A real git repository keeps its loose objects and pack files read-only, and
-    Windows refuses to delete those, so the tests need the same retry update.py
-    applies to itself.
-    """
     def on_error(func, path_, _exc):
         try:
             os.chmod(path_, os.stat(path_).st_mode | stat.S_IWRITE)
@@ -102,7 +155,7 @@ def force_rmtree(target):
         except OSError:
             pass
 
-    shutil.rmtree(target, onexc=on_error)
+    shutil.rmtree(resolved if resolved is not None else target, onexc=on_error)
 
 
 def run_update(cwd, upstream="", branch="main", timeout=400):
@@ -125,41 +178,114 @@ def run_update(cwd, upstream="", branch="main", timeout=400):
         )
 
 
+def _git_commit_all(target, message):
+    git = _git_in(target)
+    git("add", "-A")
+    git("commit", "-qm", message)
+
+
+def _git_init(target, *, remote=None):
+    git = _git_in(target)
+    git("init", "-q")
+    git("config", "user.email", "deploy@example.invalid")
+    git("config", "user.name", "Deploy")
+    _git_commit_all(target, "deployment state")
+    git("branch", "-M", "main")
+    if remote:
+        git("remote", "add", "origin", remote)
+
+
+def _template_dir(prefix):
+    root = Path(tempfile.mkdtemp(prefix=prefix))
+    atexit.register(force_rmtree, root)
+    return root
+
+
+_TEMPLATES = {}
+
+
+def _upstream_template(broken):
+    broken = bool(broken)
+    key = ("upstream", broken)
+    if key in _TEMPLATES:
+        return _TEMPLATES[key]
+    root = _template_dir("thunder_tpl_src_")
+    src, bare = root / "src", root / "up.git"
+    shutil.copytree(REPO, src, ignore=SKIP)
+    _git_init(src)
+    (src / "UPSTREAM_MARKER.txt").write_text("from upstream\n", encoding="utf-8")
+    if broken:
+        (src / "Thunder" / "broken_syntax.py").write_text("def oops(:\n    pass\n", encoding="utf-8")
+    _git_commit_all(src, "upstream update")
+    _git_in(root)("clone", "-q", "--bare", str(src), str(bare))
+    _TEMPLATES[key] = (src, bare)
+    return _TEMPLATES[key]
+
+
 def make_upstream(broken=False):
     """A real bare repository to update from.
 
     `broken=True` adds a file that fails bytecode compilation, so the update
     applies and then fails validation -- which is what exercises the rollback.
     """
+    tpl_src, tpl_bare = _upstream_template(broken)
     root = Path(tempfile.mkdtemp(prefix="thunder_src_"))
     src, bare = root / "src", root / "up.git"
-    shutil.copytree(REPO, src, ignore=SKIP)
-    for command in (
-        ["git", "init", "-q"],
-        ["git", "config", "user.email", "deploy@example.invalid"],
-        ["git", "config", "user.name", "Deploy"],
-        ["git", "add", "."],
-        ["git", "commit", "-qm", "deployment state"],
-        ["git", "branch", "-M", "main"],
-    ):
-        subprocess.run(command, cwd=src, env=GIT_ENV, check=True, capture_output=True, timeout=120)
-    (src / "UPSTREAM_MARKER.txt").write_text("from upstream\n", encoding="utf-8")
-    if broken:
-        (src / "Thunder" / "broken_syntax.py").write_text("def oops(:\n    pass\n", encoding="utf-8")
-    for command in (
-        ["git", "add", "."],
-        ["git", "commit", "-qm", "upstream update"],
-    ):
-        subprocess.run(command, cwd=src, env=GIT_ENV, check=True, capture_output=True, timeout=120)
-    subprocess.run(
-        ["git", "clone", "-q", "--bare", str(src), str(bare)],
-        cwd=root,
-        env=GIT_ENV,
-        check=True,
-        capture_output=True,
-        timeout=120,
-    )
+    shutil.copytree(tpl_src, src)
+    shutil.copytree(tpl_bare, bare)
     return root, bare
+
+
+def _app_template(key, tpl_prefix, *, logs=False, history=True, remote=None, canary=None):
+    if key in _TEMPLATES:
+        return _TEMPLATES[key]
+    root = _template_dir(tpl_prefix)
+    app = root / "app"
+    shutil.copytree(REPO, app, ignore=SKIP)
+    (app / "config.env").write_text("KEEP_ME=1\n", encoding="utf-8")
+    if logs:
+        (app / "Thunder" / "logs").mkdir(parents=True, exist_ok=True)
+        (app / "Thunder" / "logs" / "bot.txt").write_text("live log\n", encoding="utf-8")
+    if history:
+        _git_init(app, remote=remote)
+        if canary:
+            (app / ".git" / "CANARY").write_text(canary, encoding="utf-8")
+    _TEMPLATES[key] = app
+    return app
+
+
+def _copy_template(template, prefix):
+    root = Path(tempfile.mkdtemp(prefix=prefix))
+    app = root / "app"
+    shutil.copytree(template, app)
+    return root, app
+
+
+def make_sandbox():
+    """A copy of the project with a real git repository and a config.env to protect."""
+    tpl = _app_template(
+        ("sandbox",), "thunder_tpl_sandbox_",
+        canary="history that must survive\n",
+    )
+    return _copy_template(tpl, "thunder_upd_")
+
+
+def make_source_deployment():
+    """A source-only deployment: no .git, but generated local state to protect."""
+    tpl = _app_template(("deployment", False), "thunder_tpl_deploy_", logs=True, history=False)
+    return _copy_template(tpl, "thunder_source_")
+
+
+def make_deployment(history: bool = True):
+    """make_sandbox plus a log directory and a user remote."""
+    history = bool(history)
+    tpl = _app_template(
+        ("deployment", history), "thunder_tpl_deploy_",
+        logs=True, history=history,
+        remote="https://example.invalid/deploy.git" if history else None,
+        canary="private history that must survive\n" if history else None,
+    )
+    return _copy_template(tpl, "thunder_deploy_")
 
 
 def _git_in(target):
@@ -173,56 +299,3 @@ def _git_in(target):
             timeout=120,
         )
     return git
-
-
-def make_sandbox():
-    """A copy of the project with a real git repository and a config.env to protect."""
-    root = Path(tempfile.mkdtemp(prefix="thunder_upd_"))
-    target = root / "app"
-    shutil.copytree(REPO, target, ignore=SKIP)
-    force_rmtree(target / ".git")
-    (target / "config.env").write_text("KEEP_ME=1\n", encoding="utf-8")
-
-    git = _git_in(target)
-    git("init", "-q")
-    git("config", "user.email", "deploy@example.invalid")
-    git("config", "user.name", "Deploy")
-    git("add", "-A")
-    git("commit", "-qm", "deployment state")
-    git("branch", "-M", "main")
-    (target / ".git" / "CANARY").write_text("history that must survive\n", encoding="utf-8")
-    return root, target
-
-
-def make_source_deployment():
-    """A source-only deployment: no .git, but generated local state to protect."""
-    root = Path(tempfile.mkdtemp(prefix="thunder_source_"))
-    app = root / "app"
-    shutil.copytree(REPO, app, ignore=SKIP)
-    (app / "config.env").write_text("KEEP_ME=1\n", encoding="utf-8")
-    (app / "Thunder" / "logs").mkdir(parents=True, exist_ok=True)
-    (app / "Thunder" / "logs" / "bot.txt").write_text("live log\n", encoding="utf-8")
-    return root, app
-
-
-def make_deployment(history: bool = True):
-    """make_sandbox plus a log directory and a user remote."""
-    root = Path(tempfile.mkdtemp(prefix="thunder_deploy_"))
-    app = root / "app"
-    shutil.copytree(REPO, app, ignore=SKIP)
-    force_rmtree(app / ".git")
-    (app / "config.env").write_text("KEEP_ME=1\n", encoding="utf-8")
-    (app / "Thunder" / "logs").mkdir(parents=True, exist_ok=True)
-    (app / "Thunder" / "logs" / "bot.txt").write_text("live log\n", encoding="utf-8")
-
-    if history:
-        git = _git_in(app)
-        git("init", "-q")
-        git("config", "user.email", "deploy@example.invalid")
-        git("config", "user.name", "Deploy")
-        git("add", "-A")
-        git("commit", "-qm", "deployment state")
-        git("branch", "-M", "main")
-        git("remote", "add", "origin", "https://example.invalid/deploy.git")
-        (app / ".git" / "CANARY").write_text("private history that must survive\n", encoding="utf-8")
-    return root, app

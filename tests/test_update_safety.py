@@ -13,11 +13,12 @@ from update_helpers import (
     BASE_ENV,
     GIT_ENV,
     REPO,
-    bash_executable,
     force_rmtree,
+    git_path_entries,
     load_update,
     make_sandbox,
     make_upstream,
+    require_bash,
     run_update,
     stub_installers,
 )
@@ -25,16 +26,6 @@ from update_helpers import (
 SESSIONS_COLS = ("dc_id INTEGER PRIMARY KEY, api_id INTEGER, test_mode INTEGER, "
                  "auth_key BLOB, date INTEGER, user_id INTEGER, is_bot INTEGER")
 SESSIONS_COLS_V7 = SESSIONS_COLS + ", server_address TEXT, port INTEGER"
-
-
-@pytest.fixture(autouse=True)
-def clean_shared_markers(tmp_path):
-    markers = [tmp_path.parent / name for name in (".thunder-bootstrap", ".thunder-rebootstrap")]
-    for marker in markers:
-        marker.unlink(missing_ok=True)
-    yield
-    for marker in markers:
-        marker.unlink(missing_ok=True)
 
 
 def _write_session(path, version, columns=SESSIONS_COLS, update_state=True,
@@ -119,6 +110,7 @@ def test_an_uncheckpointed_session_is_not_reported_as_unreadable(tmp_path, monke
     monkeypatch.delenv("SESSION_DIR", raising=False)
     module = load_update()
 
+    _write_session(tmp_path / "control.session", 4)
     connection = sqlite3.connect(str(tmp_path / "unclean.session"))
     connection.execute("PRAGMA journal_mode=WAL")
     connection.execute(f"CREATE TABLE sessions ({SESSIONS_COLS_V7})")
@@ -141,12 +133,46 @@ def test_an_uncheckpointed_session_is_not_reported_as_unreadable(tmp_path, monke
 
         found = module._stale_sessions()
 
+        assert any("control.session" in entry for entry in found), (
+            "known-unreadable control.session was not reported"
+        )
         assert not any("unclean.session" in entry for entry in found), (
             "a session readable through its WAL was reported as unreadable; the "
             "snapshot must include committed WAL content, not just the main file"
         )
     finally:
         connection.close()
+
+
+def test_stale_sessions_ignores_non_files(tmp_path):
+    (tmp_path / "dir.session").mkdir()
+    (tmp_path / "notes.session").write_text("not sqlite", encoding="utf-8")
+    code = (
+        "import sys; sys.path.insert(0, 'tests'); "
+        "from update_helpers import load_update; "
+        "module = load_update(); "
+        "assert module._stale_sessions() == []; "
+        "assert 'pyrogram' not in sys.modules"
+    )
+    env = {**BASE_ENV, "SESSION_DIR": str(tmp_path), "LOG_DIR": str(tmp_path / "logs")}
+    result = subprocess.run(
+        [sys.executable, "-c", code], cwd=REPO, env=env,
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr[-500:]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="chmod does not block listdir on Windows")
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root bypasses chmod 0o000")
+def test_stale_sessions_unreadable_dir(tmp_path, monkeypatch):
+    locked = tmp_path / "locked"
+    locked.mkdir()
+    os.chmod(locked, 0o000)
+    try:
+        monkeypatch.setenv("SESSION_DIR", str(locked))
+        assert load_update()._stale_sessions() == []
+    finally:
+        os.chmod(locked, 0o700)
 
 
 def test_process_environment_wins_over_updater_config(tmp_path, monkeypatch):
@@ -182,7 +208,9 @@ def test_importing_update_has_no_recovery_side_effects(tmp_path, monkeypatch):
 
 
 def test_no_checkout_requests_bootstrap_without_probing_git(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
+    app = tmp_path / "app"
+    app.mkdir()
+    monkeypatch.chdir(app)
     module = load_update()
     monkeypatch.delenv("SELF_UPDATE_ENABLED", raising=False)
     monkeypatch.delenv("DYNO", raising=False)
@@ -251,7 +279,9 @@ def test_validation_timeout_is_a_failed_validation(tmp_path, monkeypatch):
 
 
 def test_bootstrap_timeout_does_not_log_upstream_credentials(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
+    app = tmp_path / "app"
+    app.mkdir()
+    monkeypatch.chdir(app)
     module = load_update()
     messages = []
     monkeypatch.setattr(module.logger, "error", messages.append)
@@ -308,6 +338,23 @@ def test_lock_contention_is_busy(tmp_path, monkeypatch):
         module._acquire_lock()
 
 
+def test_windows_lock_contention_is_busy(tmp_path, monkeypatch):
+    if os.name != "nt":
+        pytest.skip("Windows msvcrt locking path")
+    root = tmp_path / "app"
+    root.mkdir()
+    monkeypatch.chdir(root)
+    module = load_update()
+
+    lock_fd = module._acquire_lock()
+    assert lock_fd is not None
+    try:
+        with pytest.raises(module.UpdateBusyError):
+            module._acquire_lock()
+    finally:
+        module._release_lock(lock_fd)
+
+
 def test_bootstrap_marker_cleared_when_checkout_is_absent(tmp_path, monkeypatch):
     root = tmp_path / "app"
     root.mkdir()
@@ -330,9 +377,11 @@ def test_bootstrap_marker_cleared_when_checkout_is_absent(tmp_path, monkeypatch)
 
 
 def test_remote_probe_timeout_is_reported(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
+    app = tmp_path / "app"
+    app.mkdir()
+    monkeypatch.chdir(app)
     module = load_update()
-    (tmp_path / ".git").mkdir()
+    (app / ".git").mkdir()
     monkeypatch.delenv("SELF_UPDATE_ENABLED", raising=False)
     monkeypatch.delenv("DYNO", raising=False)
     messages = []
@@ -362,7 +411,9 @@ def test_remote_probe_timeout_is_reported(tmp_path, monkeypatch):
     ("DYNO", "web.1"),
 ])
 def test_container_update_explains_redeploy(tmp_path, monkeypatch, name, value):
-    monkeypatch.chdir(tmp_path)
+    app = tmp_path / "app"
+    app.mkdir()
+    monkeypatch.chdir(app)
     module = load_update()
     monkeypatch.delenv("SELF_UPDATE_ENABLED", raising=False)
     monkeypatch.delenv("DYNO", raising=False)
@@ -375,11 +426,13 @@ def test_container_update_explains_redeploy(tmp_path, monkeypatch, name, value):
 
 
 def test_self_update_enabled_strips_outer_whitespace_and_quotes(tmp_path, monkeypatch):
-    monkeypatch.chdir(tmp_path)
+    app = tmp_path / "app"
+    app.mkdir()
+    monkeypatch.chdir(app)
     module = load_update()
     monkeypatch.delenv("DYNO", raising=False)
     # A checkout must not override a quoted "false": no git or installer call is safe here.
-    (tmp_path / ".git").mkdir()
+    (app / ".git").mkdir()
     monkeypatch.setenv("SELF_UPDATE_ENABLED", ' "false" ')
 
     def reject_command(*args, **kwargs):
@@ -392,10 +445,12 @@ def test_self_update_enabled_strips_outer_whitespace_and_quotes(tmp_path, monkey
 
 def test_self_update_enabled_accepts_a_quoted_true(tmp_path, monkeypatch):
     """The same quote normalization must still enable updates when asked to."""
-    monkeypatch.chdir(tmp_path)
+    app = tmp_path / "app"
+    app.mkdir()
+    monkeypatch.chdir(app)
     module = load_update()
     monkeypatch.delenv("DYNO", raising=False)
-    (tmp_path / ".git").mkdir()
+    (app / ".git").mkdir()
     monkeypatch.setenv("SELF_UPDATE_ENABLED", ' "true" ')
 
     class OK:
@@ -583,11 +638,13 @@ def test_no_installer_exits_one_and_thunder_starts_the_bot(tmp_path):
             "    return None if name == 'pip' else _find_spec(name, package)\n"
             "importlib.util.find_spec = _no_pip\n",
             encoding="utf-8")
-        git_bin = shutil.which("git")
-        assert git_bin, "git is required to reach the upstream"
         if os.name == "nt":
-            isolated_path = os.pathsep.join([str(Path(git_bin).parent), os.defpath])
+            entries = git_path_entries()
+            assert entries, "git is required to reach the upstream"
+            isolated_path = os.pathsep.join(str(entry) for entry in entries)
         else:
+            git_bin = shutil.which("git")
+            assert git_bin, "git is required to reach the upstream"
             git_only = tmp_path / "git_bin"
             git_only.mkdir()
             (git_only / "git").symlink_to(git_bin)
@@ -612,9 +669,7 @@ def test_no_installer_exits_one_and_thunder_starts_the_bot(tmp_path):
         force_rmtree(root)
         force_rmtree(upstream_root)
 
-    bash = bash_executable()
-    if bash is None:
-        pytest.skip("bash is required to run thunder.sh")
+    bash = require_bash()
     launch = tmp_path / "launch"
     launch.mkdir()
     shutil.copyfile(REPO / "thunder.sh", launch / "thunder.sh")
@@ -649,9 +704,11 @@ def test_no_installer_exits_one_and_thunder_starts_the_bot(tmp_path):
 
 
 def test_main_returns_unsafe_status_after_dependency_failure(tmp_path, monkeypatch):
+    app = tmp_path / "app"
+    app.mkdir()
     module = load_update()
-    monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(module, "__file__", str(tmp_path / "update.py"))
+    monkeypatch.chdir(app)
+    monkeypatch.setattr(module, "__file__", str(app / "update.py"))
     monkeypatch.delenv("UPSTREAM_REPO", raising=False)
     monkeypatch.setattr(module, "UPSTREAM_REPO", "https://example.invalid/repo.git")
 
@@ -800,3 +857,26 @@ def test_broken_upstream_rolls_back():
     finally:
         force_rmtree(root)
         force_rmtree(upstream_root)
+
+
+def test_force_rmtree_removes_directory_links_without_following(tmp_path):
+    target = tmp_path / "target"
+    target.mkdir()
+    keep = target / "keep.txt"
+    keep.write_text("keep\n", encoding="utf-8")
+    link = tmp_path / "link"
+    if os.name == "nt":
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                       check=True, capture_output=True, text=True)
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+    try:
+        force_rmtree(link)
+        assert not link.exists()
+        assert not link.is_symlink()
+        assert not link.is_junction()
+        assert keep.read_text(encoding="utf-8") == "keep\n"
+    finally:
+        if link.is_symlink() or link.is_junction():
+            force_rmtree(link)

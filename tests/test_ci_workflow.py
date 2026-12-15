@@ -141,7 +141,7 @@ def test_the_suite_runs_on_both_operating_systems():
     matrix = workflow()["jobs"]["test"]["strategy"]["matrix"]
     assert any(os_name.startswith("ubuntu") for os_name in matrix["os"]), matrix["os"]
     assert any(os_name.startswith("windows") for os_name in matrix["os"]), (
-        "the uvloop marker and update.py's chmod fallback only run on Windows"
+        "winloop and update.py's chmod fallback require Windows"
     )
     assert PRIMARY_PYTHON in [str(value) for value in matrix["python-version"]]
 
@@ -498,8 +498,9 @@ def test_ruff_is_a_blocking_gate_targeting_the_shipped_python():
 
 
 def test_pytest_is_a_blocking_gate_with_no_filter():
+    doc = workflow()
     _assert_blocking_gate_commands(
-        workflow(),
+        doc,
         "test",
         r"\bpytest\b",
         ["python", "-m", "pytest"],
@@ -508,6 +509,25 @@ def test_pytest_is_a_blocking_gate_with_no_filter():
             "-x", "--exitfirst", "--maxfail", "--continue-on-collection-errors",
         },
     )
+    runs = [
+        str(step.get("run", "")).strip()
+        for step in doc["jobs"]["test"]["steps"]
+        if re.search(r"\bpytest\b", str(step.get("run", "")))
+    ]
+    assert all(shlex.split(run)[-2:] == ["-n", "auto"] for run in runs), (
+        f"the test gate must run with `-n auto`: {runs}"
+    )
+    reqs = (REPO / "requirements-dev.txt").read_text(encoding="utf-8")
+    entries = [line.strip() for line in reqs.splitlines()
+               if line.strip() and not line.lstrip().startswith("#")]
+    assert any(re.match(r"^pytest-xdist\b", entry) for entry in entries), (
+        "requirements-dev.txt must install pytest-xdist for `-n auto`"
+    )
+    for relative in ("AGENTS.md", "README.md"):
+        text = (REPO / relative).read_text(encoding="utf-8")
+        assert "python -m pytest -q -n auto" in text, (
+            f"{relative} must document the parallel test command"
+        )
 
     pytest_cfg = _pyproject()["tool"]["pytest"]["ini_options"]
     assert pytest_cfg.get("testpaths") == ["tests"]
