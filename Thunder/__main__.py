@@ -6,10 +6,12 @@ import importlib.util
 import os
 import signal
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from functools import partial
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 # Parse --check before the Thunder imports, which validate config and may raise.
 CHECK_ONLY = "--check" in sys.argv[1:]
@@ -23,6 +25,9 @@ try:
 except (ImportError, OSError, RuntimeError):
     LOOP = asyncio.new_event_loop()
 asyncio.set_event_loop(LOOP)
+# Own the default executor so shutdown does not rely on uvloop's helper thread.
+DEFAULT_EXECUTOR = ThreadPoolExecutor(thread_name_prefix="thunder")
+LOOP.set_default_executor(DEFAULT_EXECUTOR)
 
 from aiohttp import web
 from pyrogram import idle
@@ -58,7 +63,11 @@ try:
     from Thunder.utils.logger import logger
     from Thunder.utils.messages import MSG_ADMIN_RESTART_DONE
     from Thunder.utils.rate_limiter import rate_limiter, request_executor
-    from Thunder.utils.shortener import begin_close_shortener, close_shortener
+    from Thunder.utils.shortener import (
+        begin_close_shortener,
+        cancel_shortener_close,
+        close_shortener,
+    )
     from Thunder.utils.tokens import cleanup_expired_tokens
     from Thunder.vars import CORRECTIONS, Var
 except ConfigError as config_error:
@@ -79,6 +88,8 @@ CLEANUP_BUDGET_SECONDS = 25 if _ON_HEROKU else 120
 SHUTDOWN_STEP_TIMEOUT = 1 if _ON_HEROKU else 30
 # In-flight requests still need the DB while earlier steps drain.
 DB_CLOSE_RESERVE_SECONDS = 2
+# Reserve a bounded slot for closing the shortener session.
+SHORTENER_CLOSE_SECONDS = 2
 _SIGTERM_RECEIVED = False
 
 
@@ -179,6 +190,13 @@ async def notify_owner(message: str) -> None:
             await sleep_flood_wait(e, seconds=wait)
 
 
+async def _close_shortener_cleanup() -> None:
+    try:
+        await close_shortener()
+    except Exception as e:
+        logger.error(f"Error during shortener cleanup: {e}", exc_info=True)
+
+
 async def _cleanup_services(resources: dict) -> None:
     """Release every resource created during startup, on every exit path."""
     interrupted = False
@@ -189,7 +207,7 @@ async def _cleanup_services(resources: dict) -> None:
         return max(0.0, deadline - loop.time())
 
     def remaining_for_work() -> float:
-        return max(0.0, remaining() - DB_CLOSE_RESERVE_SECONDS)
+        return max(0.0, remaining() - DB_CLOSE_RESERVE_SECONDS - SHORTENER_CLOSE_SECONDS)
 
     async def wait_for_task(task, seconds: float) -> bool:
         nonlocal interrupted
@@ -296,13 +314,26 @@ async def _cleanup_services(resources: dict) -> None:
 
     # Failed load_session() or connect() calls can leave SQLiteStorage's thread open.
     if getattr(getattr(StreamBot, "storage", None), "conn", None) is not None:
-        await step("primary storage cleanup", lambda: close_client_storage(StreamBot), reserve_db=True)
+        await step("primary storage cleanup", lambda: close_client_storage(StreamBot))
 
     await step("canonical touch task cleanup", drain_background_touch_tasks)
-    # An exhausted budget cancels the step before its first line.
     begin_close_shortener()
-    await step("shortener cleanup", close_shortener)
+    shortener_task = asyncio.create_task(_close_shortener_cleanup(), name="shortener_cleanup_task")
+    shortener_timeout = min(
+        SHORTENER_CLOSE_SECONDS, max(remaining() - DB_CLOSE_RESERVE_SECONDS, 0.0)
+    )
+    if not await wait_for_task(shortener_task, shortener_timeout):
+        logger.warning("Shortener cleanup timed out during cleanup; continuing")
     await step("database cleanup", close_database, reserve_db=True)
+    # Drain the shared close task before the loop closes.
+    if not shortener_task.done():
+        shortener_task.cancel()
+    close_task = cancel_shortener_close()
+    pending = {shortener_task} if not shortener_task.done() else set()
+    if close_task is not None:
+        pending.add(close_task)
+    if pending:
+        await asyncio.wait(pending)
 
     if interrupted:
         raise KeyboardInterrupt
@@ -584,12 +615,38 @@ async def schedule_token_cleanup():
             logger.error(f"Token cleanup error: {e}", exc_info=True)
 
 
-def _close_loop(loop: asyncio.AbstractEventLoop) -> None:
+def _shutdown_default_executor(executor: Any, timeout: float) -> None:
+    """Join executor threads within one timeout; late workers never touch the loop."""
+    if executor is None:
+        return
+    finished = threading.Event()
+    errors: list[BaseException] = []
+
+    def shutdown() -> None:
+        try:
+            executor.shutdown(wait=True)
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            finished.set()
+
+    thread = threading.Thread(target=shutdown, name="executor_shutdown", daemon=True)
+    thread.start()
+    if not finished.wait(timeout):
+        return
+    thread.join()
+    if errors:
+        raise errors[0]
+
+
+def _close_loop(
+    loop: asyncio.AbstractEventLoop, executor: ThreadPoolExecutor | None = None
+) -> None:
     """Join async generators and executor threads before closing the loop."""
     if loop.is_closed():
         return
-    # typeshed still declares AbstractEventLoop.shutdown_default_executor without timeout.
-    shutdown_executor = cast(Any, loop.shutdown_default_executor)
+    if executor is None:
+        executor = DEFAULT_EXECUTOR if loop is LOOP else getattr(loop, "_default_executor", None)
     steps: tuple[tuple[str, Any], ...] = (
         (
             "async generator shutdown",
@@ -598,14 +655,8 @@ def _close_loop(loop: asyncio.AbstractEventLoop) -> None:
             ),
         ),
         (
-            # uvloop's timeout only bounds its final thread join, not the wait itself.
             "default executor shutdown",
-            lambda: loop.run_until_complete(
-                asyncio.wait_for(
-                    shutdown_executor(SHUTDOWN_STEP_TIMEOUT),
-                    timeout=SHUTDOWN_STEP_TIMEOUT,
-                )
-            ),
+            lambda: _shutdown_default_executor(executor, SHUTDOWN_STEP_TIMEOUT),
         ),
         # uvloop#777: close() can still block on a stalled resolver; it is synchronous C code.
         ("event loop close", loop.close),

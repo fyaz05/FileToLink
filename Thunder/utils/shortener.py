@@ -4,6 +4,7 @@
 """
 
 import asyncio
+import ipaddress
 from abc import ABC, abstractmethod
 from base64 import b64encode
 from random import choice, random
@@ -20,14 +21,16 @@ CHALLENGE_HEADER = "cf-mitigated"
 
 
 def _extract_host(site: str) -> str:
-    """Return the lowercased host without port from a configured domain or URL."""
+    """Return the lowercased host without port or trailing DNS dot."""
     cleaned = (site or "").strip()
     if "://" in cleaned:
         cleaned = cleaned.split("://", 1)[1]
     host = cleaned.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0].casefold()
     if host.startswith("["):
-        return host.split("]", 1)[0].lstrip("[")
-    return host.split(":", 1)[0]
+        host = host.split("]", 1)[0].lstrip("[")
+    else:
+        host = host.split(":", 1)[0]
+    return host.removesuffix(".")
 
 
 def _host_is(domain: str, *names: str) -> bool:
@@ -59,8 +62,33 @@ def _extract_origin(site: str) -> str:
     return f"https://{netloc}{parsed.path.rstrip('/')}"
 
 
+def _valid_link_host(host: str) -> bool:
+    if not host or "%" in host:
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    try:
+        ascii_host = host.encode("idna").decode("ascii").removesuffix(".")
+    except UnicodeError:
+        return False
+    if not ascii_host or len(ascii_host) > 253:
+        return False
+    labels = ascii_host.split(".")
+    if len(labels) < 2 or labels[-1].isdigit():
+        return False
+    for label in labels:
+        if not 1 <= len(label) <= 63 or label.startswith("-") or label.endswith("-"):
+            return False
+        if not all(char.isalnum() or char == "-" for char in label):
+            return False
+    return True
+
+
 def _normalize_link(value: Any) -> str:
-    """Return the first single-token public http(s) URL, or an empty string."""
+    """Return the first single-token http(s) URL with a valid host, or an empty string."""
     if not isinstance(value, str):
         return ""
     first_line = next((line.strip() for line in value.splitlines() if line.strip()), "")
@@ -83,16 +111,12 @@ def _normalize_link(value: Any) -> str:
     except ValueError:
         return ""
     host = parsed.hostname or ""
-    labels = host.split(".")
     if (
         parsed.scheme not in {"http", "https"}
         or not parsed.netloc
-        or not host
         or parsed.username is not None
         or parsed.password is not None
-        or len(labels) < 2
-        or any(not label for label in labels)
-        or labels[-1].isdigit()
+        or not _valid_link_host(host)
     ):
         return ""
     if not has_explicit_scheme and not parsed.path.strip("/"):
@@ -209,9 +233,13 @@ class CuttLyPlugin(ShortenerPlugin):
         if response.status_code == 200:
             payload = _json_dict(response).get("url")
             if isinstance(payload, dict):
-                if payload.get("status") == 7:
+                status = payload.get("status")
+                if type(status) is int and status == 7:
                     return _normalize_link(payload.get("shortLink", "")) or url
-                logger.warning(f"CuttLyPlugin returned API status {payload.get('status')}")
+                if type(status) is int:
+                    logger.warning(f"CuttLyPlugin returned API status {status}")
+                else:
+                    logger.warning("CuttLyPlugin returned an invalid API status")
         return url
 
 
@@ -347,6 +375,14 @@ class ShortenerSystem:
             if self.session is session:
                 self.session = None
 
+    def cancel_close(self) -> asyncio.Task[None] | None:
+        """Cancel the shared close task and return it for shutdown draining."""
+        task = self._close_task
+        if task is None or task.done():
+            return None
+        task.cancel()
+        return task
+
     async def aclose(self) -> None:
         """Close the owned session once; concurrent callers share the close."""
         self.begin_close()
@@ -374,3 +410,7 @@ def begin_close_shortener() -> None:
 
 async def close_shortener() -> None:
     await _system.aclose()
+
+
+def cancel_shortener_close() -> asyncio.Task[None] | None:
+    return _system.cancel_close()

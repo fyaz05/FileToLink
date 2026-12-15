@@ -101,8 +101,11 @@ class TestPluginSelection:
         ("https://cutt.ly/", CuttLyPlugin),
         ("https://Cutt.Ly/", CuttLyPlugin),
         ("https://cutt.ly:8443/", CuttLyPlugin),
+        ("https://cutt.ly./", CuttLyPlugin),
+        ("https://www.cutt.ly./x", CuttLyPlugin),
         ("https://[::1]:80/x", GenericShortenerPlugin),
         ("https://evilcutt.ly/", GenericShortenerPlugin),
+        ("https://evilcutt.ly./", GenericShortenerPlugin),
         ("https://notlinkvertise.com/", GenericShortenerPlugin),
         ("https://linkvertise.evil.com/", GenericShortenerPlugin),
         ("https://notbitly.com/", GenericShortenerPlugin),
@@ -167,7 +170,9 @@ class TestInitialize:
         assert system.ready is True
         assert system.session is None
         assert created == []
-        assert (await system.short_url(ORIGINAL)).startswith("https://")
+        monkeypatch.setattr(shortener, "choice", lambda options: options[0])
+        link = await system.short_url(ORIGINAL)
+        assert link.startswith("https://link-to.net/key/")
 
     async def test_real_session_initializes_and_closes(self, monkeypatch):
         enable_shortener(monkeypatch)
@@ -404,6 +409,26 @@ class TestShortUrl:
         assert session.close_count == 1
         assert system.session is None
 
+    async def test_cancel_close_cancels_shared_close(self):
+        close_started = asyncio.Event()
+
+        class SlowCloseSession(FakeSession):
+            async def close(self):
+                self.close_count += 1
+                close_started.set()
+                await asyncio.Event().wait()
+
+        system, session = make_system(GenericShortenerPlugin, session=SlowCloseSession())
+        waiter = asyncio.create_task(system.aclose())
+        await close_started.wait()
+
+        close_task = system.cancel_close()
+        assert close_task is not None
+        await asyncio.wait({waiter, close_task})
+        assert close_task.cancelled()
+        assert waiter.cancelled()
+        assert session.close_count == 1
+
 
 class TestModuleSystem:
     async def test_shorten_after_close_is_a_no_op(self, monkeypatch):
@@ -542,6 +567,11 @@ class TestPlugins:
         (OuoIoPlugin, FakeResponse(text="https://example.com:bad/x")),
         (OuoIoPlugin, FakeResponse(text="https://https://evil")),
         (OuoIoPlugin, FakeResponse(text="https://user:pass@ouo.io/x")),
+        (OuoIoPlugin, FakeResponse(text="https://%.example/x")),
+        (OuoIoPlugin, FakeResponse(text="https://-bad.example/x")),
+        (OuoIoPlugin, FakeResponse(text="https://bad-.example/x")),
+        (OuoIoPlugin, FakeResponse(text="https://bad_label.example/x")),
+        (OuoIoPlugin, FakeResponse(text="https://example.123/x")),
         (OuoIoPlugin, FakeResponse(text="")),
         (CuttLyPlugin, FakeResponse(payload={"url": {"status": 2, "shortLink": ""}})),
         (CuttLyPlugin, FakeResponse(payload={"url": "bad"})),
@@ -554,6 +584,19 @@ class TestPlugins:
         plugin.domain = "sh.example"
         plugin.session = FakeSession(response)
         assert await plugin.shorten(ORIGINAL, "k") == ORIGINAL
+
+    @pytest.mark.parametrize("link", [
+        "https://short.xn--p1ai/x",
+        "https://пример.рф/x",
+        "http://127.0.0.1/x",
+        "https://[::1]/x",
+        "https://sh.example./x",
+    ])
+    async def test_accepts_valid_link_hosts(self, link):
+        plugin = GenericShortenerPlugin()
+        plugin.domain = "sh.example"
+        plugin.session = FakeSession(FakeResponse(payload={"shortenedUrl": link}))
+        assert await plugin.shorten(ORIGINAL, "k") == link
 
     async def test_ouo_uses_first_line(self):
         plugin = OuoIoPlugin()
@@ -570,6 +613,22 @@ class TestPlugins:
         plugin.session = FakeSession(
             FakeResponse(payload={"url": {"status": 7, "shortLink": raw}}))
         assert await plugin.shorten(ORIGINAL, "k") == expected
+
+    async def test_cuttly_logs_numeric_status(self, caplog):
+        plugin = CuttLyPlugin()
+        plugin.session = FakeSession(FakeResponse(payload={"url": {"status": 2}}))
+        with caplog.at_level("WARNING"):
+            assert await plugin.shorten(ORIGINAL, "k") == ORIGINAL
+        assert "API status 2" in caplog.text
+
+    async def test_cuttly_malformed_status_is_not_logged(self, caplog):
+        plugin = CuttLyPlugin()
+        plugin.session = FakeSession(
+            FakeResponse(payload={"url": {"status": "bad\nentry"}}))
+        with caplog.at_level("WARNING"):
+            assert await plugin.shorten(ORIGINAL, "k") == ORIGINAL
+        assert "bad" not in caplog.text
+        assert "invalid API status" in caplog.text
 
     @pytest.mark.parametrize(("plugin_class", "status_code"), [
         (CuttLyPlugin, 500),

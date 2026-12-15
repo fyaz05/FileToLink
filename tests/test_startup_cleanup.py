@@ -891,8 +891,9 @@ async def noop():
 async def close():
     calls.append("database")
 
-entry.CLEANUP_BUDGET_SECONDS = 2.1
+entry.CLEANUP_BUDGET_SECONDS = 4.1
 entry.DB_CLOSE_RESERVE_SECONDS = 2.0
+entry.SHORTENER_CLOSE_SECONDS = 2.0
 entry.StreamBot = Client()
 entry.rate_limiter.shutdown = noop
 entry.cleanup_clients = noop
