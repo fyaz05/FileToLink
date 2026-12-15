@@ -1,9 +1,11 @@
 """Verify _deduplicate_users awaits AsyncCollection.aggregate coroutine on DuplicateKeyError."""
 from types import SimpleNamespace
+from typing import cast
 
+from pymongo.asynchronous.collection import AsyncCollection
 from pymongo.errors import DuplicateKeyError
 
-from Thunder.utils.database import Database
+from Thunder.utils.database import PREFLIGHT_MARKER_TTL_SECONDS, Database
 
 
 class FakeCursor:
@@ -30,6 +32,7 @@ class FakeCollection:
     def __init__(self, keep_ids=None):
         self._keep_ids = keep_ids or []
         self.deleted_filter = None
+        self.indexes = []
 
     async def aggregate(self, pipeline):
         return FakeCursor([{"_id": doc_id} for doc_id in self._keep_ids])
@@ -39,6 +42,7 @@ class FakeCollection:
         return FakeDeleteResult(len(self._keep_ids))
 
     async def create_index(self, *args, **kwargs):
+        self.indexes.append((args, kwargs))
         return "index_name"
 
 
@@ -56,7 +60,7 @@ class RecoveryCollection(FakeCollection):
         return "index_name"
 
 
-def make_db(users_col):
+def make_db(users_col, preflight_col=None):
     """A Database with no client: only the collection attributes are used."""
     db = Database.__new__(Database)
     db.col = users_col
@@ -64,6 +68,7 @@ def make_db(users_col):
                  "authorized_users_col", "restart_message_col", "files_col",
                  "file_ingest_locks_col"):
         setattr(db, name, FakeCollection())
+    db.preflight_col = cast(AsyncCollection, preflight_col or FakeCollection())
     return db
 
 
@@ -83,6 +88,16 @@ async def test_ensure_indexes_recovers_from_duplicate_keys():
 
     assert await db.ensure_indexes() is True
     assert col.deleted_filter == {"_id": {"$nin": [10, 20]}}
+
+
+async def test_ensure_indexes_expires_preflight_markers():
+    preflight = FakeCollection()
+    db = make_db(FakeCollection(), preflight_col=preflight)
+
+    assert await db.ensure_indexes() is True
+    assert preflight.indexes == [
+        (("created_at",), {"expireAfterSeconds": PREFLIGHT_MARKER_TTL_SECONDS})
+    ]
 
 
 class RecordingCollection(FakeCollection):

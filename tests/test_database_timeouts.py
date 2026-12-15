@@ -3,7 +3,7 @@ import asyncio
 from typing import cast
 
 import pytest
-from pymongo import _csot
+from pymongo import ReadPreference, _csot
 from pymongo.asynchronous.collection import AsyncCollection
 from pymongo.errors import DuplicateKeyError, ExecutionTimeout
 
@@ -16,12 +16,19 @@ from Thunder.utils.timeouts import (
 )
 
 
-def test_database_client_carries_the_default_csot_timeout(monkeypatch):
+def install_fake_client(monkeypatch):
     captured = {}
+
+    class FakeCollection:
+        def with_options(self, **_kwargs):
+            return self
 
     class FakeDatabaseHandle:
         def __getattr__(self, name):
-            return object()
+            return FakeCollection()
+
+        def __getitem__(self, name):
+            return FakeCollection()
 
     class FakeClient:
         def __init__(self, uri, *args, **kwargs):
@@ -31,6 +38,11 @@ def test_database_client_carries_the_default_csot_timeout(monkeypatch):
             return FakeDatabaseHandle()
 
     monkeypatch.setattr(database, "AsyncMongoClient", FakeClient)
+    return captured
+
+
+def test_database_client_sets_default_csot_timeout(monkeypatch):
+    captured = install_fake_client(monkeypatch)
     database.Database("mongodb://localhost:27017", "test")
     assert captured["timeoutMS"] == int(DB_OPERATION_TIMEOUT_SECONDS * 1000)
 
@@ -39,23 +51,28 @@ def test_database_client_carries_the_default_csot_timeout(monkeypatch):
     assert captured["timeoutMS"] == 1234
 
 
-async def test_database_client_keeps_an_explicit_uri_timeout(monkeypatch):
-    captured = {}
-
-    class FakeDatabaseHandle:
-        def __getattr__(self, name):
-            return object()
-
-    class FakeClient:
-        def __init__(self, uri, *args, **kwargs):
-            captured.update(kwargs)
-
-        def __getitem__(self, name):
-            return FakeDatabaseHandle()
-
-    monkeypatch.setattr(database, "AsyncMongoClient", FakeClient)
+async def test_database_client_keeps_uri_timeout(monkeypatch):
+    captured = install_fake_client(monkeypatch)
     database.Database("mongodb://localhost:27017/test?timeoutMS=1000", "test")
     assert "timeoutMS" not in captured
+
+
+def test_database_keeps_majority_and_primary_claims():
+    db = database.Database(
+        "mongodb://localhost:27017/test?w=majority&readPreference=secondaryPreferred",
+        "test",
+    )
+    assert db.file_ingest_locks_col.write_concern.document["w"] == "majority"
+    assert db.file_ingest_locks_col.read_preference == ReadPreference.PRIMARY
+    assert db.col.write_concern.document["w"] == "majority"
+
+
+def test_database_upgrades_w0_concern_to_w1():
+    db = database.Database("mongodb://localhost:27017/test?w=0&wtimeoutMS=500", "test")
+    assert db.file_ingest_locks_col.write_concern.acknowledged
+    assert db.file_ingest_locks_col.write_concern.document["w"] == 1
+    assert db.file_ingest_locks_col.write_concern.document["wtimeout"] == 500
+    assert db.col.write_concern.acknowledged
 
 
 async def test_sample_lookup_runs_under_its_own_budget():
@@ -133,28 +150,20 @@ async def test_a_timed_out_operation_leaves_the_next_one_with_a_fresh_budget():
 
 
 async def test_writability_probe_shares_one_csot_budget():
-    from typing import cast
-
-    from pymongo.asynchronous.database import AsyncDatabase
-
     seen = []
 
     class Collection:
         def with_options(self, **_kwargs):
             return self
 
-        async def replace_one(self, *_args, **_kwargs):
+        async def insert_one(self, *_args, **_kwargs):
             seen.append(_csot.remaining())
 
-        async def drop(self):
+        async def delete_one(self, *_args, **_kwargs):
             seen.append(_csot.remaining())
-
-    class FakeDB:
-        def __getitem__(self, name):
-            return Collection()
 
     instance = database.Database.__new__(database.Database)
-    instance.db = cast(AsyncDatabase, FakeDB())
+    instance.preflight_col = cast(AsyncCollection, Collection())
     await instance.verify_writable()
 
     assert len(seen) == 2

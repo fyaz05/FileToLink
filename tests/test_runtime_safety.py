@@ -653,19 +653,22 @@ def test_cleanup_budget_scales_with_host(tmp_path, dyno, expected_budget):
     pytest.importorskip("warpcrypto")
     code = (
         "import Thunder.__main__ as entry; "
-        "print(entry.CLEANUP_BUDGET_SECONDS, entry.REQUEST_DRAIN_SECONDS, entry.WEB_SHUTDOWN_TIMEOUT)"
+        "print(entry.CLEANUP_BUDGET_SECONDS, entry.REQUEST_DRAIN_SECONDS, "
+        "entry.WEB_SHUTDOWN_TIMEOUT, entry.SHUTDOWN_STEP_TIMEOUT)"
     )
     env = runtime_env(**({"DYNO": dyno} if dyno else {}))
     result = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=env,
                             capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr[-500:]
-    budget, drain, web = (int(value) for value in result.stdout.split())
+    budget, drain, web, step_timeout = (int(value) for value in result.stdout.split())
     assert budget == expected_budget
+    assert step_timeout == (1 if dyno else 30)
     assert 0 < drain < budget
     assert 0 < web < budget
     if dyno:
         assert drain < 25
         assert web < 25
+        assert budget + 2 * step_timeout < 30
     else:
         assert drain == 25
         assert web == 25
@@ -677,9 +680,20 @@ def test_cleanup_services_respects_global_deadline(tmp_path):
     code = r'''
 import asyncio, time
 import Thunder.__main__ as entry
+from Thunder.utils import shortener
 
 entry.CLEANUP_BUDGET_SECONDS = 4
+entry.DB_CLOSE_RESERVE_SECONDS = 0.5
+entry.SHORTENER_CLOSE_SECONDS = 0.5
 closed = []
+guard_calls = []
+class GuardPlugin:
+    async def shorten(self, url, api_key):
+        guard_calls.append(url)
+        return "https://short.example/never"
+
+shortener._system.ready = True
+shortener._system.plugin = GuardPlugin()
 
 async def slow():
     await asyncio.sleep(30)
@@ -687,14 +701,21 @@ async def slow():
 async def close():
     closed.append("database")
 
+async def slow_shortener():
+    closed.append("shortener_ran")
+    await asyncio.sleep(30)
+
 entry.rate_limiter.shutdown = slow
 entry.cleanup_clients = slow
 entry.db.close = close
+entry.close_shortener = slow_shortener
 entry.drain_background_touch_tasks = lambda: asyncio.sleep(0)
 
 async def run():
     started = time.monotonic()
     await entry._cleanup_services({"app_runner": None, "background_tasks": []})
+    assert await shortener.shorten("https://example.com/a") == "https://example.com/a"
+    assert guard_calls == []
     return time.monotonic() - started
 
 elapsed = entry.LOOP.run_until_complete(run())
@@ -710,7 +731,149 @@ print(f"CLOSED={','.join(closed)}")
     elapsed = [line for line in result.stdout.splitlines() if line.startswith("ELAPSED=")]
     assert elapsed, result.stdout
     assert float(elapsed[0].split("=", 1)[1]) < 6
-    assert "CLOSED=database" in result.stdout, result.stdout
+    assert "CLOSED=shortener_ran,database" in result.stdout, result.stdout
+
+
+def test_cleanup_cancels_shortener_close_after_slot(tmp_path):
+    pytest.importorskip("pyrogram")
+    pytest.importorskip("warpcrypto")
+    code = r'''
+import asyncio
+import Thunder.__main__ as entry
+from Thunder.utils import shortener
+
+entry.CLEANUP_BUDGET_SECONDS = 0.6
+entry.DB_CLOSE_RESERVE_SECONDS = 0.1
+entry.SHORTENER_CLOSE_SECONDS = 0.2
+
+class Session:
+    async def close(self):
+        await asyncio.Event().wait()
+
+class Plugin:
+    async def shorten(self, url, api_key):
+        return url
+
+shortener._system.ready = True
+shortener._system.session = Session()
+shortener._system.plugin = Plugin()
+
+async def noop():
+    return None
+
+entry.rate_limiter.shutdown = noop
+entry.cleanup_clients = noop
+entry.drain_background_touch_tasks = noop
+entry.db.close = noop
+
+async def run():
+    await entry._cleanup_services({"app_runner": None, "background_tasks": []})
+    task = shortener._system._close_task
+    assert task is not None and task.done() and task.cancelled()
+
+entry.LOOP.run_until_complete(run())
+from Thunder.utils.logger import listener
+listener.stop()
+entry.LOOP.close()
+print("SHORTENER_CLEANUP_OK")
+'''
+    result = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=runtime_env(),
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr[-500:]
+    assert "SHORTENER_CLEANUP_OK" in result.stdout, result.stdout
+
+
+def test_close_loop_joins_default_executor(tmp_path):
+    pytest.importorskip("pyrogram")
+    pytest.importorskip("warpcrypto")
+    code = r'''
+import asyncio, threading, time
+from concurrent.futures import ThreadPoolExecutor
+import Thunder.__main__ as entry
+from Thunder.utils.logger import listener
+
+finished = threading.Event()
+release_hang = threading.Event()
+worker_done = threading.Event()
+thread_errors = []
+threading.excepthook = lambda args: thread_errors.append(args.exc_type)
+
+def quick_work():
+    time.sleep(0.05)
+    finished.set()
+
+async def run_quick():
+    entry.LOOP.run_in_executor(None, quick_work)
+    await asyncio.sleep(0)
+
+entry.LOOP.run_until_complete(run_quick())
+entry._close_loop(entry.LOOP)
+assert finished.is_set(), "default executor work must finish before loop close"
+assert entry.LOOP.is_closed()
+
+# A stalled executor thread must not block loop close past one timeout.
+bounded_loop = getattr(entry, "uvloop", asyncio).new_event_loop()
+bounded_executor = ThreadPoolExecutor(thread_name_prefix="test")
+bounded_loop.set_default_executor(bounded_executor)
+entry.SHUTDOWN_STEP_TIMEOUT = 0.3
+
+def hung_work():
+    release_hang.wait(timeout=10)
+    worker_done.set()
+
+async def run_hung():
+    bounded_loop.run_in_executor(None, hung_work)
+    await asyncio.sleep(0)
+
+bounded_loop.run_until_complete(run_hung())
+started = time.monotonic()
+entry._close_loop(bounded_loop, bounded_executor)
+elapsed = time.monotonic() - started
+assert elapsed < 0.5, f"_close_loop exceeded one timeout: {elapsed:.2f}s"
+assert bounded_loop.is_closed()
+
+# A worker released after loop.close() must not touch the closed loop.
+release_hang.set()
+assert worker_done.wait(timeout=2)
+time.sleep(0.1)
+assert not thread_errors, f"worker thread raised {thread_errors}"
+
+# A failing step must not skip loop.close().
+broken_loop = asyncio.new_event_loop()
+async def boom():
+    raise RuntimeError("asyncgen boom")
+broken_loop.shutdown_asyncgens = boom
+entry._close_loop(broken_loop)
+assert broken_loop.is_closed()
+
+# A stalled async generator must not block close.
+gen_holder = []
+async def hanging_gen():
+    try:
+        yield 1
+    finally:
+        await asyncio.Event().wait()
+
+async def run_gen():
+    gen = hanging_gen()
+    gen_holder.append(gen)
+    await gen.__anext__()
+
+gen_loop = asyncio.new_event_loop()
+gen_loop.run_until_complete(run_gen())
+started = time.monotonic()
+entry._close_loop(gen_loop)
+elapsed = time.monotonic() - started
+assert elapsed < 3, f"asyncgen shutdown blocked {elapsed:.2f}s"
+assert gen_loop.is_closed()
+
+listener.stop()
+print("LOOP_CLOSE_OK")
+'''
+    result = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, env=runtime_env(),
+                            capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr[-500:]
+    assert "LOOP_CLOSE_OK" in result.stdout, result.stdout
 
 
 async def test_send_with_flood_retry_stops_after_three_attempts(monkeypatch):

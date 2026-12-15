@@ -20,8 +20,26 @@ from Thunder.utils.timeouts import (
 from Thunder.vars import Var
 
 PREFLIGHT_COLLECTION = "_preflight"
+PREFLIGHT_MARKER_TTL_SECONDS = 3600
 
 _UNCONDITIONAL = object()
+
+
+def _acknowledged_write(collection: AsyncCollection, *, primary: bool = False) -> AsyncCollection:
+    """Require acknowledged writes (and primary reads if set) without weakening w='majority'."""
+    options: dict[str, Any] = {}
+    write_concern = getattr(collection, "write_concern", None)
+    if write_concern is None or not write_concern.acknowledged:
+        document = getattr(write_concern, "document", {}) or {}
+        options["write_concern"] = WriteConcern(
+            w=1,
+            wtimeout=document.get("wtimeout"),
+            j=document.get("j"),
+            fsync=document.get("fsync"),
+        )
+    if primary and getattr(collection, "read_preference", None) != ReadPreference.PRIMARY:
+        options["read_preference"] = ReadPreference.PRIMARY
+    return collection.with_options(**options) if options else collection
 
 
 class Database:
@@ -44,14 +62,21 @@ class Database:
                 "use a mongodb:// or mongodb+srv:// connection string"
             ]) from None
         self.db = self._client[database_name]
-        self.col: AsyncCollection = self.db.users
-        self.banned_users_col: AsyncCollection = self.db.banned_users
-        self.banned_channels_col: AsyncCollection = self.db.banned_channels
-        self.token_col: AsyncCollection = self.db.tokens
-        self.authorized_users_col: AsyncCollection = self.db.authorized_users
-        self.restart_message_col: AsyncCollection = self.db.restart_message
-        self.files_col: AsyncCollection = self.db.files
-        self.file_ingest_locks_col: AsyncCollection = self.db.file_ingest_locks
+        # Config rejects w=0; keep acknowledged writes for direct construction too.
+        self.col: AsyncCollection = _acknowledged_write(self.db.users)
+        self.banned_users_col: AsyncCollection = _acknowledged_write(self.db.banned_users)
+        self.banned_channels_col: AsyncCollection = _acknowledged_write(self.db.banned_channels)
+        self.token_col: AsyncCollection = _acknowledged_write(self.db.tokens)
+        self.authorized_users_col: AsyncCollection = _acknowledged_write(self.db.authorized_users)
+        self.restart_message_col: AsyncCollection = _acknowledged_write(self.db.restart_message)
+        self.files_col: AsyncCollection = _acknowledged_write(self.db.files)
+        # Claims need acknowledged writes and primary reads for timeout reconciliation.
+        self.file_ingest_locks_col: AsyncCollection = _acknowledged_write(
+            self.db.file_ingest_locks, primary=True
+        )
+        self.preflight_col: AsyncCollection = _acknowledged_write(
+            self.db[PREFLIGHT_COLLECTION]
+        )
 
     async def _deduplicate_users(self) -> None:
         pipeline = [
@@ -89,6 +114,9 @@ class Database:
                 await self.files_col.create_index("created_at")
                 await self.files_col.create_index("last_seen_at")
                 await self.file_ingest_locks_col.create_index("expires_at", expireAfterSeconds=0)
+                await self.preflight_col.create_index(
+                    "created_at", expireAfterSeconds=PREFLIGHT_MARKER_TTL_SECONDS
+                )
 
             logger.debug("Database indexes ensured.")
             return True
@@ -103,18 +131,25 @@ class Database:
 
     async def verify_writable(self) -> None:
         """Write to a throwaway collection; read-only logins fail here."""
-        collection = self.db[PREFLIGHT_COLLECTION].with_options(
-            write_concern=WriteConcern(w=1)
-        )
-        marker = {"_id": "preflight"}
+        collection = _acknowledged_write(self.preflight_col)
+        # Unique per probe so concurrent probes never delete each other's marker.
         # One budget for both commands: two independent 8 s bounds would
         # outlast preflight's 12 s guard.
         with db_timeout():
-            await collection.replace_one(marker, {"_id": "preflight"}, upsert=True)
+            marker_id = f"preflight:{secrets.token_hex(16)}"
             try:
-                await collection.drop()
-            except Exception as e:
-                logger.debug(f"Could not drop {PREFLIGHT_COLLECTION}: {e}")
+                await collection.insert_one({
+                    "_id": marker_id,
+                    "created_at": datetime.datetime.now(datetime.UTC),
+                })
+            finally:
+                try:
+                    await collection.delete_one({"_id": marker_id})
+                except Exception as e:
+                    # Best-effort; leftover markers expire via the TTL index.
+                    logger.debug(
+                        f"Could not delete {PREFLIGHT_COLLECTION} marker: {type(e).__name__}"
+                    )
 
     def new_user(self, user_id: int) -> dict:
         try:
@@ -395,9 +430,8 @@ class Database:
                 await self.files_col.replace_one(query, file_record, upsert=True)
                 return True
             query["canonical_message_id"] = expected_canonical_message_id
-            # matched_count needs an acknowledged write concern; DATABASE_URL
-            # may set w=0.
-            collection = self.files_col.with_options(write_concern=WriteConcern(w=1))
+            # matched_count needs an acknowledged write concern (fakes bypass __init__).
+            collection = _acknowledged_write(self.files_col)
             result = await collection.replace_one(query, file_record, upsert=False)
             return bool(result.matched_count)
         except Exception as e:

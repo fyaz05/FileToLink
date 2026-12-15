@@ -4,7 +4,7 @@ from typing import cast
 
 import pytest
 from pymongo import WriteConcern
-from pymongo.asynchronous.database import AsyncDatabase
+from pymongo.asynchronous.collection import AsyncCollection
 from pymongo.errors import OperationFailure, ServerSelectionTimeoutError
 from pyrogram import raw
 from pyrogram.enums import ChatMemberStatus
@@ -435,37 +435,153 @@ async def test_database_ok():
     assert results[0][0] == preflight.OK
 
 
-async def test_writability_probe_overrides_unacknowledged_write_concern():
+class PreflightCollection:
+    """In-memory _preflight collection recording marker lifecycle."""
+
+    def __init__(
+        self, *, write_concern=None, insert_error=None, on_insert=None, on_delete=None, delete_error=None
+    ):
+        self.write_concern = write_concern or WriteConcern(w=0)
+        self.docs: dict[str, object] = {}
+        self.inserted: list[str] = []
+        self.deleted: list[str] = []
+        self._insert_error = insert_error
+        self._on_insert = on_insert
+        self._on_delete = on_delete
+        self._delete_error = delete_error
+
+    def with_options(self, *, write_concern):
+        self.write_concern = write_concern
+        return self
+
+    async def insert_one(self, document):
+        if self._insert_error is not None:
+            raise self._insert_error
+        self.docs[document["_id"]] = document
+        self.inserted.append(document["_id"])
+        if self._on_insert is not None:
+            await self._on_insert(document)
+
+    async def delete_one(self, filter_):
+        if self._on_delete is not None:
+            await self._on_delete(filter_)
+        if self._delete_error is not None:
+            raise self._delete_error
+        marker_id = filter_["_id"]
+        self.deleted.append(marker_id)
+        self.docs.pop(marker_id, None)
+
+    async def drop(self):
+        raise AssertionError("verify_writable must not drop the collection")
+
+
+def preflight_database(collection):
     from Thunder.utils.database import Database
 
-    class Collection:
-        write_concern: WriteConcern
-
-        def __init__(self):
-            self.write_concern = WriteConcern(w=0)
-
-        def with_options(self, *, write_concern):
-            self.write_concern = write_concern
-            return self
-
-        async def replace_one(self, *args, **kwargs):
-            return None
-
-        async def drop(self):
-            return None
-
-    class FakeDB:
-        def __init__(self, collection):
-            self.collection = collection
-
-        def __getitem__(self, name):
-            return self.collection
-
     database = Database.__new__(Database)
-    collection = Collection()
-    database.db = cast(AsyncDatabase, FakeDB(collection))
-    await database.verify_writable()
+    database.preflight_col = cast(AsyncCollection, collection)
+    return database
+
+
+async def test_probe_acknowledges_and_cleans_marker():
+    collection = PreflightCollection()
+
+    await preflight_database(collection).verify_writable()
+
     assert collection.write_concern.acknowledged
+    assert collection.inserted == collection.deleted
+    assert collection.docs == {}
+
+
+async def test_probe_preserves_majority_concern():
+    majority = WriteConcern(w="majority")
+    collection = PreflightCollection(write_concern=majority)
+
+    await preflight_database(collection).verify_writable()
+
+    assert collection.write_concern == majority
+    assert collection.inserted == collection.deleted
+
+
+async def test_overlapping_probes_keep_all_markers():
+    collection = PreflightCollection()
+    both_inserted = asyncio.Event()
+    both_deleting = asyncio.Event()
+    insert_count = 0
+    delete_count = 0
+    seen_at_delete = []
+
+    async def on_insert(_document):
+        nonlocal insert_count
+        insert_count += 1
+        if insert_count == 2:
+            both_inserted.set()
+        await both_inserted.wait()
+
+    async def on_delete(_filter):
+        nonlocal delete_count
+        delete_count += 1
+        seen_at_delete.append(set(collection.docs))
+        if delete_count == 2:
+            both_deleting.set()
+        await both_deleting.wait()
+
+    collection._on_insert = on_insert
+    collection._on_delete = on_delete
+    database = preflight_database(collection)
+
+    await asyncio.gather(database.verify_writable(), database.verify_writable())
+
+    assert len(seen_at_delete) == 2
+    assert all(len(markers) == 2 for markers in seen_at_delete), seen_at_delete
+    assert collection.docs == {}
+
+
+async def test_foreign_preflight_marker_survives():
+    collection = PreflightCollection()
+    collection.docs["preflight:other-instance"] = {"_id": "preflight:other-instance"}
+
+    await preflight_database(collection).verify_writable()
+
+    assert set(collection.docs) == {"preflight:other-instance"}
+
+
+async def test_read_only_error_is_not_masked_by_cleanup():
+    error = OperationFailure("not authorized", code=13)
+    collection = PreflightCollection(
+        insert_error=error,
+        delete_error=OperationFailure("not authorized", code=13),
+    )
+
+    with pytest.raises(OperationFailure) as raised:
+        await preflight_database(collection).verify_writable()
+    assert raised.value.code == 13
+    assert collection.deleted == []
+    assert collection.docs == {}
+
+
+async def test_cancelled_probe_deletes_marker():
+    collection = PreflightCollection()
+
+    async def cancel_insert(_document):
+        raise asyncio.CancelledError
+
+    collection._on_insert = cancel_insert
+    with pytest.raises(asyncio.CancelledError):
+        await preflight_database(collection).verify_writable()
+
+    assert collection.deleted == collection.inserted
+    assert collection.docs == {}
+
+
+async def test_delete_failure_does_not_fail_probe():
+    collection = PreflightCollection(delete_error=OperationFailure("network", code=89))
+
+    await preflight_database(collection).verify_writable()
+
+    assert len(collection.inserted) == 1
+    assert collection.deleted == []
+    assert len(collection.docs) == 1
 
 
 async def test_unreachable_database_warns_because_it_may_be_a_blip():
