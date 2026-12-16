@@ -344,7 +344,7 @@ class Client:
 async def cleanup_clients():
     calls.append("clients")
 
-async def verify(report):
+async def verify(report, **_kwargs):
     raise asyncio.CancelledError
 
 async def shutdown():
@@ -442,7 +442,7 @@ class Bot:
     async def get_me(self):
         return SimpleNamespace(username="bot")
 
-async def verify(report):
+async def verify(report, **_kwargs):
     return None
 
 async def initialize(report):
@@ -484,7 +484,7 @@ class Bot:
     async def get_me(self):
         return SimpleNamespace(username="bot")
 
-async def verify(report):
+async def verify(report, **_kwargs):
     return None
 
 async def fail_secondaries(report):
@@ -549,6 +549,42 @@ print("CLEANUP_OK")
 ''')
 
 
+def test_primary_connect_reuses_the_me_from_start():
+    run_probe(r'''
+import asyncio
+from types import SimpleNamespace
+import Thunder.__main__ as entry
+from Thunder.utils import preflight
+
+class Bot:
+    def __init__(self):
+        self.me = None
+        self.get_me_calls = 0
+
+    async def start(self):
+        self.me = await self.get_me()
+
+    async def get_me(self):
+        self.get_me_calls += 1
+        return SimpleNamespace(username="thunder_bot", first_name="Thunder")
+
+entry.StreamBot = Bot()
+
+async def main():
+    bot_info = await entry._connect_primary()
+    assert bot_info.username == "thunder_bot"
+    results = await preflight.check_bot_token(entry.StreamBot, reuse_me=True)
+    assert results[0][0] == preflight.OK
+    assert entry.StreamBot.get_me_calls == 1
+
+entry.LOOP.run_until_complete(main())
+from Thunder.utils.logger import listener
+listener.stop()
+entry.LOOP.close()
+print("CLEANUP_OK")
+''')
+
+
 def test_normal_startup_classifies_primary_token_and_api_rejections():
     run_probe(r'''
 from pyrogram.errors import AccessTokenExpired, AccessTokenInvalid, ApiIdInvalid, Unauthorized
@@ -556,7 +592,7 @@ import Thunder.__main__ as entry
 
 calls = []
 
-async def verify(report):
+async def verify(report, **_kwargs):
     calls.append("verify")
 
 async def initialize(report):
@@ -620,7 +656,7 @@ class Bot:
     async def get_me(self):
         return SimpleNamespace(username="bot", first_name="Bot")
 
-async def verify(report):
+async def verify(report, **_kwargs):
     report.add("fail", "database cannot write")
 
 async def initialize(report):
@@ -925,7 +961,7 @@ class Bot:
     async def get_me(self):
         return SimpleNamespace(username="bot", first_name="Bot")
 
-async def verify(report):
+async def verify(report, **_kwargs):
     return None
 
 async def initialize(report):

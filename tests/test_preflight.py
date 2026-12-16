@@ -95,6 +95,46 @@ async def test_token_ok_names_the_bot():
     assert "@thunder_bot" in results[0][1]
 
 
+async def test_boot_token_check_reuses_client_me_without_a_live_probe():
+    class ReusingClient(FakeClient):
+        def __init__(self):
+            super().__init__()
+            self.me = self._me
+            self.live_calls = 0
+
+        async def get_me(self):
+            self.live_calls += 1
+            raise AssertionError("reuse_me must not call get_me")
+
+    client = ReusingClient()
+    results = await preflight.check_bot_token(client, reuse_me=True)
+    assert results[0][0] == preflight.OK
+    assert "@thunder_bot" in results[0][1]
+    assert client.live_calls == 0
+
+
+async def test_default_token_check_still_probes_live():
+    class CountingClient(FakeClient):
+        def __init__(self):
+            super().__init__()
+            self.me = self._me
+            self.live_calls = 0
+
+        async def get_me(self):
+            self.live_calls += 1
+            return self._me
+
+    client = CountingClient()
+    results = await preflight.check_bot_token(client)
+    assert results[0][0] == preflight.OK
+    assert client.live_calls == 1
+
+
+async def test_reuse_me_falls_back_to_live_call_for_fakes_without_me():
+    results = await preflight.check_bot_token(FakeClient(), reuse_me=True)
+    assert results[0][0] == preflight.OK
+
+
 @pytest.mark.parametrize(
     "error_cls",
     [AccessTokenInvalid, AccessTokenExpired, Unauthorized],
@@ -372,6 +412,31 @@ async def test_a_matching_token_id_passes():
     client = FakeClient(member_result=chat_member(ChatMemberStatus.ADMINISTRATOR))
     results = await preflight.check_secondary_client(
         client, "MULTI_TOKEN1", CHANNEL, expected_bot_id=1)
+    assert results[0][0] == preflight.OK
+
+
+async def test_boot_secondary_check_reuses_client_me_without_a_live_probe():
+    class ReusingClient(FakeClient):
+        def __init__(self):
+            super().__init__(member_result=chat_member(ChatMemberStatus.ADMINISTRATOR))
+            self.me = self._me
+            self.live_calls = 0
+
+        async def get_me(self):
+            self.live_calls += 1
+            raise AssertionError("reuse_me must not call get_me")
+
+    client = ReusingClient()
+    results = await preflight.check_secondary_client(
+        client, "MULTI_TOKEN1", CHANNEL, expected_bot_id=1, reuse_me=True)
+    assert results[0][0] == preflight.OK
+    assert client.live_calls == 0
+
+
+async def test_secondary_reuse_me_falls_back_to_live_call_for_fakes():
+    client = FakeClient(member_result=chat_member(ChatMemberStatus.ADMINISTRATOR))
+    results = await preflight.check_secondary_client(
+        client, "MULTI_TOKEN1", CHANNEL, expected_bot_id=1, reuse_me=True)
     assert results[0][0] == preflight.OK
 
 

@@ -241,9 +241,18 @@ def classify_auth_error(exc: BaseException | None, key: str = "BOT_TOKEN") -> st
     return None
 
 
-async def check_bot_token(client) -> list[Result]:
+async def _resolve_me(client, reuse_me: bool):
+    """Use Client.start()'s cached identity when allowed, else probe live."""
+    if reuse_me:
+        me = getattr(client, "me", None)
+        if me is not None:
+            return me
+    return await _timed(client.get_me())
+
+
+async def check_bot_token(client, *, reuse_me: bool = False) -> list[Result]:
     try:
-        me = await _timed(client.get_me())
+        me = await _resolve_me(client, reuse_me)
     except Flood as e:
         return [(WARN, MSG_PREFLIGHT_TOKEN_THROTTLED.format(reason=_describe(e)))]
     except Exception as e:
@@ -382,7 +391,7 @@ def add_host_drift_warnings(report) -> None:
         report.add("warn", f"⚠ {port_note}")
 
 
-async def verify_configuration(report) -> None:
+async def verify_configuration(report, *, reuse_me: bool = False) -> None:
     """Run checks concurrently; only the channel check waits for a sample ID."""
     from Thunder.bot import StreamBot
     from Thunder.utils.database import db
@@ -394,7 +403,7 @@ async def verify_configuration(report) -> None:
             return await check_storage_channel(StreamBot, Var.BIN_CHANNEL, await sample_task)
 
         independent = [
-            check_bot_token(StreamBot),
+            check_bot_token(StreamBot, reuse_me=reuse_me),
             check_owner(StreamBot, Var.OWNER_ID),
             check_database(db),
             check_shortener(
@@ -481,10 +490,11 @@ async def _can_read_history(client, channel_id: int, message_id: int | None = No
 
 
 async def check_secondary_client(client, key: str, channel_id: int,
-                                 expected_bot_id: int | None = None) -> list[Result]:
+                                 expected_bot_id: int | None = None,
+                                 *, reuse_me: bool = False) -> list[Result]:
     """Check a serving secondary client, including its token-prefix bot ID."""
     try:
-        me = await _timed(client.get_me())
+        me = await _resolve_me(client, reuse_me)
     except Flood as e:
         return [(WARN, MSG_PREFLIGHT_SECONDARY_THROTTLED.format(key=key, reason=_describe(e)))]
     except Exception as e:

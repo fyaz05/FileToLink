@@ -239,7 +239,8 @@ async def initialize_clients(report=None):
         if to_check:
             try:
                 outcomes = await asyncio.gather(
-                    *(check_secondary_client(client, key, Var.BIN_CHANNEL, token_bot_id(token))
+                    *(check_secondary_client(client, key, Var.BIN_CHANNEL, token_bot_id(token),
+                                             reuse_me=True)
                       for _cid, key, token, client in to_check),
                     return_exceptions=True,
                 )

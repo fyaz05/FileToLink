@@ -375,8 +375,10 @@ async def _connect_primary():
     """Connect the primary client, retrying one Telegram rate limit per call."""
     await with_flood_retry(lambda: StreamBot.start())
 
-    bot_info = await with_flood_retry(lambda: StreamBot.get_me())
-    StreamBot.me = bot_info
+    bot_info = getattr(StreamBot, "me", None)
+    if bot_info is None:
+        bot_info = await with_flood_retry(lambda: StreamBot.get_me())
+        StreamBot.me = bot_info
     return bot_info
 
 
@@ -413,7 +415,7 @@ async def check_configuration_only():
                                "  Check BOT_TOKEN, API_ID and API_HASH, then try again.")
     else:
         try:
-            await preflight.verify_configuration(report)
+            await preflight.verify_configuration(report, reuse_me=True)
         except Exception as e:
             logger.error(f"Configuration preflight aborted: {e}", exc_info=True)
             report.add("fail", "✖ Configuration preflight could not finish; see the log.")
@@ -468,7 +470,7 @@ async def _start_services(resources: dict):
         raise SystemExit(1) from None
 
     try:
-        await preflight.verify_configuration(report)
+        await preflight.verify_configuration(report, reuse_me=True)
     except Exception as e:
         logger.error(f"   ✖ Configuration preflight failed: {e}", exc_info=True)
         report.add("fail", "✖ Configuration preflight could not finish; see the log.")
