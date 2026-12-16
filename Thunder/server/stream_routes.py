@@ -62,6 +62,7 @@ CORS_HEADERS = {
 }
 
 streamers = {}
+_last_selected_client_id: int | None = None
 
 HEADERS_SENT_KEY = web.RequestKey("thunder_media_headers_sent", bool)
 
@@ -144,8 +145,17 @@ def select_optimal_client() -> tuple[int, ByteStreamer]:
             f"({load_range} active streams). Please retry shortly."
         )
 
-    client_id = min(available_clients, key=lambda x: x[1])[0]
-    return client_id, get_streamer(client_id)
+    global _last_selected_client_id
+    min_load = min(load for _cid, load in available_clients)
+    tied = [cid for cid, load in available_clients if load == min_load]
+    if _last_selected_client_id in tied:
+        index = tied.index(_last_selected_client_id)
+        client_id = tied[(index + 1) % len(tied)]
+    else:
+        client_id = tied[0]
+    streamer = get_streamer(client_id)
+    _last_selected_client_id = client_id
+    return client_id, streamer
 
 
 def get_content_disposition(query: Mapping[str, str]) -> str:

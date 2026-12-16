@@ -3,6 +3,7 @@ import pytest
 from aiohttp import web
 
 from Thunder.bot import work_loads
+from Thunder.server import stream_routes as sr
 from Thunder.server.exceptions import InvalidHash
 from Thunder.server.stream_routes import (
     MAX_CONCURRENT_PER_CLIENT,
@@ -163,6 +164,10 @@ class TestContentDisposition:
 
 
 class TestSelectOptimalClient:
+    @pytest.fixture(autouse=True)
+    def reset_cursor(self, monkeypatch):
+        monkeypatch.setattr(sr, "_last_selected_client_id", None)
+
     def test_picks_least_loaded(self, monkeypatch):
         work_loads.clear()
         work_loads[0] = 5
@@ -171,6 +176,54 @@ class TestSelectOptimalClient:
             "Thunder.server.stream_routes.get_streamer", lambda cid: object())
         client_id, _ = select_optimal_client()
         assert client_id == 1
+
+    def test_rotates_tied_clients(self, monkeypatch):
+        work_loads.clear()
+        work_loads[0] = 0
+        work_loads[1] = 0
+        work_loads[2] = 0
+        monkeypatch.setattr(sr, "get_streamer", lambda cid: object())
+        picks = [select_optimal_client()[0] for _ in range(6)]
+        assert picks == [0, 1, 2, 0, 1, 2]
+
+    def test_lower_load_beats_rotation(self, monkeypatch):
+        work_loads.clear()
+        work_loads[0] = 2
+        work_loads[1] = 2
+        work_loads[2] = 1
+        monkeypatch.setattr(sr, "get_streamer", lambda cid: object())
+        assert select_optimal_client()[0] == 2
+        work_loads[2] = 3
+        assert select_optimal_client()[0] == 0
+        assert select_optimal_client()[0] == 1
+
+    def test_cursor_falls_back_when_client_is_removed(self, monkeypatch):
+        work_loads.clear()
+        work_loads[0] = 0
+        work_loads[1] = 0
+        monkeypatch.setattr(sr, "get_streamer", lambda cid: object())
+        assert select_optimal_client()[0] == 0
+        work_loads.pop(0)
+        work_loads[2] = 0
+        assert select_optimal_client()[0] == 1
+        assert select_optimal_client()[0] == 2
+
+    def test_selection_never_changes_primary_load_or_rejected_state(self, monkeypatch):
+        work_loads.clear()
+        work_loads[0] = 3
+        work_loads[1] = 3
+        monkeypatch.setattr(sr, "get_streamer", lambda cid: object())
+        assert select_optimal_client()[0] == 0
+        assert work_loads[0] == 3
+        assert select_optimal_client()[0] == 1
+        assert work_loads[0] == 3
+
+        work_loads[0] = MAX_CONCURRENT_PER_CLIENT
+        work_loads[1] = MAX_CONCURRENT_PER_CLIENT
+        with pytest.raises(web.HTTPServiceUnavailable):
+            select_optimal_client()
+        assert work_loads[0] == MAX_CONCURRENT_PER_CLIENT
+        assert sr._last_selected_client_id == 1
 
     def test_raises_when_all_clients_saturated(self):
         work_loads.clear()
