@@ -442,6 +442,94 @@ async def test_force_channel_member_check_failure_warns_but_never_fails():
     assert "readable" not in text, "do not claim the channel was readable"
 
 
+async def test_force_channel_checks_run_concurrently():
+    both_started = asyncio.Event()
+    release = asyncio.Event()
+
+    class ConcurrentClient(FakeClient):
+        def __init__(self):
+            super().__init__()
+            self.active = 0
+            self.peak = 0
+
+        async def _wait(self):
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+            if self.active == 2:
+                both_started.set()
+            await release.wait()
+            self.active -= 1
+
+        async def get_chat(self, chat_id):
+            await self._wait()
+            return object()
+
+        async def get_chat_member(self, chat_id, user_id):
+            await self._wait()
+            return chat_member(ChatMemberStatus.MEMBER)
+
+    client = ConcurrentClient()
+    task = asyncio.create_task(preflight.check_force_channel(client, CHANNEL))
+    await asyncio.wait_for(both_started.wait(), timeout=1)
+    release.set()
+    results = await task
+    assert client.peak == 2
+    assert results[0][0] == preflight.OK
+
+
+async def test_force_channel_member_check_fires_when_chat_check_fails():
+    class FailingChatClient(FakeClient):
+        def __init__(self):
+            super().__init__()
+            self.member_calls = 0
+
+        async def get_chat(self, chat_id):
+            raise PeerIdInvalid()
+
+        async def get_chat_member(self, chat_id, user_id):
+            self.member_calls += 1
+            return chat_member(ChatMemberStatus.MEMBER)
+
+    client = FailingChatClient()
+    results = await preflight.check_force_channel(client, CHANNEL)
+    assert client.member_calls == 1
+    assert results[0][0] == preflight.WARN
+    assert "FORCE_CHANNEL_ID" in results[0][1]
+
+
+async def test_force_channel_chat_warning_wins_over_member_failure():
+    class FailingBothClient(FakeClient):
+        async def get_chat(self, chat_id):
+            raise PeerIdInvalid()
+
+        async def get_chat_member(self, chat_id, user_id):
+            raise UserNotParticipant()
+
+    results = await preflight.check_force_channel(FailingBothClient(), CHANNEL)
+    assert results[0] == (
+        preflight.WARN,
+        preflight.MSG_PREFLIGHT_FORCE_INACCESSIBLE.format(channel_id=CHANNEL),
+    )
+
+
+async def test_force_channel_cancellation_is_not_reported_as_a_warning():
+    started = asyncio.Event()
+
+    class BlockingClient(FakeClient):
+        async def get_chat(self, chat_id):
+            started.set()
+            await asyncio.Event().wait()
+
+        async def get_chat_member(self, chat_id, user_id):
+            await asyncio.Event().wait()
+
+    task = asyncio.create_task(preflight.check_force_channel(BlockingClient(), CHANNEL))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
 async def test_secondary_client_not_in_channel_fails_and_names_the_key():
     client = FakeClient(member_error=UserNotParticipant())
     results = await preflight.check_secondary_client(client, "MULTI_TOKEN1", CHANNEL)

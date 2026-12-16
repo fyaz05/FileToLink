@@ -362,21 +362,25 @@ async def check_owner(client, owner_id: int) -> list[Result]:
 
 
 async def check_force_channel(client, channel_id: int) -> list[Result]:
-    try:
-        await _timed(client.get_chat(channel_id))
-    except Exception as e:
-        if is_transient(e):
-            return [(WARN, f"⚠ FORCE_CHANNEL_ID {channel_id}: could not be checked ({_describe(e, 'Telegram')}).")]
+    chat_result, member_result = await asyncio.gather(
+        _timed(client.get_chat(channel_id)),
+        _timed(client.get_chat_member(channel_id, "me")),
+        return_exceptions=True,
+    )
+    for outcome in (chat_result, member_result):
+        if isinstance(outcome, BaseException) and not isinstance(outcome, Exception):
+            raise outcome
+    if isinstance(chat_result, Exception):
+        if is_transient(chat_result):
+            return [(WARN, f"⚠ FORCE_CHANNEL_ID {channel_id}: could not be checked "
+                           f"({_describe(chat_result, 'Telegram')}).")]
         return [(WARN, MSG_PREFLIGHT_FORCE_INACCESSIBLE.format(channel_id=channel_id))]
-
-    try:
-        await _timed(client.get_chat_member(channel_id, "me"))
-    except UserNotParticipant:
+    if isinstance(member_result, UserNotParticipant):
         return [(WARN, MSG_PREFLIGHT_FORCE_NOT_MEMBER.format(channel_id=channel_id))]
-    except Exception as e:
+    if isinstance(member_result, Exception):
         # Optional feature: probe failures only warn.
         return [(WARN, f"⚠ FORCE_CHANNEL_ID {channel_id}: could not check membership "
-                       f"({_describe(e, 'Telegram')}).")]
+                       f"({_describe(member_result, 'Telegram')}).")]
     return [(OK, f"FORCE_CHANNEL_ID {channel_id} readable, bot is a member")]
 
 
