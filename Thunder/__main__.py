@@ -232,12 +232,13 @@ async def _cleanup_services(resources: dict) -> None:
                 interrupted = True
                 task.cancel()
 
-    async def step(name: str, operation, *, reserve_db: bool = False):
+    async def step(name: str, operation, *, reserve_db: bool = False, limit: float | None = None):
         # One failed or cancelled cleanup step must not skip the remaining ones.
         nonlocal interrupted
-        timeout = max(remaining(), 1.0) if reserve_db else remaining_for_work()
+        if limit is None:
+            limit = max(remaining(), 1.0) if reserve_db else remaining_for_work()
         try:
-            await asyncio.wait_for(operation(), timeout=timeout)
+            await asyncio.wait_for(operation(), timeout=limit)
         except TimeoutError:
             logger.warning(f"{name} timed out during cleanup; continuing")
         except asyncio.CancelledError:
@@ -255,6 +256,17 @@ async def _cleanup_services(resources: dict) -> None:
     app_runner = resources.get("app_runner")
     if app_runner is not None:
         await step("web server cleanup", app_runner.cleanup)
+
+    prewarm = resources.get("prewarm")
+    if prewarm is not None:
+        cancel_prewarm = getattr(prewarm, "cancel", None)
+        if callable(cancel_prewarm):
+            cancel_prewarm()
+        await step(
+            "prewarm cleanup",
+            prewarm.aclose,
+            limit=min(REQUEST_CANCEL_SECONDS, remaining_for_work()),
+        )
 
     background_tasks = resources.get("background_tasks", [])
     await step("rate limiter shutdown", rate_limiter.shutdown)
@@ -371,6 +383,15 @@ async def cleanup_services(resources: dict) -> None:
         raise asyncio.CancelledError
 
 
+def start_prewarm() -> preflight.Prewarm:
+    return preflight.Prewarm(
+        db,
+        Var.SHORTEN_ENABLED or Var.SHORTEN_MEDIA_LINKS,
+        Var.URL_SHORTENER_SITE,
+        Var.URL_SHORTENER_API_KEY,
+    )
+
+
 async def _connect_primary():
     """Connect the primary client, retrying one Telegram rate limit per call."""
     await with_flood_retry(lambda: StreamBot.start())
@@ -402,31 +423,35 @@ async def start_secondary_clients(base_report: preflight.Report, summary: dict) 
 async def check_configuration_only():
     report = preflight.Report()
     exit_code = 1
+    prewarm = start_prewarm()
 
     try:
-        await _connect_primary()
-    except Exception as e:
-        msg = preflight.classify_auth_error(e)
-        if msg is not None:
-            report.add("fail", msg)
-        else:
-            logger.error(f"Configuration check could not connect to Telegram: {e}", exc_info=True)
-            report.add("fail", f"✖ Could not connect to Telegram ({type(e).__name__}: {e}).\n"
-                               "  Check BOT_TOKEN, API_ID and API_HASH, then try again.")
-    else:
         try:
-            await preflight.verify_configuration(report, reuse_me=True)
+            await _connect_primary()
         except Exception as e:
-            logger.error(f"Configuration preflight aborted: {e}", exc_info=True)
-            report.add("fail", "✖ Configuration preflight could not finish; see the log.")
+            msg = preflight.classify_auth_error(e)
+            if msg is not None:
+                report.add("fail", msg)
+            else:
+                logger.error(f"Configuration check could not connect to Telegram: {e}", exc_info=True)
+                report.add("fail", f"✖ Could not connect to Telegram ({type(e).__name__}: {e}).\n"
+                                   "  Check BOT_TOKEN, API_ID and API_HASH, then try again.")
         else:
-            if not report.failures:
-                try:
-                    await initialize_clients(report)
-                except Exception as e:
-                    logger.error(f"Secondary client initialization aborted: {e}", exc_info=True)
-                    report.add("fail", "✖ Secondary client initialization could not finish; see the log.")
-        exit_code = 1 if report.failures else 0
+            try:
+                await preflight.verify_configuration(report, prewarm=prewarm, reuse_me=True)
+            except Exception as e:
+                logger.error(f"Configuration preflight aborted: {e}", exc_info=True)
+                report.add("fail", "✖ Configuration preflight could not finish; see the log.")
+            else:
+                if not report.failures:
+                    try:
+                        await initialize_clients(report)
+                    except Exception as e:
+                        logger.error(f"Secondary client initialization aborted: {e}", exc_info=True)
+                        report.add("fail", "✖ Secondary client initialization could not finish; see the log.")
+            exit_code = 1 if report.failures else 0
+    finally:
+        await prewarm.aclose()
 
     logger.info(report.render(verbose=VERBOSE, corrections=CORRECTIONS))
     raise SystemExit(exit_code)
@@ -451,6 +476,8 @@ async def _start_services(resources: dict):
     print("╔════════════════ INITIALIZING BOT SERVICES ════════════════╗")
 
     report = preflight.Report()
+    prewarm = start_prewarm()
+    resources["prewarm"] = prewarm
     print("   ▶ Starting Telegram Bot initialization...")
     try:
         bot_info = await _connect_primary()
@@ -470,7 +497,7 @@ async def _start_services(resources: dict):
         raise SystemExit(1) from None
 
     try:
-        await preflight.verify_configuration(report, reuse_me=True)
+        await preflight.verify_configuration(report, prewarm=prewarm, reuse_me=True)
     except Exception as e:
         logger.error(f"   ✖ Configuration preflight failed: {e}", exc_info=True)
         report.add("fail", "✖ Configuration preflight could not finish; see the log.")

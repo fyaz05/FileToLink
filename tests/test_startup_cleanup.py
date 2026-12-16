@@ -201,6 +201,12 @@ entry.rate_limiter.shutdown = shutdown
 entry.drain_background_touch_tasks = drain
 entry.db.close = close
 
+class Prewarm:
+    async def aclose(self):
+        return None
+
+entry.start_prewarm = lambda: Prewarm()
+
 try:
     entry.LOOP.run_until_complete(entry.start_services())
 except SystemExit as exc:
@@ -209,6 +215,127 @@ else:
     raise AssertionError("startup should fail")
 
 assert calls == ["limiter", "clients", "touches", "database"], calls
+from Thunder.utils.logger import listener
+listener.stop()
+entry.LOOP.close()
+print("CLEANUP_OK")
+''')
+
+
+def test_early_primary_failure_cancels_prewarm_tasks_before_database_close():
+    run_probe(r'''
+import asyncio
+import Thunder.__main__ as entry
+
+calls = []
+
+class Prewarm:
+    def __init__(self):
+        self.tasks = []
+
+    async def aclose(self):
+        calls.append("prewarm")
+        for task in self.tasks:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*self.tasks, return_exceptions=True)
+
+class Client:
+    async def start(self):
+        raise RuntimeError("telegram unavailable")
+
+async def cleanup_clients():
+    calls.append("clients")
+
+async def shutdown():
+    calls.append("limiter")
+
+async def drain():
+    calls.append("touches")
+
+async def close():
+    calls.append("database")
+
+entry.CHECK_ONLY = False
+entry.StreamBot = Client()
+entry.cleanup_clients = cleanup_clients
+entry.rate_limiter.shutdown = shutdown
+entry.drain_background_touch_tasks = drain
+entry.db.close = close
+
+async def slow_probe():
+    try:
+        await asyncio.Event().wait()
+    finally:
+        calls.append("probe_cancelled")
+
+async def main():
+    prewarm = Prewarm()
+    prewarm.tasks.append(asyncio.create_task(slow_probe(), name="prewarm_database"))
+    entry.start_prewarm = lambda: prewarm
+    try:
+        await entry.start_services()
+    except SystemExit as exc:
+        assert exc.code == 1
+    else:
+        raise AssertionError("startup should fail")
+    assert calls[0] == "prewarm", calls
+    assert "probe_cancelled" in calls, calls
+    assert calls[-1] == "database", calls
+    assert prewarm.tasks[0].done() and prewarm.tasks[0].cancelled()
+    print("CLEANUP_OK")
+
+entry.LOOP.run_until_complete(main())
+from Thunder.utils.logger import listener
+listener.stop()
+entry.LOOP.close()
+''')
+
+
+def test_prewarm_cleanup_is_bounded_before_database_close():
+    run_probe(r'''
+import asyncio
+import Thunder.__main__ as entry
+
+calls = []
+
+class StubbornPrewarm:
+    def cancel(self):
+        calls.append("cancel")
+
+    async def aclose(self):
+        calls.append("prewarm")
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            calls.append("prewarm_cancelled")
+            raise
+
+async def noop():
+    return None
+
+async def close():
+    calls.append("database")
+
+entry.CLEANUP_BUDGET_SECONDS = 1.0
+entry.DB_CLOSE_RESERVE_SECONDS = 0.2
+entry.SHORTENER_CLOSE_SECONDS = 0.1
+entry.REQUEST_CANCEL_SECONDS = 0.05
+entry.StreamBot = type("Client", (), {"is_initialized": False, "is_connected": False})()
+entry.rate_limiter.shutdown = noop
+entry.cleanup_clients = noop
+entry.drain_background_touch_tasks = noop
+entry.db.close = close
+
+async def main():
+    await entry.cleanup_services({
+        "app_runner": None,
+        "background_tasks": [],
+        "prewarm": StubbornPrewarm(),
+    })
+    assert calls == ["cancel", "prewarm", "prewarm_cancelled", "database"], calls
+
+entry.LOOP.run_until_complete(main())
 from Thunder.utils.logger import listener
 listener.stop()
 entry.LOOP.close()
@@ -364,6 +491,12 @@ entry.rate_limiter.shutdown = shutdown
 entry.drain_background_touch_tasks = drain
 entry.db.close = close
 
+class Prewarm:
+    async def aclose(self):
+        return None
+
+entry.start_prewarm = lambda: Prewarm()
+
 async def main():
     task = asyncio.create_task(entry.start_services())
     try:
@@ -455,6 +588,12 @@ entry.StreamBot = Bot()
 entry.preflight.verify_configuration = verify
 entry.initialize_clients = initialize
 entry.asyncio.sleep = no_sleep
+
+class Prewarm:
+    async def aclose(self):
+        return None
+
+entry.start_prewarm = lambda: Prewarm()
 try:
     entry.LOOP.run_until_complete(entry.check_configuration_only())
 except SystemExit as exc:
@@ -495,6 +634,12 @@ entry.preflight.verify_configuration = verify
 entry.initialize_clients = fail_secondaries
 entry.logger.info = lambda text: logs.append(text)
 entry.logger.error = lambda *args, **kwargs: None
+
+class Prewarm:
+    async def aclose(self):
+        return None
+
+entry.start_prewarm = lambda: Prewarm()
 try:
     entry.LOOP.run_until_complete(entry.check_configuration_only())
 except SystemExit as exc:
@@ -517,6 +662,12 @@ from pyrogram.errors import AccessTokenExpired, AccessTokenInvalid, ApiIdInvalid
 import Thunder.__main__ as entry
 
 entry.logger.error = lambda *args, **kwargs: None
+
+class Prewarm:
+    async def aclose(self):
+        return None
+
+entry.start_prewarm = lambda: Prewarm()
 
 for error_cls, expected in (
     (AccessTokenInvalid, ("rejected this token", "BOT_TOKEN")),
@@ -604,6 +755,12 @@ entry.preflight.verify_configuration = verify
 entry.initialize_clients = initialize
 entry.logger.error = lambda *args, **kwargs: None
 
+class Prewarm:
+    async def aclose(self):
+        return None
+
+entry.start_prewarm = lambda: Prewarm()
+
 for fail_in_get_me in (False, True):
     for error_cls, expected in (
         (AccessTokenInvalid, ("rejected this token", "BOT_TOKEN")),
@@ -669,6 +826,12 @@ entry.preflight.verify_configuration = verify
 entry.initialize_clients = initialize
 entry.logger.info = lambda *args, **kwargs: None
 entry.logger.error = lambda *args, **kwargs: None
+
+class Prewarm:
+    async def aclose(self):
+        return None
+
+entry.start_prewarm = lambda: Prewarm()
 try:
     entry.LOOP.run_until_complete(entry._start_services({"app_runner": None, "background_tasks": []}))
 except SystemExit as exc:
@@ -999,6 +1162,12 @@ entry.web.TCPSite = Site
 entry.set_commands = stop_after_bind
 entry.logger.info = lambda *args, **kwargs: None
 entry.logger.error = lambda *args, **kwargs: None
+
+class Prewarm:
+    async def aclose(self):
+        return None
+
+entry.start_prewarm = lambda: Prewarm()
 
 async def main():
     try:

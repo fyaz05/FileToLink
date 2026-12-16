@@ -221,6 +221,33 @@ async def _timed(coro, seconds: int = CHECK_TIMEOUT_SECONDS):
     return await asyncio.wait_for(coro, timeout=seconds)
 
 
+class Prewarm:
+    """Cold probes started before verification consumes them."""
+
+    def __init__(self, database, shortener_enabled: bool, shortener_site: str, shortener_key: str):
+        self.database_task: asyncio.Task[list[Result]] = asyncio.create_task(
+            check_database(database), name="prewarm_database")
+        self.sample_task: asyncio.Task[int | None] = asyncio.create_task(
+            sample_message_id(database), name="prewarm_sample_message")
+        self.shortener_task: asyncio.Task[list[Result]] = asyncio.create_task(
+            check_shortener(shortener_enabled, shortener_site, shortener_key),
+            name="prewarm_shortener",
+        )
+
+    @property
+    def tasks(self) -> tuple[asyncio.Task, ...]:
+        return (self.database_task, self.sample_task, self.shortener_task)
+
+    def cancel(self) -> None:
+        for task in self.tasks:
+            if not task.done():
+                task.cancel()
+
+    async def aclose(self) -> None:
+        self.cancel()
+        await asyncio.gather(*self.tasks, return_exceptions=True)
+
+
 # -- primary client -------------------------------------------------------------
 
 TOKEN_REJECTED_ERRORS = (AccessTokenExpired, AccessTokenInvalid, Unauthorized)
@@ -418,27 +445,40 @@ def add_host_drift_warnings(report) -> None:
         report.add("warn", f"⚠ {port_note}")
 
 
-async def verify_configuration(report, *, reuse_me: bool = False) -> None:
+async def verify_configuration(
+    report,
+    *,
+    prewarm: Prewarm | None = None,
+    reuse_me: bool = False,
+) -> None:
     """Run checks concurrently; only the channel check waits for a sample ID."""
     from Thunder.bot import StreamBot
     from Thunder.utils.database import db
     from Thunder.vars import Var
 
-    sample_task = asyncio.create_task(sample_message_id(db))
+    sample_task = (
+        prewarm.sample_task if prewarm is not None else asyncio.create_task(sample_message_id(db))
+    )
     interrupted = False
     try:
         async def check_channel():
             return await check_storage_channel(StreamBot, Var.BIN_CHANNEL, sample_task)
 
-        independent = [
-            check_bot_token(StreamBot, reuse_me=reuse_me),
-            check_owner(StreamBot, Var.OWNER_ID),
-            check_database(db),
-            check_shortener(
+        database_check = prewarm.database_task if prewarm is not None else check_database(db)
+        shortener_check = (
+            prewarm.shortener_task
+            if prewarm is not None
+            else check_shortener(
                 Var.SHORTEN_ENABLED or Var.SHORTEN_MEDIA_LINKS,
                 Var.URL_SHORTENER_SITE,
                 Var.URL_SHORTENER_API_KEY,
-            ),
+            )
+        )
+        independent = [
+            check_bot_token(StreamBot, reuse_me=reuse_me),
+            check_owner(StreamBot, Var.OWNER_ID),
+            database_check,
+            shortener_check,
         ]
         if Var.FORCE_CHANNEL_ID:
             independent.append(check_force_channel(StreamBot, Var.FORCE_CHANNEL_ID))

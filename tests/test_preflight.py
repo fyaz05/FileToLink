@@ -948,6 +948,103 @@ async def test_verification_propagates_a_cancelled_check_instead_of_warning(monk
         await preflight.verify_configuration(preflight.Report())
 
 
+async def test_prewarm_starts_all_checks_immediately(monkeypatch):
+    started = set()
+    release = asyncio.Event()
+
+    async def blocking(name, result):
+        started.add(name)
+        await release.wait()
+        return result
+
+    async def fake_database(database):
+        return await blocking("database", [(preflight.OK, "db")])
+
+    async def fake_sample(database):
+        return await blocking("sample", 5)
+
+    async def fake_shortener(enabled, site, key):
+        return await blocking("shortener", [(preflight.OK, "short")])
+
+    monkeypatch.setattr(preflight, "check_database", fake_database)
+    monkeypatch.setattr(preflight, "sample_message_id", fake_sample)
+    monkeypatch.setattr(preflight, "check_shortener", fake_shortener)
+    prewarm = preflight.Prewarm(object(), True, "site", "key")
+    await asyncio.sleep(0)
+    assert started == {"database", "sample", "shortener"}
+    release.set()
+    await asyncio.sleep(0)
+    await prewarm.aclose()
+
+
+async def test_prewarm_aclose_cancels_pending_checks(monkeypatch):
+    cancelled = []
+
+    async def blocking(name):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.append(name)
+
+    async def fake_database(database):
+        await blocking("database")
+
+    async def fake_sample(database):
+        await blocking("sample")
+
+    async def fake_shortener(enabled, site, key):
+        await blocking("shortener")
+
+    monkeypatch.setattr(preflight, "check_database", fake_database)
+    monkeypatch.setattr(preflight, "sample_message_id", fake_sample)
+    monkeypatch.setattr(preflight, "check_shortener", fake_shortener)
+    prewarm = preflight.Prewarm(object(), False, "", "")
+    await asyncio.sleep(0)
+    await prewarm.aclose()
+    assert sorted(cancelled) == ["database", "sample", "shortener"]
+    assert all(task.done() and task.cancelled() for task in prewarm.tasks)
+
+
+async def test_verification_consumes_prewarm_results_without_rerunning_checks(monkeypatch):
+    from Thunder.vars import Var
+
+    calls = {"database": 0, "sample": 0, "shortener": 0}
+
+    async def fake_database(database):
+        calls["database"] += 1
+        return [(preflight.OK, "database ok")]
+
+    async def fake_sample(database):
+        calls["sample"] += 1
+        return 5
+
+    async def fake_shortener(enabled, site, key):
+        calls["shortener"] += 1
+        return [(preflight.OK, "shortener ok")]
+
+    async def quick(*args, **kwargs):
+        return []
+
+    async def channel(*args, **kwargs):
+        return [(preflight.OK, "channel ok")]
+
+    monkeypatch.setattr(Var, "FORCE_CHANNEL_ID", 0)
+    monkeypatch.setattr(preflight, "check_database", fake_database)
+    monkeypatch.setattr(preflight, "sample_message_id", fake_sample)
+    monkeypatch.setattr(preflight, "check_shortener", fake_shortener)
+    monkeypatch.setattr(preflight, "check_bot_token", quick)
+    monkeypatch.setattr(preflight, "check_owner", quick)
+    monkeypatch.setattr(preflight, "check_storage_channel", channel)
+    prewarm = preflight.Prewarm(object(), True, "site", "key")
+    report = preflight.Report()
+    await preflight.verify_configuration(report, prewarm=prewarm)
+    assert calls == {"database": 1, "sample": 1, "shortener": 1}
+    texts = [text for _status, text in report.results]
+    assert "database ok" in texts
+    assert "shortener ok" in texts
+    assert "channel ok" in texts
+
+
 async def test_normal_early_return_lets_the_sample_lookup_finish(monkeypatch):
     from Thunder.vars import Var
 
