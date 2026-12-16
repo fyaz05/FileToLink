@@ -171,6 +171,81 @@ def test_status_exposes_the_startup_check_counts():
     asyncio.run(run())
 
 
+def test_status_reports_ready_and_degraded_readiness():
+    import aiohttp
+    from aiohttp import web
+
+    from Thunder.server import stream_routes as sr
+    from Thunder.utils import preflight
+
+    async def run():
+        report = preflight.Report()
+        report.add(preflight.OK, "fine")
+        summary = sr.configuration_summary(report)
+        assert summary["ready"] is True
+        assert summary["degraded"] is False
+        assert summary["indexes_ok"] is None
+
+        sr.set_indexes_ok(summary, False)
+        assert summary["ready"] is False
+        assert summary["degraded"] is True
+        assert summary["indexes_ok"] is False
+
+        sr.set_indexes_ok(summary, True)
+        assert summary["ready"] is True
+        assert summary["degraded"] is False
+
+        app = web.Application()
+        app.add_routes(sr.routes)
+        app[sr.CONFIGURATION_STATUS_KEY] = summary
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(f"http://127.0.0.1:{site.port}/status") as response:
+                    payload = await response.json()
+        finally:
+            await runner.cleanup()
+
+        assert payload["server"]["status"] == "ready"
+        assert payload["configuration"]["ready"] is True
+        assert payload["configuration"]["degraded"] is False
+        assert payload["configuration"]["indexes_ok"] is True
+
+    asyncio.run(run())
+
+
+def test_status_reports_degraded_for_warnings_and_preserves_index_state():
+    from Thunder.server import stream_routes as sr
+    from Thunder.utils import preflight
+
+    report = preflight.Report()
+    report.add(preflight.OK, "fine")
+    summary = sr.configuration_summary(report)
+    sr.set_indexes_ok(summary, False)
+    sr.refresh_configuration_summary(summary, report)
+    assert summary["indexes_ok"] is False
+    assert summary["ready"] is False
+    assert summary["degraded"] is True
+
+    report.add(preflight.WARN, "⚠ optional provider unavailable")
+    sr.refresh_configuration_summary(summary, report)
+    assert summary["warnings"] == 1
+    assert summary["ready"] is False
+    assert summary["degraded"] is True
+
+
+def test_uptime_uses_the_monotonic_clock(monkeypatch):
+    import Thunder
+
+    monkeypatch.setattr(Thunder, "StartMonotonic", 100.0)
+    monkeypatch.setattr(Thunder.time, "monotonic", lambda: 112.5)
+    monkeypatch.setattr(Thunder.time, "time", lambda: 9_999_999.0)
+    assert Thunder.uptime_seconds() == 12.5
+
+
 def test_install_requirements_falls_back_from_pip_to_uv(tmp_path, monkeypatch):
     module = load_update()
     stub_installers(monkeypatch, module)

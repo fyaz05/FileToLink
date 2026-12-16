@@ -293,17 +293,6 @@ async def test_early_channel_failure_does_not_await_the_sample_lookup():
     assert probe.awaited is False
 
 
-async def test_an_early_return_closes_an_unawaited_sample_coroutine():
-    async def sample():
-        return 5
-
-    coroutine = sample()
-    client = FakeClient(member_error=UserNotParticipant())
-    results = await preflight.check_storage_channel(client, CHANNEL, coroutine)
-    assert results[0][0] == preflight.FAIL
-    assert coroutine.cr_frame is None
-
-
 async def test_an_invalid_sample_message_id_still_confirms_read_access():
     client = FakeClient(
         member_result=chat_member(ChatMemberStatus.ADMINISTRATOR),
@@ -926,6 +915,40 @@ async def test_cancelling_verification_also_cancels_the_sample_message_lookup(mo
     with pytest.raises(asyncio.CancelledError):
         await task
     assert sample_cancelled.is_set()
+
+
+async def test_cancelling_verification_during_the_sample_lookup_grace_propagates(monkeypatch):
+    from Thunder.vars import Var
+
+    sample_started = asyncio.Event()
+    grace_started = asyncio.Event()
+
+    async def quick(*args, **kwargs):
+        return []
+
+    async def sample_lookup(database):
+        sample_started.set()
+        await asyncio.Event().wait()
+
+    def mark_grace(report):
+        grace_started.set()
+
+    monkeypatch.setattr(Var, "FORCE_CHANNEL_ID", 0)
+    monkeypatch.setattr(preflight, "sample_message_id", sample_lookup)
+    monkeypatch.setattr(preflight, "check_bot_token", quick)
+    monkeypatch.setattr(preflight, "check_owner", quick)
+    monkeypatch.setattr(preflight, "check_database", quick)
+    monkeypatch.setattr(preflight, "check_shortener", quick)
+    monkeypatch.setattr(preflight, "check_storage_channel", quick)
+    monkeypatch.setattr(preflight, "add_host_drift_warnings", mark_grace)
+
+    task = asyncio.create_task(preflight.verify_configuration(preflight.Report()))
+    await sample_started.wait()
+    await grace_started.wait()
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
 
 
 async def test_verification_propagates_a_cancelled_check_instead_of_warning(monkeypatch):

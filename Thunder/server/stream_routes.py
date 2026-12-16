@@ -527,22 +527,25 @@ async def status_endpoint(request):
 CONFIGURATION_STATUS_KEY = web.AppKey("configuration_status", dict)
 
 
-def _readiness(warnings: int, failures: int, indexes_ok: bool | None) -> bool:
-    return warnings == 0 and failures == 0 and indexes_ok is not False
+def _mark_readiness(target: dict) -> None:
+    ready = (
+        target.get("warnings", 0) == 0
+        and target.get("failures", 0) == 0
+        and target.get("indexes_ok") is not False
+    )
+    target["ready"] = ready
+    target["degraded"] = not ready
 
 
 def configuration_summary(report, *, indexes_ok: bool | None = None) -> dict:
-    warnings = len(report.warnings) if report else 0
-    failures = len(report.failures) if report else 0
-    ready = _readiness(warnings, failures, indexes_ok)
-    return {
-        "ready": ready,
-        "degraded": not ready,
+    summary = {
         "passed": len(report.passed) if report else 0,
-        "warnings": warnings,
-        "failures": failures,
+        "warnings": len(report.warnings) if report else 0,
+        "failures": len(report.failures) if report else 0,
         "indexes_ok": indexes_ok,
     }
+    _mark_readiness(summary)
+    return summary
 
 
 def refresh_configuration_summary(target: dict, report) -> None:
@@ -552,14 +555,10 @@ def refresh_configuration_summary(target: dict, report) -> None:
     target.update(configuration_summary(report, indexes_ok=indexes_ok))
 
 
-def set_indexes_ok(target: dict | None, ok: bool) -> None:
+def set_indexes_ok(target: dict, ok: bool) -> None:
     """Record the background index build result in the live summary."""
-    if target is None:
-        return
     target["indexes_ok"] = ok
-    ready = _readiness(target.get("warnings", 0), target.get("failures", 0), ok)
-    target["ready"] = ready
-    target["degraded"] = not ready
+    _mark_readiness(target)
 
 
 @routes.options("/status")

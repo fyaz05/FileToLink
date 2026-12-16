@@ -11,7 +11,7 @@ bash thunder.sh
 python3 update.py
 ```
 
-Add `--verbose` to either Python command for full check output. Logs go to `Thunder/logs/bot.txt` (`$TMPDIR/thunder/logs/bot.txt` fallback); `/status` serves live health and cached worker counts.
+Add `--verbose` to either Python command for full check output. Logs go to `Thunder/logs/bot.txt` (`$TMPDIR/thunder/logs/bot.txt` fallback); `/status` serves cached startup counts and monotonic uptime (`server.status` is `ready` or `degraded`; `configuration` exposes `passed`, `warnings`, `failures`, `indexes_ok`, `ready`, `degraded`).
 
 `update.py` exit codes: `0` updated/skipped; `1` safe abort (dependencies untouched); `2` install/validation failed after an installer ran; `3` another updater holds the lock. `thunder.sh` refuses to start on `2`/`3`.
 
@@ -35,7 +35,7 @@ Plugins: `admin.py`, `common.py`, `stream.py`, `callbacks.py`.
 2. `utils/preflight.py` checks Telegram bot token, channel rights, DB connection/writes, owner, force channel, and shortener (definite failures stop startup; transient failures warn). `$PORT` binds before secondary clients start in a background task, then checks the public URL.
 3. `utils/channel_watch.py` reports access transitions every `CHANNEL_WATCH_INTERVAL` seconds (`0` disables).
 
-`utils/public_host.py` resolves `FQDN` or platform variables and flags missing-host/port drift. Independent checks run concurrently (`gather(..., return_exceptions=True)`); only the channel check waits for a stored message ID. `/doctor` reruns stage 2, public URL, and secondary checks; `--check` skips public URL.
+`utils/public_host.py` resolves `FQDN` or platform variables and flags missing-host/port drift. Independent checks run concurrently (`gather(..., return_exceptions=True)`); only the channel check waits for a stored message ID. `/doctor` reruns stage 2, public URL, and secondary checks; `--check` skips public URL. Any preflight WARN or failed index build degrades `/status` (`ready: false`) even while serving; this replaces the old `server.status: "operational"` shape.
 
 ## Gotchas
 

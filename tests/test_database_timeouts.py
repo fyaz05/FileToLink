@@ -11,7 +11,6 @@ from Thunder.utils import database, preflight, tokens
 from Thunder.utils.timeouts import (
     DB_BULK_TIMEOUT_SECONDS,
     DB_OPERATION_TIMEOUT_SECONDS,
-    DB_SAMPLE_MAX_TIME_MS,
     DB_SAMPLE_TIMEOUT_SECONDS,
     DB_SAMPLE_WAIT_SECONDS,
     db_timeout,
@@ -96,9 +95,7 @@ async def test_sample_lookup_runs_under_its_own_budget():
     assert queries == [(({},), {
         "sort": [("created_at", -1)],
         "projection": {"canonical_message_id": 1},
-        "max_time_ms": DB_SAMPLE_MAX_TIME_MS,
     })]
-    assert 750 <= DB_SAMPLE_MAX_TIME_MS <= 1500
     assert DB_SAMPLE_TIMEOUT_SECONDS < DB_SAMPLE_WAIT_SECONDS
 
 

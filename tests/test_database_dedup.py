@@ -135,6 +135,28 @@ async def test_ensure_indexes_raises_first_failure_after_attempting_the_rest():
     assert db.preflight_col.indexes
 
 
+class LeakyFailureCollection(FakeCollection):
+    async def create_index(self, *args, **kwargs):
+        raise OperationFailure("mongodb://user:secret@host/db failed", code=85)
+
+
+async def test_index_failure_log_keeps_diagnostic_fields_without_credentials(monkeypatch):
+    from Thunder.utils import database
+
+    logged = []
+    monkeypatch.setattr(
+        database.logger, "error", lambda text, *args, **kwargs: logged.append(text)
+    )
+    db = make_db(FakeCollection())
+    db.banned_users_col = LeakyFailureCollection()
+
+    assert await db.ensure_indexes(raise_on_error=False) is False
+    log_text = "\n".join(logged)
+    assert "OperationFailure (code 85)" in log_text, log_text
+    assert "mongodb://" not in log_text, log_text
+    assert "secret" not in log_text, log_text
+
+
 class FailingDedupeCollection(FakeCollection):
     async def create_index(self, *args, **kwargs):
         self.indexes.append((args, kwargs))

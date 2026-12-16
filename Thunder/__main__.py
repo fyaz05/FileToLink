@@ -119,7 +119,7 @@ def print_banner():
     print(banner)
 
 
-def schedule_index_ensure(status: dict | None = None) -> asyncio.Task[bool]:
+def schedule_index_ensure(status: dict) -> asyncio.Task[bool]:
     task = asyncio.create_task(
         db.ensure_indexes(raise_on_error=False),
         name="ensure_database_indexes"
@@ -262,9 +262,7 @@ async def _cleanup_services(resources: dict) -> None:
 
     prewarm = resources.get("prewarm")
     if prewarm is not None:
-        cancel_prewarm = getattr(prewarm, "cancel", None)
-        if callable(cancel_prewarm):
-            cancel_prewarm()
+        prewarm.cancel()
         await step(
             "prewarm cleanup",
             prewarm.aclose,
@@ -425,7 +423,6 @@ async def start_secondary_clients(base_report: preflight.Report, summary: dict) 
 
 async def check_configuration_only():
     report = preflight.Report()
-    exit_code = 1
     prewarm = start_prewarm()
 
     try:
@@ -453,12 +450,11 @@ async def check_configuration_only():
                     except Exception as e:
                         logger.error(f"Secondary client initialization aborted: {e}", exc_info=True)
                         report.add("fail", "✖ Secondary client initialization could not finish; see the log.")
-            exit_code = 1 if report.failures else 0
     finally:
         await prewarm.aclose()
 
     logger.info(report.render(verbose=VERBOSE, corrections=CORRECTIONS))
-    raise SystemExit(exit_code)
+    raise SystemExit(1 if report.failures else 0)
 
 
 async def record_shortener_probe(prewarm: preflight.Prewarm, report, summary: dict) -> None:
@@ -577,20 +573,19 @@ async def _start_services(resources: dict):
         start_secondary_clients(report, app[CONFIGURATION_STATUS_KEY]),
         name="secondary_clients_task",
     ))
-    resources["background_tasks"].append(asyncio.create_task(
-        record_shortener_probe(prewarm, report, app[CONFIGURATION_STATUS_KEY]),
-        name="shortener_probe_task",
-    ))
+
+    async def set_commands_and_report() -> None:
+        await set_commands()
+        print("   ✓ Bot commands set successfully.")
 
     try:
         async with asyncio.TaskGroup() as tasks:
-            tasks.create_task(set_commands(), name="set_commands_task")
+            tasks.create_task(set_commands_and_report(), name="set_commands_task")
             tasks.create_task(_handle_restart_message(), name="restart_message_task")
             url_task = tasks.create_task(
                 preflight.check_public_url(Var.URL, bot_info.username),
                 name="public_url_check_task",
             )
-        print("   ✓ Bot commands set successfully.")
         resources["background_tasks"].append(schedule_index_ensure(app[CONFIGURATION_STATUS_KEY]))
         url_results = url_task.result()
         report.extend(url_results)
@@ -606,6 +601,11 @@ async def _start_services(resources: dict):
             f"   ✖ Failed to initialize Telegram Bot: {e}", exc_info=True
         )
         raise SystemExit(1) from None
+
+    resources["background_tasks"].append(asyncio.create_task(
+        record_shortener_probe(prewarm, report, app[CONFIGURATION_STATUS_KEY]),
+        name="shortener_probe_task",
+    ))
 
     await import_plugins()
 

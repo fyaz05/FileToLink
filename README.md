@@ -620,6 +620,11 @@ Startup checks Telegram credentials, channel rights, database writes, owner ID,
 secondary tokens, shortener, and the public `/status` reply after the server binds.
 Unambiguous values are corrected and reported.
 
+`/status` exposes cached startup counts only: `server.status` is `ready` or `degraded`,
+and `configuration` has `passed`, `warnings`, `failures`, `indexes_ok`, `ready`, and
+`degraded`. Any warning (including the optional shortener) or failed index build
+degrades readiness; this replaces the old `server.status: "operational"` shape.
+
 **Q: What do I use for the `FQDN` variable?**
 A: It's the public URL or IP address of your bot.
 

@@ -6,10 +6,28 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 
+PREWARM_STUB = r'''
+class DoneAwaitable:
+    def __await__(self):
+        if False:
+            yield
+        return []
+
+class Prewarm:
+    def __init__(self):
+        self.shortener_task = DoneAwaitable()
+
+    def cancel(self):
+        pass
+
+    async def aclose(self):
+        return None
+'''
+
 
 def run_probe(source):
     result = subprocess.run(
-        [sys.executable, "-c", source],
+        [sys.executable, "-c", PREWARM_STUB + source],
         cwd=REPO,
         env=os.environ.copy(),
         capture_output=True,
@@ -201,18 +219,6 @@ entry.rate_limiter.shutdown = shutdown
 entry.drain_background_touch_tasks = drain
 entry.db.close = close
 
-class DoneAwaitable:
-    def __await__(self):
-        if False:
-            yield
-        return []
-
-class Prewarm:
-    def __init__(self):
-        self.shortener_task = DoneAwaitable()
-
-    async def aclose(self):
-        return None
 
 entry.start_prewarm = lambda: Prewarm()
 
@@ -242,11 +248,13 @@ class Prewarm:
     def __init__(self):
         self.tasks = []
 
-    async def aclose(self):
-        calls.append("prewarm")
+    def cancel(self):
         for task in self.tasks:
             if not task.done():
                 task.cancel()
+
+    async def aclose(self):
+        calls.append("prewarm")
         await asyncio.gather(*self.tasks, return_exceptions=True)
 
 class Client:
@@ -415,6 +423,101 @@ print("CLEANUP_OK")
 ''')
 
 
+def test_startup_shortener_warning_is_not_logged_twice():
+    run_probe(r'''
+import asyncio
+from types import SimpleNamespace
+import Thunder.__main__ as entry
+from Thunder.utils import preflight
+
+report_logs = []
+warnings = []
+
+class Bot:
+    async def start(self):
+        return None
+
+    async def get_me(self):
+        return SimpleNamespace(username="bot", first_name="Bot")
+
+async def verify(report, **_kwargs):
+    report.add(preflight.OK, "preflight ok")
+
+async def web_server():
+    return {}
+
+class Runner:
+    def __init__(self, app, **kwargs):
+        pass
+
+    async def setup(self):
+        return None
+
+class Site:
+    def __init__(self, runner, address, port):
+        pass
+
+    async def start(self):
+        return None
+
+async def noop(*args, **kwargs):
+    return None
+
+async def no_public_url(*args, **kwargs):
+    return []
+
+class Prewarm:
+    def __init__(self):
+        self.shortener_task = self._result()
+
+    async def _result(self):
+        return [(preflight.WARN, "⚠ URL_SHORTENER_SITE: check failed (the provider did not answer in time).")]
+
+    def cancel(self):
+        pass
+
+    async def aclose(self):
+        return None
+
+entry.CHECK_ONLY = False
+entry.StreamBot = Bot()
+entry.print_banner = lambda: None
+entry.preflight.verify_configuration = verify
+entry.preflight.check_public_url = no_public_url
+entry.initialize_clients = noop
+entry.start_secondary_clients = noop
+entry.web_server = web_server
+entry.web.AppRunner = Runner
+entry.web.TCPSite = Site
+entry.set_commands = noop
+entry._handle_restart_message = noop
+entry.import_plugins = noop
+entry.request_executor = noop
+entry.ping_server = noop
+entry.schedule_token_cleanup = noop
+entry.watch_channel = noop
+entry.idle = noop
+entry.start_prewarm = lambda: Prewarm()
+entry.schedule_index_ensure = lambda *_args: asyncio.create_task(asyncio.sleep(0))
+entry.logger.info = lambda text, *args, **kwargs: report_logs.append(text)
+entry.logger.warning = lambda text, *args, **kwargs: warnings.append(text)
+entry.logger.error = lambda *args, **kwargs: None
+
+async def main():
+    await entry._start_services({"app_runner": None, "background_tasks": []})
+    await asyncio.sleep(0)
+
+entry.LOOP.run_until_complete(main())
+logged_report = "\n".join(report_logs)
+assert "URL_SHORTENER_SITE" not in logged_report, logged_report
+assert len(warnings) == 1 and "URL_SHORTENER_SITE" in warnings[0], warnings
+from Thunder.utils.logger import listener
+listener.stop()
+entry.LOOP.close()
+print("CLEANUP_OK")
+''')
+
+
 def test_startup_elapsed_uses_the_monotonic_clock():
     run_probe(r'''
 import builtins
@@ -465,13 +568,6 @@ class Site:
         pass
 
     async def start(self):
-        return None
-
-class Prewarm:
-    def __init__(self):
-        self.shortener_task = None
-
-    async def aclose(self):
         return None
 
 entry.CHECK_ONLY = False
@@ -657,18 +753,6 @@ entry.rate_limiter.shutdown = shutdown
 entry.drain_background_touch_tasks = drain
 entry.db.close = close
 
-class DoneAwaitable:
-    def __await__(self):
-        if False:
-            yield
-        return []
-
-class Prewarm:
-    def __init__(self):
-        self.shortener_task = DoneAwaitable()
-
-    async def aclose(self):
-        return None
 
 entry.start_prewarm = lambda: Prewarm()
 
@@ -764,18 +848,6 @@ entry.preflight.verify_configuration = verify
 entry.initialize_clients = initialize
 entry.asyncio.sleep = no_sleep
 
-class DoneAwaitable:
-    def __await__(self):
-        if False:
-            yield
-        return []
-
-class Prewarm:
-    def __init__(self):
-        self.shortener_task = DoneAwaitable()
-
-    async def aclose(self):
-        return None
 
 entry.start_prewarm = lambda: Prewarm()
 try:
@@ -819,18 +891,6 @@ entry.initialize_clients = fail_secondaries
 entry.logger.info = lambda text: logs.append(text)
 entry.logger.error = lambda *args, **kwargs: None
 
-class DoneAwaitable:
-    def __await__(self):
-        if False:
-            yield
-        return []
-
-class Prewarm:
-    def __init__(self):
-        self.shortener_task = DoneAwaitable()
-
-    async def aclose(self):
-        return None
 
 entry.start_prewarm = lambda: Prewarm()
 try:
@@ -856,18 +916,6 @@ import Thunder.__main__ as entry
 
 entry.logger.error = lambda *args, **kwargs: None
 
-class DoneAwaitable:
-    def __await__(self):
-        if False:
-            yield
-        return []
-
-class Prewarm:
-    def __init__(self):
-        self.shortener_task = DoneAwaitable()
-
-    async def aclose(self):
-        return None
 
 entry.start_prewarm = lambda: Prewarm()
 
@@ -957,18 +1005,6 @@ entry.preflight.verify_configuration = verify
 entry.initialize_clients = initialize
 entry.logger.error = lambda *args, **kwargs: None
 
-class DoneAwaitable:
-    def __await__(self):
-        if False:
-            yield
-        return []
-
-class Prewarm:
-    def __init__(self):
-        self.shortener_task = DoneAwaitable()
-
-    async def aclose(self):
-        return None
 
 entry.start_prewarm = lambda: Prewarm()
 
@@ -1038,18 +1074,6 @@ entry.initialize_clients = initialize
 entry.logger.info = lambda *args, **kwargs: None
 entry.logger.error = lambda *args, **kwargs: None
 
-class DoneAwaitable:
-    def __await__(self):
-        if False:
-            yield
-        return []
-
-class Prewarm:
-    def __init__(self):
-        self.shortener_task = DoneAwaitable()
-
-    async def aclose(self):
-        return None
 
 entry.start_prewarm = lambda: Prewarm()
 try:
@@ -1392,18 +1416,6 @@ entry.record_shortener_probe = noop
 entry.logger.info = lambda *args, **kwargs: None
 entry.logger.error = lambda *args, **kwargs: None
 
-class DoneAwaitable:
-    def __await__(self):
-        if False:
-            yield
-        return []
-
-class Prewarm:
-    def __init__(self):
-        self.shortener_task = DoneAwaitable()
-
-    async def aclose(self):
-        return None
 
 entry.start_prewarm = lambda: Prewarm()
 
@@ -1478,18 +1490,6 @@ async def blocking_public_url(*args, **kwargs):
 async def noop(*args, **kwargs):
     return None
 
-class DoneAwaitable:
-    def __await__(self):
-        if False:
-            yield
-        return []
-
-class Prewarm:
-    def __init__(self):
-        self.shortener_task = DoneAwaitable()
-
-    async def aclose(self):
-        return None
 
 entry.CHECK_ONLY = False
 entry.StreamBot = Bot()
@@ -1580,18 +1580,6 @@ async def noop(*args, **kwargs):
 async def warning_public_url(*args, **kwargs):
     return [(preflight.WARN, "⚠ public URL warning")]
 
-class DoneAwaitable:
-    def __await__(self):
-        if False:
-            yield
-        return []
-
-class Prewarm:
-    def __init__(self):
-        self.shortener_task = DoneAwaitable()
-
-    async def aclose(self):
-        return None
 
 entry.CHECK_ONLY = False
 entry.StreamBot = Bot()

@@ -1,7 +1,6 @@
 """Live Telegram/Mongo checks returning (status, text)."""
 
 import asyncio
-import inspect
 import re
 from collections.abc import Awaitable, Sequence
 
@@ -74,7 +73,6 @@ from Thunder.utils.messages import (
     MSG_PREFLIGHT_URL_UNREACHABLE,
 )
 from Thunder.utils.timeouts import (
-    DB_SAMPLE_MAX_TIME_MS,
     DB_SAMPLE_TIMEOUT_SECONDS,
     DB_SAMPLE_WAIT_SECONDS,
     db_timeout,
@@ -312,72 +310,66 @@ async def check_storage_channel(
     """Membership, posting right and read access, in dependency order."""
     results: list[Result] = []
     sample = sample_message_id
-    sample_awaited = False
     try:
+        member = await _timed(client.get_chat_member(channel_id, "me"))
+    except UserNotParticipant:
+        return [(FAIL, MSG_PREFLIGHT_CHANNEL_NOT_MEMBER.format(channel_id=channel_id))]
+    except ChatAdminRequired:
+        return [(FAIL, MSG_PREFLIGHT_CHANNEL_NO_MEMBER_LIST.format(channel_id=channel_id))]
+    except (ChatForbidden, Forbidden):
+        return [(FAIL, MSG_PREFLIGHT_CHANNEL_INACCESSIBLE.format(channel_id=channel_id))]
+    except (PeerIdInvalid, KeyError):
+        return [(FAIL, MSG_PREFLIGHT_CHANNEL_NOT_FOUND.format(channel_id=channel_id))]
+    except Exception as e:
+        if is_transient(e):
+            return [(WARN, f"⚠ BIN_CHANNEL {channel_id}: could not be checked ({_describe(e, 'Telegram')}).")]
+        return [(FAIL, f"✖ BIN_CHANNEL {channel_id}: could not be checked ({_describe(e, 'Telegram')}).")]
+
+    status = getattr(member, "status", None)
+    if status == ChatMemberStatus.BANNED:
+        return [(FAIL, MSG_PREFLIGHT_CHANNEL_BANNED.format(channel_id=channel_id))]
+    if status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER):
+        return [(FAIL, MSG_PREFLIGHT_CHANNEL_CANNOT_POST.format(channel_id=channel_id))]
+
+    privileges = getattr(member, "privileges", None)
+    # ChatMember._parse omits chat for admins/owners; resolve it before
+    # applying channel-only rights.
+    if getattr(privileges, "can_post_messages", None) is False:
         try:
-            member = await _timed(client.get_chat_member(channel_id, "me"))
-        except UserNotParticipant:
-            return [(FAIL, MSG_PREFLIGHT_CHANNEL_NOT_MEMBER.format(channel_id=channel_id))]
-        except ChatAdminRequired:
-            return [(FAIL, MSG_PREFLIGHT_CHANNEL_NO_MEMBER_LIST.format(channel_id=channel_id))]
-        except (ChatForbidden, Forbidden):
-            return [(FAIL, MSG_PREFLIGHT_CHANNEL_INACCESSIBLE.format(channel_id=channel_id))]
-        except (PeerIdInvalid, KeyError):
-            return [(FAIL, MSG_PREFLIGHT_CHANNEL_NOT_FOUND.format(channel_id=channel_id))]
+            if await _timed(_is_broadcast_target(client, member, channel_id)):
+                return [(FAIL, MSG_PREFLIGHT_CHANNEL_POST_DISABLED.format(channel_id=channel_id))]
         except Exception as e:
-            if is_transient(e):
-                return [(WARN, f"⚠ BIN_CHANNEL {channel_id}: could not be checked ({_describe(e, 'Telegram')}).")]
-            return [(FAIL, f"✖ BIN_CHANNEL {channel_id}: could not be checked ({_describe(e, 'Telegram')}).")]
+            return [(WARN, f"⚠ BIN_CHANNEL {channel_id}: posting right could not be checked "
+                           f"({_describe(e, 'Telegram')}).")]
 
-        status = getattr(member, "status", None)
-        if status == ChatMemberStatus.BANNED:
-            return [(FAIL, MSG_PREFLIGHT_CHANNEL_BANNED.format(channel_id=channel_id))]
-        if status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER):
-            return [(FAIL, MSG_PREFLIGHT_CHANNEL_CANNOT_POST.format(channel_id=channel_id))]
-
-        privileges = getattr(member, "privileges", None)
-        # ChatMember._parse omits chat for admins/owners; resolve it before
-        # applying channel-only rights.
-        if getattr(privileges, "can_post_messages", None) is False:
-            try:
-                if await _timed(_is_broadcast_target(client, member, channel_id)):
-                    return [(FAIL, MSG_PREFLIGHT_CHANNEL_POST_DISABLED.format(channel_id=channel_id))]
-            except Exception as e:
-                return [(WARN, f"⚠ BIN_CHANNEL {channel_id}: posting right could not be checked "
-                               f"({_describe(e, 'Telegram')}).")]
-
-        if inspect.isawaitable(sample):
-            sample_awaited = True
-            try:
-                sample = await sample
-            except Exception:
-                sample = None
-
+    if isinstance(sample, Awaitable):
         try:
-            await _timed(_can_read_history(client, channel_id, sample))
-        except MessageIdInvalid:
-            # A stale sample id is not a read problem: membership was verified above.
-            pass
-        except Exception as e:
-            if is_transient(e):
-                return [(WARN, f"⚠ BIN_CHANNEL {channel_id}: read access could not be checked "
-                               f"({_describe(e, 'Telegram')}).")]
-            if isinstance(e, (TypeError, AttributeError)):
-                # Our call was wrong, not the operator's setup.
-                logger.error(f"Preflight read check misused the client: {e}", exc_info=True)
-                return [(WARN, f"⚠ BIN_CHANNEL {channel_id}: read access could not be checked "
-                               "(the check itself failed; see the log).")]
-            return [(FAIL, MSG_PREFLIGHT_CHANNEL_UNREADABLE.format(channel_id=channel_id))]
+            sample = await sample
+        except Exception:
+            sample = None
 
-        can_delete = getattr(privileges, "can_delete_messages", None)
-        if can_delete is False:
-            results.append((WARN, MSG_PREFLIGHT_CHANNEL_DELETE_DISABLED.format(channel_id=channel_id)))
-        role = "owner" if status == ChatMemberStatus.OWNER else "administrator"
-        results.append((OK, f"BIN_CHANNEL {channel_id}: {role}, can post, can read"))
-        return results
-    finally:
-        if inspect.iscoroutine(sample) and not sample_awaited:
-            sample.close()
+    try:
+        await _timed(_can_read_history(client, channel_id, sample))
+    except MessageIdInvalid:
+        # A stale sample id is not a read problem: membership was verified above.
+        pass
+    except Exception as e:
+        if is_transient(e):
+            return [(WARN, f"⚠ BIN_CHANNEL {channel_id}: read access could not be checked "
+                           f"({_describe(e, 'Telegram')}).")]
+        if isinstance(e, (TypeError, AttributeError)):
+            # Our call was wrong, not the operator's setup.
+            logger.error(f"Preflight read check misused the client: {e}", exc_info=True)
+            return [(WARN, f"⚠ BIN_CHANNEL {channel_id}: read access could not be checked "
+                           "(the check itself failed; see the log).")]
+        return [(FAIL, MSG_PREFLIGHT_CHANNEL_UNREADABLE.format(channel_id=channel_id))]
+
+    can_delete = getattr(privileges, "can_delete_messages", None)
+    if can_delete is False:
+        results.append((WARN, MSG_PREFLIGHT_CHANNEL_DELETE_DISABLED.format(channel_id=channel_id)))
+    role = "owner" if status == ChatMemberStatus.OWNER else "administrator"
+    results.append((OK, f"BIN_CHANNEL {channel_id}: {role}, can post, can read"))
+    return results
 
 
 async def check_owner(client, owner_id: int) -> list[Result]:
@@ -508,10 +500,7 @@ async def verify_configuration(
             sample_task.cancel()
         # Await on normal early returns too: let the bounded lookup finish rather
         # than cancelling an in-flight PyMongo operation.
-        try:
-            await sample_task
-        except asyncio.CancelledError:
-            pass
+        await asyncio.gather(sample_task, return_exceptions=True)
 
 
 def _is_broadcast_chat(chat) -> bool:
@@ -555,7 +544,6 @@ async def sample_message_id(database) -> int | None:
                     {},
                     sort=[("created_at", -1)],
                     projection={"canonical_message_id": 1},
-                    max_time_ms=DB_SAMPLE_MAX_TIME_MS,
                 ),
                 timeout=DB_SAMPLE_WAIT_SECONDS,
             )

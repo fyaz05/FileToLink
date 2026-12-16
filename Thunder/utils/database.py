@@ -4,6 +4,7 @@ import asyncio
 import datetime
 import secrets
 import time
+from functools import partial
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -24,6 +25,16 @@ PREFLIGHT_COLLECTION = "_preflight"
 PREFLIGHT_MARKER_TTL_SECONDS = 3600
 
 _UNCONDITIONAL = object()
+
+
+def _index_failure_reason(exc: Exception) -> str:
+    reason = type(exc).__name__
+    code = getattr(exc, "code", None)
+    if code is not None:
+        reason += f" (code {code})"
+    if getattr(exc, "timeout", False):
+        reason += " [timeout]"
+    return reason
 
 
 def _acknowledged_write(collection: AsyncCollection, *, primary: bool = False) -> AsyncCollection:
@@ -112,45 +123,43 @@ class Database:
 
         index_specs = (
             ("banned_users.user_id",
-             lambda: self.banned_users_col.create_index("user_id", unique=True)),
+             partial(self.banned_users_col.create_index, "user_id", unique=True)),
             ("banned_channels.channel_id",
-             lambda: self.banned_channels_col.create_index("channel_id", unique=True)),
+             partial(self.banned_channels_col.create_index, "channel_id", unique=True)),
             ("tokens.token",
-             lambda: self.token_col.create_index("token", unique=True)),
+             partial(self.token_col.create_index, "token", unique=True)),
             ("authorized_users.user_id",
-             lambda: self.authorized_users_col.create_index("user_id", unique=True)),
+             partial(self.authorized_users_col.create_index, "user_id", unique=True)),
             ("users.id", create_user_id_index),
             ("tokens.expires_at",
-             lambda: self.token_col.create_index("expires_at", expireAfterSeconds=0)),
+             partial(self.token_col.create_index, "expires_at", expireAfterSeconds=0)),
             ("tokens.activated",
-             lambda: self.token_col.create_index("activated")),
+             partial(self.token_col.create_index, "activated")),
             ("restart_message.message_id",
-             lambda: self.restart_message_col.create_index("message_id", unique=True)),
+             partial(self.restart_message_col.create_index, "message_id", unique=True)),
             ("restart_message.timestamp",
-             lambda: self.restart_message_col.create_index("timestamp", expireAfterSeconds=3600)),
+             partial(self.restart_message_col.create_index, "timestamp", expireAfterSeconds=3600)),
             ("files.file_unique_id",
-             lambda: self.files_col.create_index("file_unique_id", unique=True)),
+             partial(self.files_col.create_index, "file_unique_id", unique=True)),
             ("files.public_hash",
-             lambda: self.files_col.create_index("public_hash", unique=True)),
+             partial(self.files_col.create_index, "public_hash", unique=True)),
             ("files.canonical_message_id",
-             lambda: self.files_col.create_index("canonical_message_id", unique=True)),
+             partial(self.files_col.create_index, "canonical_message_id", unique=True)),
             ("files.created_at",
-             lambda: self.files_col.create_index("created_at")),
+             partial(self.files_col.create_index, "created_at")),
             ("files.last_seen_at",
-             lambda: self.files_col.create_index("last_seen_at")),
+             partial(self.files_col.create_index, "last_seen_at")),
             ("file_ingest_locks.expires_at",
-             lambda: self.file_ingest_locks_col.create_index("expires_at", expireAfterSeconds=0)),
+             partial(self.file_ingest_locks_col.create_index, "expires_at", expireAfterSeconds=0)),
             ("preflight.created_at",
-             lambda: self.preflight_col.create_index(
-                 "created_at", expireAfterSeconds=PREFLIGHT_MARKER_TTL_SECONDS)),
+             partial(self.preflight_col.create_index,
+                     "created_at", expireAfterSeconds=PREFLIGHT_MARKER_TTL_SECONDS)),
         )
         for label, operation in index_specs:
             try:
                 await attempt(label, operation)
-            except asyncio.CancelledError:
-                raise
             except Exception as e:
-                logger.error(f"Error ensuring index {label}: {type(e).__name__}")
+                logger.error(f"Error ensuring index {label}: {_index_failure_reason(e)}")
                 failures.append(e)
 
         if failures:
