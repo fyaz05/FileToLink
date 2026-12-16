@@ -121,7 +121,10 @@ def print_banner():
 
 def schedule_index_ensure(status: dict) -> asyncio.Task[bool]:
     task = asyncio.create_task(
-        db.ensure_indexes(raise_on_error=False),
+        db.ensure_indexes(
+            raise_on_error=False,
+            on_failure=lambda: set_indexes_ok(status, False),
+        ),
         name="ensure_database_indexes"
     )
 
@@ -457,19 +460,30 @@ async def check_configuration_only():
     raise SystemExit(1 if report.failures else 0)
 
 
-async def record_shortener_probe(prewarm: preflight.Prewarm, report, summary: dict) -> None:
-    """Record the prewarmed shortener result without delaying startup."""
+async def _collect_shortener_results(prewarm, report):
     try:
         results = await preflight.collect_shortener_prewarm(prewarm, report)
     except asyncio.CancelledError:
         raise
     except Exception as e:
         logger.error(f"Shortener preflight failed: {type(e).__name__}")
-        return
-    refresh_configuration_summary(summary, report)
-    for status, text in results:
+        return None
+    return results
+
+
+def _log_shortener_warnings(results) -> None:
+    for status, text in results or ():
         if status != preflight.OK:
             logger.warning(f"   {text.splitlines()[0]}")
+
+
+async def record_shortener_probe(prewarm: preflight.Prewarm, report, summary: dict) -> None:
+    """Record the prewarmed shortener result without delaying startup."""
+    results = await _collect_shortener_results(prewarm, report)
+    if results is None:
+        return
+    refresh_configuration_summary(summary, report)
+    _log_shortener_warnings(results)
 
 
 async def _handle_restart_message() -> None:
@@ -541,6 +555,26 @@ async def _start_services(resources: dict):
         logger.info(report.render(verbose=VERBOSE, corrections=CORRECTIONS))
         raise SystemExit(1)
 
+    shortener_pending = not prewarm.shortener_task.done()
+    if not shortener_pending:
+        await _collect_shortener_results(prewarm, report)
+    summary = configuration_summary(report)
+    report_rendered = False
+
+    async def record_startup_shortener_probe() -> None:
+        results = await _collect_shortener_results(prewarm, report)
+        if results is None:
+            return
+        refresh_configuration_summary(summary, report)
+        if report_rendered:
+            _log_shortener_warnings(results)
+
+    if shortener_pending:
+        resources["background_tasks"].append(asyncio.create_task(
+            record_startup_shortener_probe(),
+            name="shortener_probe_task",
+        ))
+
     # Make the primary client routable before binding so requests never hit 503.
     multi_clients[0] = StreamBot
     work_loads.setdefault(0, 0)
@@ -552,7 +586,7 @@ async def _start_services(resources: dict):
     try:
         app = await web_server()
         # Set before the runner starts: changing app state afterwards is deprecated.
-        app[CONFIGURATION_STATUS_KEY] = configuration_summary(report)
+        app[CONFIGURATION_STATUS_KEY] = summary
         # shutdown_timeout belongs on AppRunner, not TCPSite, where the kwarg is deprecated.
         app_runner = web.AppRunner(
             app,
@@ -570,7 +604,7 @@ async def _start_services(resources: dict):
         raise SystemExit(1) from None
 
     resources["background_tasks"].append(asyncio.create_task(
-        start_secondary_clients(report, app[CONFIGURATION_STATUS_KEY]),
+        start_secondary_clients(report, summary),
         name="secondary_clients_task",
     ))
 
@@ -586,10 +620,11 @@ async def _start_services(resources: dict):
                 preflight.check_public_url(Var.URL, bot_info.username),
                 name="public_url_check_task",
             )
-        resources["background_tasks"].append(schedule_index_ensure(app[CONFIGURATION_STATUS_KEY]))
+        resources["background_tasks"].append(schedule_index_ensure(summary))
         url_results = url_task.result()
         report.extend(url_results)
-        refresh_configuration_summary(app[CONFIGURATION_STATUS_KEY], report)
+        refresh_configuration_summary(summary, report)
+        report_rendered = True
         logger.info(report.render(verbose=VERBOSE, corrections=CORRECTIONS))
         for status, text in url_results:
             if status != preflight.OK:
@@ -601,11 +636,6 @@ async def _start_services(resources: dict):
             f"   ✖ Failed to initialize Telegram Bot: {e}", exc_info=True
         )
         raise SystemExit(1) from None
-
-    resources["background_tasks"].append(asyncio.create_task(
-        record_shortener_probe(prewarm, report, app[CONFIGURATION_STATUS_KEY]),
-        name="shortener_probe_task",
-    ))
 
     await import_plugins()
 

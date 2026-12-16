@@ -4,6 +4,7 @@ import asyncio
 import datetime
 import secrets
 import time
+from collections.abc import Callable
 from functools import partial
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
@@ -102,7 +103,12 @@ class Database:
             if result.deleted_count > 0:
                 logger.warning(f"Deduplicated {result.deleted_count} duplicate user documents.")
 
-    async def ensure_indexes(self, *, raise_on_error: bool = True) -> bool:
+    async def ensure_indexes(
+        self,
+        *,
+        raise_on_error: bool = True,
+        on_failure: Callable[[], None] | None = None,
+    ) -> bool:
         deadline = time.monotonic() + DB_INDEX_TIMEOUT_SECONDS
         failures: list[Exception] = []
 
@@ -161,6 +167,8 @@ class Database:
             except Exception as e:
                 logger.error(f"Error ensuring index {label}: {_index_failure_reason(e)}")
                 failures.append(e)
+                if len(failures) == 1 and on_failure is not None:
+                    on_failure()
 
         if failures:
             if raise_on_error:

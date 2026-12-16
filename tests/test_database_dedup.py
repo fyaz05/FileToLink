@@ -1,4 +1,5 @@
 """Verify _deduplicate_users awaits AsyncCollection.aggregate coroutine on DuplicateKeyError."""
+import asyncio
 from types import SimpleNamespace
 from typing import cast
 
@@ -122,6 +123,35 @@ async def test_ensure_indexes_attempts_every_index_after_a_failure():
     assert failing.indexes, "the failing index was attempted"
     assert db.files_col.indexes, "later indexes must still be attempted"
     assert db.preflight_col.indexes, "the last index must still be attempted"
+
+
+async def test_ensure_indexes_reports_first_failure_before_remaining_builds_finish():
+    release = asyncio.Event()
+    later_started = asyncio.Event()
+    notified = asyncio.Event()
+
+    class BlockingFilesCollection(FakeCollection):
+        async def create_index(self, *args, **kwargs):
+            self.indexes.append((args, kwargs))
+            if args and args[0] == "public_hash":
+                later_started.set()
+                await release.wait()
+            return "index_name"
+
+    db = make_db(FakeCollection())
+    db.files_col = BlockingFilesCollection()
+    db.banned_users_col = FailingIndexCollection("user_id")
+
+    task = asyncio.create_task(
+        db.ensure_indexes(raise_on_error=False, on_failure=notified.set)
+    )
+    await asyncio.wait_for(later_started.wait(), timeout=1)
+    assert notified.is_set(), "the first failure must be published before later builds finish"
+    assert not task.done()
+    release.set()
+    assert await task is False
+    assert db.files_col.indexes
+    assert db.preflight_col.indexes
 
 
 async def test_ensure_indexes_raises_first_failure_after_attempting_the_rest():
