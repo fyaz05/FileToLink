@@ -167,6 +167,20 @@ base64-encoded `config.env` via `CONFIG_ENV_B64` (direct env vars still win).
 
 </details>
 
+### Streaming Dependency Settings
+
+These values are read by wzgram from the process environment; changing any of them requires a restart. Use positive integers.
+
+| Variable | Default | Effect |
+| :--- | :--- | :--- |
+| `WZGRAM_DL_POOL_BOT` | `5` | Media sessions per DC per bot client, created on demand; per-DC demand is capped at `16` (`MEDIA_POOL_CAP`). |
+| `WZGRAM_DL_WORKERS_BOT` | `3` | Concurrent `upload.GetFile` chunk workers per media session. |
+| `WZGRAM_DL_RATE_BOT` | `16` | Starting per-stream `upload.GetFile` rate (requests/s); climbs to `150/s` on success and backs off on flood waits. |
+| `WZGRAM_DL_BURST_BOT` | `8` | Burst size for that per-stream rate bucket. |
+| `WZGRAM_MAX_READ_AHEAD` | `64` | 1 MiB chunks of process-wide read-ahead shared by all clients, streams and `save_file`; read at import, so restart required. The first fetch is outside this budget. |
+
+Thunder passes `max_concurrent_transmissions=1000` (wzgram default `16`) to each client and leaves `rate_limits` unset, so wzgram's per-client transmission and category rate limiters are off; Thunder's 8-stream-per-client admission check is the active guard.
+
 ## Usage and Commands
 
 ### Basic Usage
