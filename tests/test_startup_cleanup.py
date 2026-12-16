@@ -6,10 +6,31 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 
+PREWARM_STUB = r'''
+class DoneAwaitable:
+    def __await__(self):
+        if False:
+            yield
+        return []
+
+    def done(self):
+        return True
+
+class Prewarm:
+    def __init__(self):
+        self.shortener_task = DoneAwaitable()
+
+    def cancel(self):
+        pass
+
+    async def aclose(self):
+        return None
+'''
+
 
 def run_probe(source):
     result = subprocess.run(
-        [sys.executable, "-c", source],
+        [sys.executable, "-c", PREWARM_STUB + source],
         cwd=REPO,
         env=os.environ.copy(),
         capture_output=True,
@@ -201,6 +222,9 @@ entry.rate_limiter.shutdown = shutdown
 entry.drain_background_touch_tasks = drain
 entry.db.close = close
 
+
+entry.start_prewarm = lambda: Prewarm()
+
 try:
     entry.LOOP.run_until_complete(entry.start_services())
 except SystemExit as exc:
@@ -209,6 +233,532 @@ else:
     raise AssertionError("startup should fail")
 
 assert calls == ["limiter", "clients", "touches", "database"], calls
+from Thunder.utils.logger import listener
+listener.stop()
+entry.LOOP.close()
+print("CLEANUP_OK")
+''')
+
+
+def test_early_primary_failure_cancels_prewarm_tasks_before_database_close():
+    run_probe(r'''
+import asyncio
+import Thunder.__main__ as entry
+
+calls = []
+
+class Prewarm:
+    def __init__(self):
+        self.tasks = []
+
+    def cancel(self):
+        for task in self.tasks:
+            if not task.done():
+                task.cancel()
+
+    async def aclose(self):
+        calls.append("prewarm")
+        await asyncio.gather(*self.tasks, return_exceptions=True)
+
+class Client:
+    async def start(self):
+        raise RuntimeError("telegram unavailable")
+
+async def cleanup_clients():
+    calls.append("clients")
+
+async def shutdown():
+    calls.append("limiter")
+
+async def drain():
+    calls.append("touches")
+
+async def close():
+    calls.append("database")
+
+entry.CHECK_ONLY = False
+entry.StreamBot = Client()
+entry.cleanup_clients = cleanup_clients
+entry.rate_limiter.shutdown = shutdown
+entry.drain_background_touch_tasks = drain
+entry.db.close = close
+
+async def slow_probe():
+    try:
+        await asyncio.Event().wait()
+    finally:
+        calls.append("probe_cancelled")
+
+async def main():
+    prewarm = Prewarm()
+    prewarm.tasks.append(asyncio.create_task(slow_probe(), name="prewarm_database"))
+    entry.start_prewarm = lambda: prewarm
+    try:
+        await entry.start_services()
+    except SystemExit as exc:
+        assert exc.code == 1
+    else:
+        raise AssertionError("startup should fail")
+    assert calls[0] == "prewarm", calls
+    assert "probe_cancelled" in calls, calls
+    assert calls[-1] == "database", calls
+    assert prewarm.tasks[0].done() and prewarm.tasks[0].cancelled()
+    print("CLEANUP_OK")
+
+entry.LOOP.run_until_complete(main())
+from Thunder.utils.logger import listener
+listener.stop()
+entry.LOOP.close()
+''')
+
+
+def test_prewarm_cleanup_is_bounded_before_database_close():
+    run_probe(r'''
+import asyncio
+import Thunder.__main__ as entry
+
+calls = []
+
+class StubbornPrewarm:
+    def cancel(self):
+        calls.append("cancel")
+
+    async def aclose(self):
+        calls.append("prewarm")
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            calls.append("prewarm_cancelled")
+            raise
+
+async def noop():
+    return None
+
+async def close():
+    calls.append("database")
+
+entry.CLEANUP_BUDGET_SECONDS = 1.0
+entry.DB_CLOSE_RESERVE_SECONDS = 0.2
+entry.SHORTENER_CLOSE_SECONDS = 0.1
+entry.REQUEST_CANCEL_SECONDS = 0.05
+entry.StreamBot = type("Client", (), {"is_initialized": False, "is_connected": False})()
+entry.rate_limiter.shutdown = noop
+entry.cleanup_clients = noop
+entry.drain_background_touch_tasks = noop
+entry.db.close = close
+
+async def main():
+    await entry.cleanup_services({
+        "app_runner": None,
+        "background_tasks": [],
+        "prewarm": StubbornPrewarm(),
+    })
+    assert calls == ["cancel", "prewarm", "prewarm_cancelled", "database"], calls
+
+entry.LOOP.run_until_complete(main())
+from Thunder.utils.logger import listener
+listener.stop()
+entry.LOOP.close()
+print("CLEANUP_OK")
+''')
+
+
+def test_failed_index_build_marks_the_summary_degraded():
+    run_probe(r'''
+import asyncio
+import Thunder.__main__ as entry
+from Thunder.server.stream_routes import configuration_summary
+from Thunder.utils import preflight
+
+summary = configuration_summary(preflight.Report())
+assert summary["ready"] is True
+assert summary["degraded"] is False
+assert summary["indexes_ok"] is None
+
+async def failing_indexes(**kwargs):
+    return False
+
+entry.db.ensure_indexes = failing_indexes
+
+async def main():
+    task = entry.schedule_index_ensure(summary)
+    assert await task is False
+    await asyncio.sleep(0)
+    assert summary["ready"] is False, summary
+    assert summary["degraded"] is True, summary
+    assert summary["indexes_ok"] is False, summary
+
+entry.LOOP.run_until_complete(main())
+from Thunder.utils.logger import listener
+listener.stop()
+entry.LOOP.close()
+print("CLEANUP_OK")
+''')
+
+
+def test_first_index_failure_degrades_summary_before_remaining_builds_finish():
+    run_probe(r'''
+import asyncio
+import Thunder.__main__ as entry
+from Thunder.server.stream_routes import configuration_summary
+from Thunder.utils import preflight
+
+summary = configuration_summary(preflight.Report())
+release = asyncio.Event()
+
+async def slow_indexes(**kwargs):
+    on_failure = kwargs.get("on_failure")
+    if on_failure is not None:
+        on_failure()
+    await release.wait()
+    return False
+
+entry.db.ensure_indexes = slow_indexes
+
+async def main():
+    task = entry.schedule_index_ensure(summary)
+    for _ in range(10):
+        await asyncio.sleep(0)
+        if summary["indexes_ok"] is False:
+            break
+    assert summary["indexes_ok"] is False, summary
+    assert summary["ready"] is False, summary
+    assert summary["degraded"] is True, summary
+    assert not task.done()
+    release.set()
+    assert await task is False
+
+entry.LOOP.run_until_complete(main())
+from Thunder.utils.logger import listener
+listener.stop()
+entry.LOOP.close()
+print("CLEANUP_OK")
+''')
+
+
+def test_shortener_probe_warning_marks_summary_degraded():
+    run_probe(r'''
+import Thunder.__main__ as entry
+from Thunder.server.stream_routes import configuration_summary
+from Thunder.utils import preflight
+
+summary = configuration_summary(preflight.Report())
+report = preflight.Report()
+warnings = []
+
+class Prewarm:
+    def __init__(self):
+        self.shortener_task = self._result()
+
+    async def _result(self):
+        return [(preflight.WARN, "⚠ URL_SHORTENER_SITE: check failed (the provider did not answer in time).")]
+
+entry.logger.warning = lambda text: warnings.append(text)
+entry.LOOP.run_until_complete(entry.record_shortener_probe(Prewarm(), report, summary))
+assert summary["warnings"] == 1, summary
+assert summary["ready"] is False, summary
+assert summary["degraded"] is True, summary
+assert len(warnings) == 1 and "URL_SHORTENER_SITE" in warnings[0], warnings
+from Thunder.utils.logger import listener
+listener.stop()
+entry.LOOP.close()
+print("CLEANUP_OK")
+''')
+
+
+def test_completed_shortener_warning_degrades_summary_and_logs_once():
+    run_probe(r'''
+import asyncio
+from types import SimpleNamespace
+import Thunder.__main__ as entry
+from Thunder.server.stream_routes import CONFIGURATION_STATUS_KEY
+from Thunder.utils import preflight
+
+report_logs = []
+warnings = []
+observed = {}
+app = {}
+
+class Bot:
+    async def start(self):
+        return None
+
+    async def get_me(self):
+        return SimpleNamespace(username="bot", first_name="Bot")
+
+async def verify(report, **_kwargs):
+    report.add(preflight.OK, "preflight ok")
+
+async def web_server():
+    return app
+
+class Runner:
+    def __init__(self, app, **kwargs):
+        pass
+
+    async def setup(self):
+        return None
+
+class Site:
+    def __init__(self, runner, address, port):
+        pass
+
+    async def start(self):
+        return None
+
+async def noop(*args, **kwargs):
+    return None
+
+async def no_public_url(*args, **kwargs):
+    observed.update(app[CONFIGURATION_STATUS_KEY])
+    return []
+
+class Prewarm:
+    def __init__(self):
+        self.shortener_task = asyncio.get_running_loop().create_future()
+        self.shortener_task.set_result([
+            (preflight.WARN, "⚠ URL_SHORTENER_SITE: check failed (the provider did not answer in time).")
+        ])
+
+    def cancel(self):
+        pass
+
+    async def aclose(self):
+        return None
+
+entry.CHECK_ONLY = False
+entry.StreamBot = Bot()
+entry.print_banner = lambda: None
+entry.preflight.verify_configuration = verify
+entry.preflight.check_public_url = no_public_url
+entry.initialize_clients = noop
+entry.start_secondary_clients = noop
+entry.web_server = web_server
+entry.web.AppRunner = Runner
+entry.web.TCPSite = Site
+entry.set_commands = noop
+entry._handle_restart_message = noop
+entry.import_plugins = noop
+entry.request_executor = noop
+entry.ping_server = noop
+entry.schedule_token_cleanup = noop
+entry.watch_channel = noop
+entry.idle = noop
+entry.start_prewarm = lambda: Prewarm()
+entry.schedule_index_ensure = lambda *_args: asyncio.create_task(asyncio.sleep(0))
+entry.logger.info = lambda text, *args, **kwargs: report_logs.append(text)
+entry.logger.warning = lambda text, *args, **kwargs: warnings.append(text)
+entry.logger.error = lambda *args, **kwargs: None
+
+async def main():
+    await entry._start_services({"app_runner": None, "background_tasks": []})
+    await asyncio.sleep(0)
+
+entry.LOOP.run_until_complete(main())
+assert observed["warnings"] == 1, observed
+assert observed["ready"] is False, observed
+assert observed["degraded"] is True, observed
+logged_report = "\n".join(report_logs)
+combined = logged_report + "\n" + "\n".join(warnings)
+assert combined.count("URL_SHORTENER_SITE") == 1, (logged_report, warnings)
+from Thunder.utils.logger import listener
+listener.stop()
+entry.LOOP.close()
+print("CLEANUP_OK")
+''')
+
+
+def test_pending_shortener_result_updates_summary_during_post_bind_checks():
+    run_probe(r'''
+import asyncio
+from types import SimpleNamespace
+import Thunder.__main__ as entry
+from Thunder.server.stream_routes import CONFIGURATION_STATUS_KEY
+from Thunder.utils import preflight
+
+observed = {}
+app = {}
+prewarm_holder = {}
+
+class Bot:
+    async def start(self):
+        return None
+
+    async def get_me(self):
+        return SimpleNamespace(username="bot", first_name="Bot")
+
+async def verify(report, **_kwargs):
+    report.add(preflight.OK, "preflight ok")
+
+async def web_server():
+    return app
+
+class Runner:
+    def __init__(self, app, **kwargs):
+        pass
+
+    async def setup(self):
+        return None
+
+class Site:
+    def __init__(self, runner, address, port):
+        pass
+
+    async def start(self):
+        return None
+
+async def noop(*args, **kwargs):
+    return None
+
+async def no_public_url(*args, **kwargs):
+    summary = app[CONFIGURATION_STATUS_KEY]
+    observed["before"] = dict(summary)
+    prewarm_holder["prewarm"].shortener_task.set_result([
+        (preflight.WARN, "⚠ URL_SHORTENER_SITE: check failed (the provider did not answer in time).")
+    ])
+    for _ in range(20):
+        await asyncio.sleep(0)
+        if summary["warnings"]:
+            break
+    observed["after"] = dict(summary)
+    return []
+
+class Prewarm:
+    def __init__(self):
+        self.shortener_task = asyncio.get_running_loop().create_future()
+
+    def cancel(self):
+        pass
+
+    async def aclose(self):
+        return None
+
+def start_prewarm():
+    prewarm = Prewarm()
+    prewarm_holder["prewarm"] = prewarm
+    return prewarm
+
+entry.CHECK_ONLY = False
+entry.StreamBot = Bot()
+entry.print_banner = lambda: None
+entry.preflight.verify_configuration = verify
+entry.preflight.check_public_url = no_public_url
+entry.initialize_clients = noop
+entry.start_secondary_clients = noop
+entry.web_server = web_server
+entry.web.AppRunner = Runner
+entry.web.TCPSite = Site
+entry.set_commands = noop
+entry._handle_restart_message = noop
+entry.import_plugins = noop
+entry.request_executor = noop
+entry.ping_server = noop
+entry.schedule_token_cleanup = noop
+entry.watch_channel = noop
+entry.idle = noop
+entry.start_prewarm = start_prewarm
+entry.schedule_index_ensure = lambda *_args: asyncio.create_task(asyncio.sleep(0))
+entry.logger.info = lambda *args, **kwargs: None
+entry.logger.warning = lambda *args, **kwargs: None
+entry.logger.error = lambda *args, **kwargs: None
+
+async def main():
+    await entry._start_services({"app_runner": None, "background_tasks": []})
+    await asyncio.sleep(0)
+
+entry.LOOP.run_until_complete(main())
+assert observed["before"]["warnings"] == 0, observed
+assert observed["before"]["ready"] is True, observed
+assert observed["after"]["warnings"] == 1, observed
+assert observed["after"]["ready"] is False, observed
+assert observed["after"]["degraded"] is True, observed
+from Thunder.utils.logger import listener
+listener.stop()
+entry.LOOP.close()
+print("CLEANUP_OK")
+''')
+
+
+def test_startup_elapsed_uses_the_monotonic_clock():
+    run_probe(r'''
+import builtins
+import Thunder.__main__ as entry
+
+printed = []
+real_print = builtins.print
+builtins.print = lambda *args, **kwargs: printed.append(" ".join(str(arg) for arg in args))
+
+class FakeTime:
+    def __init__(self):
+        self.values = iter([100.0, 112.5])
+
+    def monotonic(self):
+        return next(self.values)
+
+entry.time = FakeTime()
+
+class Bot:
+    async def start(self):
+        return None
+
+    async def get_me(self):
+        from types import SimpleNamespace
+        return SimpleNamespace(username="bot", first_name="Bot")
+
+async def verify(report, **_kwargs):
+    return None
+
+async def noop(*args, **kwargs):
+    return None
+
+async def no_public_url(*args, **kwargs):
+    return []
+
+async def web_server():
+    return {}
+
+class Runner:
+    def __init__(self, app, **kwargs):
+        pass
+
+    async def setup(self):
+        return None
+
+class Site:
+    def __init__(self, runner, address, port):
+        pass
+
+    async def start(self):
+        return None
+
+entry.CHECK_ONLY = False
+entry.StreamBot = Bot()
+entry.print_banner = lambda: None
+entry.preflight.verify_configuration = verify
+entry.preflight.check_public_url = no_public_url
+entry.preflight.collect_shortener_prewarm = noop
+entry.initialize_clients = noop
+entry.start_secondary_clients = noop
+entry.record_shortener_probe = noop
+entry.web_server = web_server
+entry.web.AppRunner = Runner
+entry.web.TCPSite = Site
+entry.set_commands = noop
+entry._handle_restart_message = noop
+entry.import_plugins = noop
+entry.request_executor = noop
+entry.ping_server = noop
+entry.schedule_token_cleanup = noop
+entry.watch_channel = noop
+entry.idle = noop
+entry.start_prewarm = lambda: Prewarm()
+entry.schedule_index_ensure = lambda *_args: None
+entry.logger.info = lambda *args, **kwargs: None
+entry.logger.error = lambda *args, **kwargs: None
+
+entry.LOOP.run_until_complete(entry._start_services({"app_runner": None, "background_tasks": []}))
+builtins.print = real_print
+assert any("Startup Time: 12.50 seconds" in line for line in printed), printed
 from Thunder.utils.logger import listener
 listener.stop()
 entry.LOOP.close()
@@ -344,7 +894,7 @@ class Client:
 async def cleanup_clients():
     calls.append("clients")
 
-async def verify(report):
+async def verify(report, **_kwargs):
     raise asyncio.CancelledError
 
 async def shutdown():
@@ -363,6 +913,9 @@ entry.cleanup_clients = cleanup_clients
 entry.rate_limiter.shutdown = shutdown
 entry.drain_background_touch_tasks = drain
 entry.db.close = close
+
+
+entry.start_prewarm = lambda: Prewarm()
 
 async def main():
     task = asyncio.create_task(entry.start_services())
@@ -442,7 +995,7 @@ class Bot:
     async def get_me(self):
         return SimpleNamespace(username="bot")
 
-async def verify(report):
+async def verify(report, **_kwargs):
     return None
 
 async def initialize(report):
@@ -455,6 +1008,9 @@ entry.StreamBot = Bot()
 entry.preflight.verify_configuration = verify
 entry.initialize_clients = initialize
 entry.asyncio.sleep = no_sleep
+
+
+entry.start_prewarm = lambda: Prewarm()
 try:
     entry.LOOP.run_until_complete(entry.check_configuration_only())
 except SystemExit as exc:
@@ -484,7 +1040,7 @@ class Bot:
     async def get_me(self):
         return SimpleNamespace(username="bot")
 
-async def verify(report):
+async def verify(report, **_kwargs):
     return None
 
 async def fail_secondaries(report):
@@ -495,6 +1051,9 @@ entry.preflight.verify_configuration = verify
 entry.initialize_clients = fail_secondaries
 entry.logger.info = lambda text: logs.append(text)
 entry.logger.error = lambda *args, **kwargs: None
+
+
+entry.start_prewarm = lambda: Prewarm()
 try:
     entry.LOOP.run_until_complete(entry.check_configuration_only())
 except SystemExit as exc:
@@ -517,6 +1076,9 @@ from pyrogram.errors import AccessTokenExpired, AccessTokenInvalid, ApiIdInvalid
 import Thunder.__main__ as entry
 
 entry.logger.error = lambda *args, **kwargs: None
+
+
+entry.start_prewarm = lambda: Prewarm()
 
 for error_cls, expected in (
     (AccessTokenInvalid, ("rejected this token", "BOT_TOKEN")),
@@ -549,6 +1111,42 @@ print("CLEANUP_OK")
 ''')
 
 
+def test_primary_connect_reuses_the_me_from_start():
+    run_probe(r'''
+import asyncio
+from types import SimpleNamespace
+import Thunder.__main__ as entry
+from Thunder.utils import preflight
+
+class Bot:
+    def __init__(self):
+        self.me = None
+        self.get_me_calls = 0
+
+    async def start(self):
+        self.me = await self.get_me()
+
+    async def get_me(self):
+        self.get_me_calls += 1
+        return SimpleNamespace(username="thunder_bot", first_name="Thunder")
+
+entry.StreamBot = Bot()
+
+async def main():
+    bot_info = await entry._connect_primary()
+    assert bot_info.username == "thunder_bot"
+    results = await preflight.check_bot_token(entry.StreamBot, reuse_me=True)
+    assert results[0][0] == preflight.OK
+    assert entry.StreamBot.get_me_calls == 1
+
+entry.LOOP.run_until_complete(main())
+from Thunder.utils.logger import listener
+listener.stop()
+entry.LOOP.close()
+print("CLEANUP_OK")
+''')
+
+
 def test_normal_startup_classifies_primary_token_and_api_rejections():
     run_probe(r'''
 from pyrogram.errors import AccessTokenExpired, AccessTokenInvalid, ApiIdInvalid, Unauthorized
@@ -556,7 +1154,7 @@ import Thunder.__main__ as entry
 
 calls = []
 
-async def verify(report):
+async def verify(report, **_kwargs):
     calls.append("verify")
 
 async def initialize(report):
@@ -567,6 +1165,9 @@ entry.print_banner = lambda: None
 entry.preflight.verify_configuration = verify
 entry.initialize_clients = initialize
 entry.logger.error = lambda *args, **kwargs: None
+
+
+entry.start_prewarm = lambda: Prewarm()
 
 for fail_in_get_me in (False, True):
     for error_cls, expected in (
@@ -620,7 +1221,7 @@ class Bot:
     async def get_me(self):
         return SimpleNamespace(username="bot", first_name="Bot")
 
-async def verify(report):
+async def verify(report, **_kwargs):
     report.add("fail", "database cannot write")
 
 async def initialize(report):
@@ -633,6 +1234,9 @@ entry.preflight.verify_configuration = verify
 entry.initialize_clients = initialize
 entry.logger.info = lambda *args, **kwargs: None
 entry.logger.error = lambda *args, **kwargs: None
+
+
+entry.start_prewarm = lambda: Prewarm()
 try:
     entry.LOOP.run_until_complete(entry._start_services({"app_runner": None, "background_tasks": []}))
 except SystemExit as exc:
@@ -925,7 +1529,7 @@ class Bot:
     async def get_me(self):
         return SimpleNamespace(username="bot", first_name="Bot")
 
-async def verify(report):
+async def verify(report, **_kwargs):
     return None
 
 async def initialize(report):
@@ -953,16 +1557,28 @@ class Site:
 async def stop_after_bind():
     raise RuntimeError("stop once the port is bound")
 
+async def noop(*args, **kwargs):
+    return None
+
+async def no_public_url(*args, **kwargs):
+    return []
+
 entry.StreamBot = Bot()
 entry.print_banner = lambda: None
 entry.preflight.verify_configuration = verify
+entry.preflight.check_public_url = no_public_url
 entry.initialize_clients = initialize
 entry.web_server = web_server
 entry.web.AppRunner = Runner
 entry.web.TCPSite = Site
 entry.set_commands = stop_after_bind
+entry._handle_restart_message = noop
+entry.record_shortener_probe = noop
 entry.logger.info = lambda *args, **kwargs: None
 entry.logger.error = lambda *args, **kwargs: None
+
+
+entry.start_prewarm = lambda: Prewarm()
 
 async def main():
     try:
@@ -975,6 +1591,192 @@ async def main():
 
 entry.LOOP.run_until_complete(main())
 assert events == [True], events
+from Thunder.utils.logger import listener
+listener.stop()
+entry.LOOP.close()
+print("CLEANUP_OK")
+''')
+
+
+def test_a_failing_post_bind_child_cancels_its_siblings():
+    run_probe(r'''
+import asyncio
+from types import SimpleNamespace
+import Thunder.__main__ as entry
+
+url_started = asyncio.Event()
+sibling_cancelled = asyncio.Event()
+
+class Bot:
+    async def start(self):
+        return None
+
+    async def get_me(self):
+        return SimpleNamespace(username="bot", first_name="Bot")
+
+async def verify(report, **_kwargs):
+    return None
+
+async def initialize(report):
+    return None
+
+async def web_server():
+    return {}
+
+class Runner:
+    def __init__(self, app, **kwargs):
+        pass
+
+    async def setup(self):
+        return None
+
+class Site:
+    def __init__(self, runner, address, port):
+        pass
+
+    async def start(self):
+        return None
+
+async def failing_commands():
+    await url_started.wait()
+    raise RuntimeError("commands failed")
+
+async def blocking_public_url(*args, **kwargs):
+    url_started.set()
+    try:
+        await asyncio.Event().wait()
+    finally:
+        sibling_cancelled.set()
+
+async def noop(*args, **kwargs):
+    return None
+
+
+entry.CHECK_ONLY = False
+entry.StreamBot = Bot()
+entry.print_banner = lambda: None
+entry.preflight.verify_configuration = verify
+entry.preflight.check_public_url = blocking_public_url
+entry.initialize_clients = initialize
+entry.start_secondary_clients = noop
+entry.web_server = web_server
+entry.web.AppRunner = Runner
+entry.web.TCPSite = Site
+entry.set_commands = failing_commands
+entry._handle_restart_message = noop
+entry.record_shortener_probe = noop
+entry.start_prewarm = lambda: Prewarm()
+entry.logger.info = lambda *args, **kwargs: None
+entry.logger.error = lambda *args, **kwargs: None
+
+async def main():
+    try:
+        await entry._start_services({"app_runner": None, "background_tasks": []})
+    except SystemExit as exc:
+        assert exc.code == 1
+    else:
+        raise AssertionError("startup should fail")
+    await asyncio.sleep(0)
+    assert sibling_cancelled.is_set(), "sibling must be cancelled"
+    assert not any(
+        task.get_name() == "public_url_check_task" and not task.done()
+        for task in asyncio.all_tasks()
+    )
+
+entry.LOOP.run_until_complete(main())
+from Thunder.utils.logger import listener
+listener.stop()
+entry.LOOP.close()
+print("CLEANUP_OK")
+''')
+
+
+def test_post_bind_work_refreshes_the_configuration_summary():
+    run_probe(r'''
+import asyncio
+from types import SimpleNamespace
+import Thunder.__main__ as entry
+from Thunder.utils import preflight
+
+captured = {}
+
+class Bot:
+    async def start(self):
+        return None
+
+    async def get_me(self):
+        return SimpleNamespace(username="bot", first_name="Bot")
+
+async def verify(report, **_kwargs):
+    report.add(preflight.OK, "preflight ok")
+
+async def initialize(report):
+    return None
+
+class App(dict):
+    def __setitem__(self, key, value):
+        captured["summary"] = value
+        super().__setitem__(key, value)
+
+async def web_server():
+    return App()
+
+class Runner:
+    def __init__(self, app, **kwargs):
+        pass
+
+    async def setup(self):
+        return None
+
+class Site:
+    def __init__(self, runner, address, port):
+        pass
+
+    async def start(self):
+        return None
+
+async def noop(*args, **kwargs):
+    return None
+
+async def warning_public_url(*args, **kwargs):
+    return [(preflight.WARN, "⚠ public URL warning")]
+
+
+entry.CHECK_ONLY = False
+entry.StreamBot = Bot()
+entry.print_banner = lambda: None
+entry.preflight.verify_configuration = verify
+entry.preflight.check_public_url = warning_public_url
+entry.initialize_clients = initialize
+entry.start_secondary_clients = noop
+entry.web_server = web_server
+entry.web.AppRunner = Runner
+entry.web.TCPSite = Site
+entry.set_commands = noop
+entry._handle_restart_message = noop
+entry.record_shortener_probe = noop
+entry.import_plugins = noop
+entry.request_executor = noop
+entry.ping_server = noop
+entry.schedule_token_cleanup = noop
+entry.watch_channel = noop
+entry.idle = noop
+entry.start_prewarm = lambda: Prewarm()
+entry.schedule_index_ensure = lambda *_args: asyncio.create_task(asyncio.sleep(0))
+entry.logger.info = lambda *args, **kwargs: None
+entry.logger.error = lambda *args, **kwargs: None
+
+async def main():
+    await entry._start_services({"app_runner": None, "background_tasks": []})
+    await asyncio.sleep(0)
+    summary = captured["summary"]
+    assert summary["warnings"] == 1, summary
+    assert summary["passed"] == 1, summary
+    assert summary["failures"] == 0, summary
+    assert summary["ready"] is False, summary
+    assert summary["degraded"] is True, summary
+
+entry.LOOP.run_until_complete(main())
 from Thunder.utils.logger import listener
 listener.stop()
 entry.LOOP.close()
@@ -997,14 +1799,22 @@ entry.logger.info = lambda text: logs.append(text)
 
 base_report = preflight.Report()
 base_report.add(preflight.OK, "BOT_TOKEN verified")
-summary = {"startup": True}
+summary = {
+    "ready": True,
+    "degraded": False,
+    "passed": 1,
+    "warnings": 0,
+    "failures": 0,
+    "indexes_ok": None,
+}
 entry.LOOP.run_until_complete(entry.start_secondary_clients(base_report, summary))
 text = "\n".join(logs)
 assert "MULTI_TOKEN12" in text, text
 assert "BOT_TOKEN verified" not in text, text
 assert "did not start" not in text, text
 assert "Fix them, then restart to apply" in text, text
-assert summary["startup"] is False
+assert summary["ready"] is False, summary
+assert summary["degraded"] is True, summary
 from Thunder.utils.logger import listener
 listener.stop()
 entry.LOOP.close()
@@ -1026,7 +1836,7 @@ entry.initialize_clients = initialize
 entry.logger.info = lambda text: logs.append(text)
 
 base_report = preflight.Report()
-summary = {"startup": True}
+summary = {"ready": True, "degraded": False, "passed": 0, "warnings": 0, "failures": 0, "indexes_ok": None}
 entry.LOOP.run_until_complete(entry.start_secondary_clients(base_report, summary))
 assert logs == [], logs
 from Thunder.utils.logger import listener

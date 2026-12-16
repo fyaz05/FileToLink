@@ -179,6 +179,26 @@ async def test_a_started_secondary_is_kept(monkeypatch):
     assert clients_module.Var.MULTI_CLIENT is True
 
 
+async def test_started_secondary_reuses_the_me_from_start(monkeypatch):
+    class MeClient(HealthyClient):
+        def __init__(self, **kwargs):
+            self.me = None
+            self.get_me_calls = 0
+
+        async def start(self):
+            # Mirrors Client.start(): one internal get_me() sets self.me.
+            self.me = await self.get_me()
+
+        async def get_me(self):
+            self.get_me_calls += 1
+            return User(id=123456, first_name="Secondary", username="secondary_bot", is_bot=True)
+
+    report = install(monkeypatch, MeClient, {1: ("MULTI_TOKEN1", "123456:ok")})
+    await clients_module.initialize_clients(report)
+    assert not report.failures
+    assert clients_module.multi_clients[1].get_me_calls == 1
+
+
 async def test_token_parser_warnings_reach_the_startup_report(monkeypatch):
     for key in list(os.environ):
         if key.startswith("MULTI_TOKEN"):

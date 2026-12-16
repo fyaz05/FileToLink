@@ -8,8 +8,8 @@ import os
 import signal
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -54,6 +54,7 @@ try:
         CONFIGURATION_STATUS_KEY,
         configuration_summary,
         refresh_configuration_summary,
+        set_indexes_ok,
     )
     from Thunder.utils import preflight
     from Thunder.utils.broadcast import drain_broadcast_tasks
@@ -118,9 +119,12 @@ def print_banner():
     print(banner)
 
 
-def schedule_index_ensure() -> asyncio.Task[bool]:
+def schedule_index_ensure(status: dict) -> asyncio.Task[bool]:
     task = asyncio.create_task(
-        db.ensure_indexes(raise_on_error=False),
+        db.ensure_indexes(
+            raise_on_error=False,
+            on_failure=lambda: set_indexes_ok(status, False),
+        ),
         name="ensure_database_indexes"
     )
 
@@ -131,10 +135,12 @@ def schedule_index_ensure() -> asyncio.Task[bool]:
                 print("   ✓ Database indexes ensured.")
             else:
                 print("   ▶ Database indexes could not be ensured during startup.")
+            set_indexes_ok(status, bool(created_indexes))
         except asyncio.CancelledError:
             pass
         except Exception as e:
-            logger.error(f"Background database index ensure failed: {e}", exc_info=True)
+            logger.error(f"Background database index ensure failed: {type(e).__name__}")
+            set_indexes_ok(status, False)
 
     task.add_done_callback(_log_index_failure)
     return task
@@ -232,12 +238,13 @@ async def _cleanup_services(resources: dict) -> None:
                 interrupted = True
                 task.cancel()
 
-    async def step(name: str, operation, *, reserve_db: bool = False):
+    async def step(name: str, operation, *, reserve_db: bool = False, limit: float | None = None):
         # One failed or cancelled cleanup step must not skip the remaining ones.
         nonlocal interrupted
-        timeout = max(remaining(), 1.0) if reserve_db else remaining_for_work()
+        if limit is None:
+            limit = max(remaining(), 1.0) if reserve_db else remaining_for_work()
         try:
-            await asyncio.wait_for(operation(), timeout=timeout)
+            await asyncio.wait_for(operation(), timeout=limit)
         except TimeoutError:
             logger.warning(f"{name} timed out during cleanup; continuing")
         except asyncio.CancelledError:
@@ -255,6 +262,15 @@ async def _cleanup_services(resources: dict) -> None:
     app_runner = resources.get("app_runner")
     if app_runner is not None:
         await step("web server cleanup", app_runner.cleanup)
+
+    prewarm = resources.get("prewarm")
+    if prewarm is not None:
+        prewarm.cancel()
+        await step(
+            "prewarm cleanup",
+            prewarm.aclose,
+            limit=min(REQUEST_CANCEL_SECONDS, remaining_for_work()),
+        )
 
     background_tasks = resources.get("background_tasks", [])
     await step("rate limiter shutdown", rate_limiter.shutdown)
@@ -371,12 +387,23 @@ async def cleanup_services(resources: dict) -> None:
         raise asyncio.CancelledError
 
 
+def start_prewarm() -> preflight.Prewarm:
+    return preflight.Prewarm(
+        db,
+        Var.SHORTEN_ENABLED or Var.SHORTEN_MEDIA_LINKS,
+        Var.URL_SHORTENER_SITE,
+        Var.URL_SHORTENER_API_KEY,
+    )
+
+
 async def _connect_primary():
     """Connect the primary client, retrying one Telegram rate limit per call."""
     await with_flood_retry(lambda: StreamBot.start())
 
-    bot_info = await with_flood_retry(lambda: StreamBot.get_me())
-    StreamBot.me = bot_info
+    bot_info = getattr(StreamBot, "me", None)
+    if bot_info is None:
+        bot_info = await with_flood_retry(lambda: StreamBot.get_me())
+        StreamBot.me = bot_info
     return bot_info
 
 
@@ -399,35 +426,82 @@ async def start_secondary_clients(base_report: preflight.Report, summary: dict) 
 
 async def check_configuration_only():
     report = preflight.Report()
-    exit_code = 1
+    prewarm = start_prewarm()
 
     try:
-        await _connect_primary()
-    except Exception as e:
-        msg = preflight.classify_auth_error(e)
-        if msg is not None:
-            report.add("fail", msg)
-        else:
-            logger.error(f"Configuration check could not connect to Telegram: {e}", exc_info=True)
-            report.add("fail", f"✖ Could not connect to Telegram ({type(e).__name__}: {e}).\n"
-                               "  Check BOT_TOKEN, API_ID and API_HASH, then try again.")
-    else:
         try:
-            await preflight.verify_configuration(report)
+            await _connect_primary()
         except Exception as e:
-            logger.error(f"Configuration preflight aborted: {e}", exc_info=True)
-            report.add("fail", "✖ Configuration preflight could not finish; see the log.")
+            msg = preflight.classify_auth_error(e)
+            if msg is not None:
+                report.add("fail", msg)
+            else:
+                logger.error(f"Configuration check could not connect to Telegram: {e}", exc_info=True)
+                report.add("fail", f"✖ Could not connect to Telegram ({type(e).__name__}: {e}).\n"
+                                   "  Check BOT_TOKEN, API_ID and API_HASH, then try again.")
         else:
-            if not report.failures:
-                try:
-                    await initialize_clients(report)
-                except Exception as e:
-                    logger.error(f"Secondary client initialization aborted: {e}", exc_info=True)
-                    report.add("fail", "✖ Secondary client initialization could not finish; see the log.")
-        exit_code = 1 if report.failures else 0
+            try:
+                await preflight.verify_configuration(report, prewarm=prewarm, reuse_me=True)
+                await preflight.collect_shortener_prewarm(prewarm, report)
+            except Exception as e:
+                logger.error(f"Configuration preflight aborted: {e}", exc_info=True)
+                report.add("fail", "✖ Configuration preflight could not finish; see the log.")
+            else:
+                if not report.failures:
+                    try:
+                        await initialize_clients(report)
+                    except Exception as e:
+                        logger.error(f"Secondary client initialization aborted: {e}", exc_info=True)
+                        report.add("fail", "✖ Secondary client initialization could not finish; see the log.")
+    finally:
+        await prewarm.aclose()
 
     logger.info(report.render(verbose=VERBOSE, corrections=CORRECTIONS))
-    raise SystemExit(exit_code)
+    raise SystemExit(1 if report.failures else 0)
+
+
+async def _collect_shortener_results(prewarm, report):
+    try:
+        results = await preflight.collect_shortener_prewarm(prewarm, report)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        logger.error(f"Shortener preflight failed: {type(e).__name__}")
+        return None
+    return results
+
+
+def _log_shortener_warnings(results) -> None:
+    for status, text in results or ():
+        if status != preflight.OK:
+            logger.warning(f"   {text.splitlines()[0]}")
+
+
+async def record_shortener_probe(prewarm: preflight.Prewarm, report, summary: dict) -> None:
+    """Record the prewarmed shortener result without delaying startup."""
+    results = await _collect_shortener_results(prewarm, report)
+    if results is None:
+        return
+    refresh_configuration_summary(summary, report)
+    _log_shortener_warnings(results)
+
+
+async def _handle_restart_message() -> None:
+    restart_message_data = await db.get_restart_message()
+    if not restart_message_data:
+        return
+    try:
+        try:
+            await with_flood_retry(lambda: StreamBot.edit_message_text(
+                chat_id=restart_message_data["chat_id"],
+                message_id=restart_message_data["message_id"],
+                text=MSG_ADMIN_RESTART_DONE,
+            ))
+        except MessageNotModified:
+            pass
+        await db.delete_restart_message(restart_message_data["message_id"])
+    except Exception as e:
+        logger.error(f"Error processing restart message: {e}", exc_info=True)
 
 
 async def start_services():
@@ -440,7 +514,7 @@ async def start_services():
 
 
 async def _start_services(resources: dict):
-    start_time = datetime.now()
+    start_time = time.monotonic()
 
     if CHECK_ONLY:
         return await check_configuration_only()
@@ -449,6 +523,8 @@ async def _start_services(resources: dict):
     print("╔════════════════ INITIALIZING BOT SERVICES ════════════════╗")
 
     report = preflight.Report()
+    prewarm = start_prewarm()
+    resources["prewarm"] = prewarm
     print("   ▶ Starting Telegram Bot initialization...")
     try:
         bot_info = await _connect_primary()
@@ -468,7 +544,7 @@ async def _start_services(resources: dict):
         raise SystemExit(1) from None
 
     try:
-        await preflight.verify_configuration(report)
+        await preflight.verify_configuration(report, prewarm=prewarm, reuse_me=True)
     except Exception as e:
         logger.error(f"   ✖ Configuration preflight failed: {e}", exc_info=True)
         report.add("fail", "✖ Configuration preflight could not finish; see the log.")
@@ -478,6 +554,26 @@ async def _start_services(resources: dict):
     if report.failures:
         logger.info(report.render(verbose=VERBOSE, corrections=CORRECTIONS))
         raise SystemExit(1)
+
+    shortener_pending = not prewarm.shortener_task.done()
+    if not shortener_pending:
+        await _collect_shortener_results(prewarm, report)
+    summary = configuration_summary(report)
+    report_rendered = False
+
+    async def record_startup_shortener_probe() -> None:
+        results = await _collect_shortener_results(prewarm, report)
+        if results is None:
+            return
+        refresh_configuration_summary(summary, report)
+        if report_rendered:
+            _log_shortener_warnings(results)
+
+    if shortener_pending:
+        resources["background_tasks"].append(asyncio.create_task(
+            record_startup_shortener_probe(),
+            name="shortener_probe_task",
+        ))
 
     # Make the primary client routable before binding so requests never hit 503.
     multi_clients[0] = StreamBot
@@ -490,7 +586,7 @@ async def _start_services(resources: dict):
     try:
         app = await web_server()
         # Set before the runner starts: changing app state afterwards is deprecated.
-        app[CONFIGURATION_STATUS_KEY] = configuration_summary(report)
+        app[CONFIGURATION_STATUS_KEY] = summary
         # shutdown_timeout belongs on AppRunner, not TCPSite, where the kwarg is deprecated.
         app_runner = web.AppRunner(
             app,
@@ -508,34 +604,33 @@ async def _start_services(resources: dict):
         raise SystemExit(1) from None
 
     resources["background_tasks"].append(asyncio.create_task(
-        start_secondary_clients(report, app[CONFIGURATION_STATUS_KEY]),
+        start_secondary_clients(report, summary),
         name="secondary_clients_task",
     ))
 
-    try:
+    async def set_commands_and_report() -> None:
         await set_commands()
         print("   ✓ Bot commands set successfully.")
-        resources["background_tasks"].append(schedule_index_ensure())
 
-        restart_message_data = await db.get_restart_message()
-        if restart_message_data:
-            try:
-                try:
-                    await with_flood_retry(lambda: StreamBot.edit_message_text(
-                        chat_id=restart_message_data["chat_id"],
-                        message_id=restart_message_data["message_id"],
-                        text=MSG_ADMIN_RESTART_DONE,
-                    ))
-                except MessageNotModified:
-                    pass
-                await db.delete_restart_message(
-                    restart_message_data["message_id"]
-                )
-            except Exception as e:
-                logger.error(
-                    f"Error processing restart message: {e}", exc_info=True
-                )
-
+    try:
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(set_commands_and_report(), name="set_commands_task")
+            tasks.create_task(_handle_restart_message(), name="restart_message_task")
+            url_task = tasks.create_task(
+                preflight.check_public_url(Var.URL, bot_info.username),
+                name="public_url_check_task",
+            )
+        resources["background_tasks"].append(schedule_index_ensure(summary))
+        url_results = url_task.result()
+        report.extend(url_results)
+        refresh_configuration_summary(summary, report)
+        report_rendered = True
+        logger.info(report.render(verbose=VERBOSE, corrections=CORRECTIONS))
+        for status, text in url_results:
+            if status != preflight.OK:
+                print(f"   {text.splitlines()[0]}")
+            else:
+                print(f"   ✓ {text}")
     except Exception as e:
         logger.error(
             f"   ✖ Failed to initialize Telegram Bot: {e}", exc_info=True
@@ -580,22 +675,12 @@ async def _start_services(resources: dict):
             )
             resources["background_tasks"].append(channel_watch_task)
 
-        url_results = await preflight.check_public_url(Var.URL, bot_info.username)
-        report.extend(url_results)
-        refresh_configuration_summary(app[CONFIGURATION_STATUS_KEY], report)
-        logger.info(report.render(verbose=VERBOSE, corrections=CORRECTIONS))
-        for status, text in url_results:
-            if status != preflight.OK:
-                print(f"   {text.splitlines()[0]}")
-            else:
-                print(f"   ✓ {text}")
-
     except Exception as e:
         logger.error(f"   ✖ Failed to start background services: {e}", exc_info=True)
         logger.info(report.render(verbose=VERBOSE, corrections=CORRECTIONS))
         raise SystemExit(1) from None
 
-    elapsed_time = (datetime.now() - start_time).total_seconds()
+    elapsed_time = time.monotonic() - start_time
     print("╠═══════════════════════════════════════════════════════════╣")
     print(f"   ▶ Bot Name: {bot_info.first_name}")
     print(f"   ▶ Username: @{bot_info.username}")

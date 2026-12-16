@@ -17,6 +17,7 @@ from pyrogram.errors import (
     ConnectionApiIdInvalid,
     FloodPremiumWait,
     FloodWait,
+    MessageIdInvalid,
     PeerIdInvalid,
     Unauthorized,
     UserNotParticipant,
@@ -93,6 +94,46 @@ async def test_token_ok_names_the_bot():
     results = await preflight.check_bot_token(FakeClient())
     assert results[0][0] == preflight.OK
     assert "@thunder_bot" in results[0][1]
+
+
+async def test_boot_token_check_reuses_client_me_without_a_live_probe():
+    class ReusingClient(FakeClient):
+        def __init__(self):
+            super().__init__()
+            self.me = self._me
+            self.live_calls = 0
+
+        async def get_me(self):
+            self.live_calls += 1
+            raise AssertionError("reuse_me must not call get_me")
+
+    client = ReusingClient()
+    results = await preflight.check_bot_token(client, reuse_me=True)
+    assert results[0][0] == preflight.OK
+    assert "@thunder_bot" in results[0][1]
+    assert client.live_calls == 0
+
+
+async def test_default_token_check_still_probes_live():
+    class CountingClient(FakeClient):
+        def __init__(self):
+            super().__init__()
+            self.me = self._me
+            self.live_calls = 0
+
+        async def get_me(self):
+            self.live_calls += 1
+            return self._me
+
+    client = CountingClient()
+    results = await preflight.check_bot_token(client)
+    assert results[0][0] == preflight.OK
+    assert client.live_calls == 1
+
+
+async def test_reuse_me_falls_back_to_live_call_for_fakes_without_me():
+    results = await preflight.check_bot_token(FakeClient(), reuse_me=True)
+    assert results[0][0] == preflight.OK
 
 
 @pytest.mark.parametrize(
@@ -211,6 +252,53 @@ async def test_a_bot_cannot_use_get_history_so_the_probe_reads_an_id():
     results = await preflight.check_storage_channel(client, CHANNEL, sample_message_id=123015)
     assert client.message_calls == [(CHANNEL, [123015])]
     assert client.sleep_thresholds == [0], "a raw invoke must surface flood waits"
+    assert any(status == preflight.OK for status, _text in results)
+
+
+async def test_membership_check_runs_before_the_sample_lookup_resolves():
+    class OrderedClient(FakeClient):
+        def __init__(self):
+            super().__init__(member_result=chat_member(ChatMemberStatus.ADMINISTRATOR))
+            self.member_called = asyncio.Event()
+
+        async def get_chat_member(self, chat_id, user_id):
+            self.member_called.set()
+            return await super().get_chat_member(chat_id, user_id)
+
+    client = OrderedClient()
+
+    async def sample():
+        await asyncio.wait_for(client.member_called.wait(), timeout=1)
+        return 77
+
+    results = await preflight.check_storage_channel(client, CHANNEL, asyncio.create_task(sample()))
+    assert results[0][0] == preflight.OK
+    assert client.message_calls == [(CHANNEL, [77])]
+
+
+async def test_early_channel_failure_does_not_await_the_sample_lookup():
+    class UnawaitedProbe:
+        def __init__(self):
+            self.awaited = False
+
+        def __await__(self):
+            self.awaited = True
+            yield from ()
+            return 5
+
+    probe = UnawaitedProbe()
+    client = FakeClient(member_error=UserNotParticipant())
+    results = await preflight.check_storage_channel(client, CHANNEL, probe)
+    assert results[0][0] == preflight.FAIL
+    assert probe.awaited is False
+
+
+async def test_an_invalid_sample_message_id_still_confirms_read_access():
+    client = FakeClient(
+        member_result=chat_member(ChatMemberStatus.ADMINISTRATOR),
+        messages_error=MessageIdInvalid(),
+    )
+    results = await preflight.check_storage_channel(client, CHANNEL, 123)
     assert any(status == preflight.OK for status, _text in results)
 
 
@@ -343,6 +431,94 @@ async def test_force_channel_member_check_failure_warns_but_never_fails():
     assert "readable" not in text, "do not claim the channel was readable"
 
 
+async def test_force_channel_checks_run_concurrently():
+    both_started = asyncio.Event()
+    release = asyncio.Event()
+
+    class ConcurrentClient(FakeClient):
+        def __init__(self):
+            super().__init__()
+            self.active = 0
+            self.peak = 0
+
+        async def _wait(self):
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+            if self.active == 2:
+                both_started.set()
+            await release.wait()
+            self.active -= 1
+
+        async def get_chat(self, chat_id):
+            await self._wait()
+            return object()
+
+        async def get_chat_member(self, chat_id, user_id):
+            await self._wait()
+            return chat_member(ChatMemberStatus.MEMBER)
+
+    client = ConcurrentClient()
+    task = asyncio.create_task(preflight.check_force_channel(client, CHANNEL))
+    await asyncio.wait_for(both_started.wait(), timeout=1)
+    release.set()
+    results = await task
+    assert client.peak == 2
+    assert results[0][0] == preflight.OK
+
+
+async def test_force_channel_member_check_fires_when_chat_check_fails():
+    class FailingChatClient(FakeClient):
+        def __init__(self):
+            super().__init__()
+            self.member_calls = 0
+
+        async def get_chat(self, chat_id):
+            raise PeerIdInvalid()
+
+        async def get_chat_member(self, chat_id, user_id):
+            self.member_calls += 1
+            return chat_member(ChatMemberStatus.MEMBER)
+
+    client = FailingChatClient()
+    results = await preflight.check_force_channel(client, CHANNEL)
+    assert client.member_calls == 1
+    assert results[0][0] == preflight.WARN
+    assert "FORCE_CHANNEL_ID" in results[0][1]
+
+
+async def test_force_channel_chat_warning_wins_over_member_failure():
+    class FailingBothClient(FakeClient):
+        async def get_chat(self, chat_id):
+            raise PeerIdInvalid()
+
+        async def get_chat_member(self, chat_id, user_id):
+            raise UserNotParticipant()
+
+    results = await preflight.check_force_channel(FailingBothClient(), CHANNEL)
+    assert results[0] == (
+        preflight.WARN,
+        preflight.MSG_PREFLIGHT_FORCE_INACCESSIBLE.format(channel_id=CHANNEL),
+    )
+
+
+async def test_force_channel_cancellation_is_not_reported_as_a_warning():
+    started = asyncio.Event()
+
+    class BlockingClient(FakeClient):
+        async def get_chat(self, chat_id):
+            started.set()
+            await asyncio.Event().wait()
+
+        async def get_chat_member(self, chat_id, user_id):
+            await asyncio.Event().wait()
+
+    task = asyncio.create_task(preflight.check_force_channel(BlockingClient(), CHANNEL))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
 async def test_secondary_client_not_in_channel_fails_and_names_the_key():
     client = FakeClient(member_error=UserNotParticipant())
     results = await preflight.check_secondary_client(client, "MULTI_TOKEN1", CHANNEL)
@@ -372,6 +548,31 @@ async def test_a_matching_token_id_passes():
     client = FakeClient(member_result=chat_member(ChatMemberStatus.ADMINISTRATOR))
     results = await preflight.check_secondary_client(
         client, "MULTI_TOKEN1", CHANNEL, expected_bot_id=1)
+    assert results[0][0] == preflight.OK
+
+
+async def test_boot_secondary_check_reuses_client_me_without_a_live_probe():
+    class ReusingClient(FakeClient):
+        def __init__(self):
+            super().__init__(member_result=chat_member(ChatMemberStatus.ADMINISTRATOR))
+            self.me = self._me
+            self.live_calls = 0
+
+        async def get_me(self):
+            self.live_calls += 1
+            raise AssertionError("reuse_me must not call get_me")
+
+    client = ReusingClient()
+    results = await preflight.check_secondary_client(
+        client, "MULTI_TOKEN1", CHANNEL, expected_bot_id=1, reuse_me=True)
+    assert results[0][0] == preflight.OK
+    assert client.live_calls == 0
+
+
+async def test_secondary_reuse_me_falls_back_to_live_call_for_fakes():
+    client = FakeClient(member_result=chat_member(ChatMemberStatus.ADMINISTRATOR))
+    results = await preflight.check_secondary_client(
+        client, "MULTI_TOKEN1", CHANNEL, expected_bot_id=1, reuse_me=True)
     assert results[0][0] == preflight.OK
 
 
@@ -707,12 +908,231 @@ async def test_cancelling_verification_also_cancels_the_sample_message_lookup(mo
     monkeypatch.setattr(preflight, "check_owner", quick)
     monkeypatch.setattr(preflight, "check_database", quick)
     monkeypatch.setattr(preflight, "check_shortener", quick)
+    monkeypatch.setattr(preflight, "check_storage_channel", quick)
     task = asyncio.create_task(preflight.verify_configuration(preflight.Report()))
     await asyncio.sleep(0)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
     assert sample_cancelled.is_set()
+
+
+async def test_cancelling_verification_during_the_sample_lookup_grace_propagates(monkeypatch):
+    from Thunder.vars import Var
+
+    sample_started = asyncio.Event()
+    grace_started = asyncio.Event()
+
+    async def quick(*args, **kwargs):
+        return []
+
+    async def sample_lookup(database):
+        sample_started.set()
+        await asyncio.Event().wait()
+
+    def mark_grace(report):
+        grace_started.set()
+
+    monkeypatch.setattr(Var, "FORCE_CHANNEL_ID", 0)
+    monkeypatch.setattr(preflight, "sample_message_id", sample_lookup)
+    monkeypatch.setattr(preflight, "check_bot_token", quick)
+    monkeypatch.setattr(preflight, "check_owner", quick)
+    monkeypatch.setattr(preflight, "check_database", quick)
+    monkeypatch.setattr(preflight, "check_shortener", quick)
+    monkeypatch.setattr(preflight, "check_storage_channel", quick)
+    monkeypatch.setattr(preflight, "add_host_drift_warnings", mark_grace)
+
+    task = asyncio.create_task(preflight.verify_configuration(preflight.Report()))
+    await sample_started.wait()
+    await grace_started.wait()
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+async def test_verification_propagates_a_cancelled_check_instead_of_warning(monkeypatch):
+    from Thunder.vars import Var
+
+    async def quick(*args, **kwargs):
+        return []
+
+    async def cancelled(*args, **kwargs):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(Var, "FORCE_CHANNEL_ID", 0)
+    monkeypatch.setattr(preflight, "sample_message_id", quick)
+    monkeypatch.setattr(preflight, "check_bot_token", cancelled)
+    monkeypatch.setattr(preflight, "check_owner", quick)
+    monkeypatch.setattr(preflight, "check_database", quick)
+    monkeypatch.setattr(preflight, "check_shortener", quick)
+    monkeypatch.setattr(preflight, "check_storage_channel", quick)
+    with pytest.raises(asyncio.CancelledError):
+        await preflight.verify_configuration(preflight.Report())
+
+
+async def test_prewarm_starts_all_checks_immediately(monkeypatch):
+    started = set()
+    release = asyncio.Event()
+
+    async def blocking(name, result):
+        started.add(name)
+        await release.wait()
+        return result
+
+    async def fake_database(database):
+        return await blocking("database", [(preflight.OK, "db")])
+
+    async def fake_sample(database):
+        return await blocking("sample", 5)
+
+    async def fake_shortener(enabled, site, key):
+        return await blocking("shortener", [(preflight.OK, "short")])
+
+    monkeypatch.setattr(preflight, "check_database", fake_database)
+    monkeypatch.setattr(preflight, "sample_message_id", fake_sample)
+    monkeypatch.setattr(preflight, "check_shortener", fake_shortener)
+    prewarm = preflight.Prewarm(object(), True, "site", "key")
+    await asyncio.sleep(0)
+    assert started == {"database", "sample", "shortener"}
+    release.set()
+    await asyncio.sleep(0)
+    await prewarm.aclose()
+
+
+async def test_prewarm_aclose_cancels_pending_checks(monkeypatch):
+    cancelled = []
+
+    async def blocking(name):
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.append(name)
+
+    async def fake_database(database):
+        await blocking("database")
+
+    async def fake_sample(database):
+        await blocking("sample")
+
+    async def fake_shortener(enabled, site, key):
+        await blocking("shortener")
+
+    monkeypatch.setattr(preflight, "check_database", fake_database)
+    monkeypatch.setattr(preflight, "sample_message_id", fake_sample)
+    monkeypatch.setattr(preflight, "check_shortener", fake_shortener)
+    prewarm = preflight.Prewarm(object(), False, "", "")
+    await asyncio.sleep(0)
+    await prewarm.aclose()
+    assert sorted(cancelled) == ["database", "sample", "shortener"]
+    assert all(task.done() and task.cancelled() for task in prewarm.tasks)
+
+
+async def test_verification_consumes_prewarm_results_without_rerunning_checks(monkeypatch):
+    from Thunder.vars import Var
+
+    calls = {"database": 0, "sample": 0, "shortener": 0}
+
+    async def fake_database(database):
+        calls["database"] += 1
+        return [(preflight.OK, "database ok")]
+
+    async def fake_sample(database):
+        calls["sample"] += 1
+        return 5
+
+    async def fake_shortener(enabled, site, key):
+        calls["shortener"] += 1
+        return [(preflight.OK, "shortener ok")]
+
+    async def quick(*args, **kwargs):
+        return []
+
+    async def channel(*args, **kwargs):
+        return [(preflight.OK, "channel ok")]
+
+    monkeypatch.setattr(Var, "FORCE_CHANNEL_ID", 0)
+    monkeypatch.setattr(preflight, "check_database", fake_database)
+    monkeypatch.setattr(preflight, "sample_message_id", fake_sample)
+    monkeypatch.setattr(preflight, "check_shortener", fake_shortener)
+    monkeypatch.setattr(preflight, "check_bot_token", quick)
+    monkeypatch.setattr(preflight, "check_owner", quick)
+    monkeypatch.setattr(preflight, "check_storage_channel", channel)
+    prewarm = preflight.Prewarm(object(), True, "site", "key")
+    report = preflight.Report()
+    await preflight.verify_configuration(report, prewarm=prewarm)
+    assert calls == {"database": 1, "sample": 1, "shortener": 1}
+    texts = [text for _status, text in report.results]
+    assert "database ok" in texts
+    assert "shortener ok" not in texts, "optional probe is consumed post-bind"
+    assert "channel ok" in texts
+    results = await preflight.collect_shortener_prewarm(prewarm, report)
+    assert results == [(preflight.OK, "shortener ok")]
+    assert "shortener ok" in [text for _status, text in report.results]
+
+
+async def test_prewarmed_shortener_does_not_block_verification(monkeypatch):
+    from Thunder.vars import Var
+
+    shortener_started = asyncio.Event()
+    release_shortener = asyncio.Event()
+
+    async def slow_shortener(*args):
+        shortener_started.set()
+        await release_shortener.wait()
+        return [(preflight.OK, "shortener ok")]
+
+    async def quick(*args, **kwargs):
+        return []
+
+    async def channel(*args, **kwargs):
+        return []
+
+    monkeypatch.setattr(Var, "FORCE_CHANNEL_ID", 0)
+    monkeypatch.setattr(preflight, "check_database", quick)
+    monkeypatch.setattr(preflight, "sample_message_id", quick)
+    monkeypatch.setattr(preflight, "check_shortener", slow_shortener)
+    monkeypatch.setattr(preflight, "check_bot_token", quick)
+    monkeypatch.setattr(preflight, "check_owner", quick)
+    monkeypatch.setattr(preflight, "check_storage_channel", channel)
+    prewarm = preflight.Prewarm(object(), True, "site", "key")
+    await shortener_started.wait()
+    report = preflight.Report()
+    await asyncio.wait_for(preflight.verify_configuration(report, prewarm=prewarm), timeout=1)
+    assert not prewarm.shortener_task.done(), "verification must not wait for the shortener"
+    release_shortener.set()
+    results = await preflight.collect_shortener_prewarm(prewarm, report)
+    assert results == [(preflight.OK, "shortener ok")]
+    assert "shortener ok" in [text for _status, text in report.results]
+
+
+async def test_normal_early_return_lets_the_sample_lookup_finish(monkeypatch):
+    from Thunder.vars import Var
+
+    sample_done = asyncio.Event()
+
+    async def sample_lookup(database):
+        await asyncio.sleep(0.01)
+        sample_done.set()
+        return 1
+
+    async def quick(*args, **kwargs):
+        return []
+
+    async def failing_channel(*args, **kwargs):
+        return [(preflight.FAIL, "not a member")]
+
+    monkeypatch.setattr(Var, "FORCE_CHANNEL_ID", 0)
+    monkeypatch.setattr(preflight, "sample_message_id", sample_lookup)
+    monkeypatch.setattr(preflight, "check_bot_token", quick)
+    monkeypatch.setattr(preflight, "check_owner", quick)
+    monkeypatch.setattr(preflight, "check_database", quick)
+    monkeypatch.setattr(preflight, "check_shortener", quick)
+    monkeypatch.setattr(preflight, "check_storage_channel", failing_channel)
+    report = preflight.Report()
+    await preflight.verify_configuration(report)
+    assert sample_done.is_set(), "normal early return must not cancel the DB lookup"
+    assert report.failures
 
 
 # -- report rendering -----------------------------------------------------------
@@ -862,14 +1282,14 @@ async def test_a_trailing_slash_does_not_double_up(monkeypatch):
 
 
 async def test_a_healthy_url_passes(monkeypatch):
-    install_http(monkeypatch, FakeResponse(payload={"server": {"status": "operational"}}))
+    install_http(monkeypatch, FakeResponse(payload={"server": {"status": "ready"}}))
     results = await preflight.check_public_url("https://bot.example.com")
     assert results[0][0] == preflight.OK
 
 
 async def test_the_probe_accepts_the_expected_bot_identity(monkeypatch):
     install_http(monkeypatch, FakeResponse(payload={
-        "server": {"status": "operational"},
+        "server": {"status": "ready"},
         "telegram_bot": {"username": "@Thunder_Bot"},
     }))
     results = await preflight.check_public_url("https://bot.example.com", "thunder_bot")

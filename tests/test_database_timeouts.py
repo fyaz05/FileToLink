@@ -12,6 +12,7 @@ from Thunder.utils.timeouts import (
     DB_BULK_TIMEOUT_SECONDS,
     DB_OPERATION_TIMEOUT_SECONDS,
     DB_SAMPLE_TIMEOUT_SECONDS,
+    DB_SAMPLE_WAIT_SECONDS,
     db_timeout,
 )
 
@@ -76,12 +77,14 @@ def test_database_upgrades_w0_concern_to_w1():
 
 
 async def test_sample_lookup_runs_under_its_own_budget():
-    """The sample's 5 s wait_for must outlast the driver bound, not lose to it."""
+    """The sample's wait_for must outlast the driver bound, not lose to it."""
     seen = []
+    queries = []
 
     class Files:
         async def find_one(self, *args, **kwargs):
             seen.append(_csot.get_timeout())
+            queries.append((args, kwargs))
             return {"canonical_message_id": 7}
 
     class FakeDB:
@@ -89,6 +92,24 @@ async def test_sample_lookup_runs_under_its_own_budget():
 
     assert await preflight.sample_message_id(FakeDB()) == 7
     assert seen == [DB_SAMPLE_TIMEOUT_SECONDS]
+    assert queries == [(({},), {
+        "sort": [("created_at", -1)],
+        "projection": {"canonical_message_id": 1},
+    })]
+    assert DB_SAMPLE_TIMEOUT_SECONDS < DB_SAMPLE_WAIT_SECONDS
+
+
+async def test_slow_sample_lookup_falls_back_to_none_within_its_wait_budget(monkeypatch):
+    monkeypatch.setattr(preflight, "DB_SAMPLE_WAIT_SECONDS", 0.05)
+
+    class Files:
+        async def find_one(self, *args, **kwargs):
+            await asyncio.Event().wait()
+
+    class FakeDB:
+        files_col = Files()
+
+    assert await preflight.sample_message_id(FakeDB()) is None
 
 
 async def test_bulk_token_listing_uses_the_bulk_budget(monkeypatch):

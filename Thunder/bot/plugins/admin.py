@@ -19,7 +19,7 @@ from pyrogram.enums import ParseMode
 from pyrogram.errors import MessageNotModified
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
-from Thunder import StartTime, __version__
+from Thunder import __version__, uptime_seconds
 from Thunder.bot import StreamBot, client_bot_ids, client_keys, multi_clients, work_loads
 from Thunder.utils.bot_utils import get_user, reply
 from Thunder.utils.broadcast import broadcast_message
@@ -226,7 +226,7 @@ async def broadcast_handler(client: Client, message: Message):
 @StreamBot.on_message(filters.command("status") & owner_filter)
 async def show_status(client: Client, message: Message):
     try:
-        uptime_str = get_readable_time(int(time.time() - StartTime))
+        uptime_str = get_readable_time(int(uptime_seconds()))
         workload_items = ""
         sorted_workloads = sorted(work_loads.items(), key=lambda item: item[0])
         for client_id, load_val in sorted_workloads:
@@ -273,7 +273,7 @@ async def show_stats(client: Client, message: Message):
             disk,
         ) = await asyncio.to_thread(_collect_system_stats)
         sys_uptime_str = get_readable_time(int(time.time() - sys_uptime))
-        bot_uptime_str = get_readable_time(int(time.time() - StartTime))
+        bot_uptime_str = get_readable_time(int(uptime_seconds()))
         cpu_freq_ghz = f"{cpu_freq.current / 1000:.2f}" if cpu_freq else "N/A"
         ram_total = humanbytes(ram_info.total)
         ram_used = humanbytes(ram_info.used)
