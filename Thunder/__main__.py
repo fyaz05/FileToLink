@@ -457,6 +457,24 @@ async def check_configuration_only():
     raise SystemExit(exit_code)
 
 
+async def _handle_restart_message() -> None:
+    restart_message_data = await db.get_restart_message()
+    if not restart_message_data:
+        return
+    try:
+        try:
+            await with_flood_retry(lambda: StreamBot.edit_message_text(
+                chat_id=restart_message_data["chat_id"],
+                message_id=restart_message_data["message_id"],
+                text=MSG_ADMIN_RESTART_DONE,
+            ))
+        except MessageNotModified:
+            pass
+        await db.delete_restart_message(restart_message_data["message_id"])
+    except Exception as e:
+        logger.error(f"Error processing restart message: {e}", exc_info=True)
+
+
 async def start_services():
     """Start services and guarantee common cleanup on every exit path."""
     resources = {"app_runner": None, "background_tasks": []}
@@ -542,29 +560,24 @@ async def _start_services(resources: dict):
     ))
 
     try:
-        await set_commands()
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(set_commands(), name="set_commands_task")
+            tasks.create_task(_handle_restart_message(), name="restart_message_task")
+            url_task = tasks.create_task(
+                preflight.check_public_url(Var.URL, bot_info.username),
+                name="public_url_check_task",
+            )
         print("   ✓ Bot commands set successfully.")
         resources["background_tasks"].append(schedule_index_ensure())
-
-        restart_message_data = await db.get_restart_message()
-        if restart_message_data:
-            try:
-                try:
-                    await with_flood_retry(lambda: StreamBot.edit_message_text(
-                        chat_id=restart_message_data["chat_id"],
-                        message_id=restart_message_data["message_id"],
-                        text=MSG_ADMIN_RESTART_DONE,
-                    ))
-                except MessageNotModified:
-                    pass
-                await db.delete_restart_message(
-                    restart_message_data["message_id"]
-                )
-            except Exception as e:
-                logger.error(
-                    f"Error processing restart message: {e}", exc_info=True
-                )
-
+        url_results = url_task.result()
+        report.extend(url_results)
+        refresh_configuration_summary(app[CONFIGURATION_STATUS_KEY], report)
+        logger.info(report.render(verbose=VERBOSE, corrections=CORRECTIONS))
+        for status, text in url_results:
+            if status != preflight.OK:
+                print(f"   {text.splitlines()[0]}")
+            else:
+                print(f"   ✓ {text}")
     except Exception as e:
         logger.error(
             f"   ✖ Failed to initialize Telegram Bot: {e}", exc_info=True
@@ -608,16 +621,6 @@ async def _start_services(resources: dict):
                 name="channel_watch_task",
             )
             resources["background_tasks"].append(channel_watch_task)
-
-        url_results = await preflight.check_public_url(Var.URL, bot_info.username)
-        report.extend(url_results)
-        refresh_configuration_summary(app[CONFIGURATION_STATUS_KEY], report)
-        logger.info(report.render(verbose=VERBOSE, corrections=CORRECTIONS))
-        for status, text in url_results:
-            if status != preflight.OK:
-                print(f"   {text.splitlines()[0]}")
-            else:
-                print(f"   ✓ {text}")
 
     except Exception as e:
         logger.error(f"   ✖ Failed to start background services: {e}", exc_info=True)
