@@ -1,8 +1,9 @@
 """Live Telegram/Mongo checks returning (status, text)."""
 
 import asyncio
+import inspect
 import re
-from collections.abc import Sequence
+from collections.abc import Awaitable, Sequence
 
 import aiohttp
 from pymongo.errors import (
@@ -73,7 +74,9 @@ from Thunder.utils.messages import (
     MSG_PREFLIGHT_URL_UNREACHABLE,
 )
 from Thunder.utils.timeouts import (
+    DB_SAMPLE_MAX_TIME_MS,
     DB_SAMPLE_TIMEOUT_SECONDS,
+    DB_SAMPLE_WAIT_SECONDS,
     db_timeout,
 )
 
@@ -267,63 +270,80 @@ async def check_bot_token(client, *, reuse_me: bool = False) -> list[Result]:
     return [(OK, f"BOT_TOKEN verified with Telegram as {name}")]
 
 
-async def check_storage_channel(client, channel_id: int, sample_message_id: int | None = None) -> list[Result]:
+async def check_storage_channel(
+    client,
+    channel_id: int,
+    sample_message_id: int | Awaitable[int | None] | None = None,
+) -> list[Result]:
     """Membership, posting right and read access, in dependency order."""
     results: list[Result] = []
+    sample = sample_message_id
+    sample_awaited = False
     try:
-        member = await _timed(client.get_chat_member(channel_id, "me"))
-    except UserNotParticipant:
-        return [(FAIL, MSG_PREFLIGHT_CHANNEL_NOT_MEMBER.format(channel_id=channel_id))]
-    except ChatAdminRequired:
-        return [(FAIL, MSG_PREFLIGHT_CHANNEL_NO_MEMBER_LIST.format(channel_id=channel_id))]
-    except (ChatForbidden, Forbidden):
-        return [(FAIL, MSG_PREFLIGHT_CHANNEL_INACCESSIBLE.format(channel_id=channel_id))]
-    except (PeerIdInvalid, KeyError):
-        return [(FAIL, MSG_PREFLIGHT_CHANNEL_NOT_FOUND.format(channel_id=channel_id))]
-    except Exception as e:
-        if is_transient(e):
-            return [(WARN, f"⚠ BIN_CHANNEL {channel_id}: could not be checked ({_describe(e, 'Telegram')}).")]
-        return [(FAIL, f"✖ BIN_CHANNEL {channel_id}: could not be checked ({_describe(e, 'Telegram')}).")]
-
-    status = getattr(member, "status", None)
-    if status == ChatMemberStatus.BANNED:
-        return [(FAIL, MSG_PREFLIGHT_CHANNEL_BANNED.format(channel_id=channel_id))]
-    if status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER):
-        return [(FAIL, MSG_PREFLIGHT_CHANNEL_CANNOT_POST.format(channel_id=channel_id))]
-
-    privileges = getattr(member, "privileges", None)
-    # ChatMember._parse omits chat for admins/owners; resolve it before
-    # applying channel-only rights.
-    if getattr(privileges, "can_post_messages", None) is False:
         try:
-            if await _timed(_is_broadcast_target(client, member, channel_id)):
-                return [(FAIL, MSG_PREFLIGHT_CHANNEL_POST_DISABLED.format(channel_id=channel_id))]
+            member = await _timed(client.get_chat_member(channel_id, "me"))
+        except UserNotParticipant:
+            return [(FAIL, MSG_PREFLIGHT_CHANNEL_NOT_MEMBER.format(channel_id=channel_id))]
+        except ChatAdminRequired:
+            return [(FAIL, MSG_PREFLIGHT_CHANNEL_NO_MEMBER_LIST.format(channel_id=channel_id))]
+        except (ChatForbidden, Forbidden):
+            return [(FAIL, MSG_PREFLIGHT_CHANNEL_INACCESSIBLE.format(channel_id=channel_id))]
+        except (PeerIdInvalid, KeyError):
+            return [(FAIL, MSG_PREFLIGHT_CHANNEL_NOT_FOUND.format(channel_id=channel_id))]
         except Exception as e:
-            return [(WARN, f"⚠ BIN_CHANNEL {channel_id}: posting right could not be checked "
-                           f"({_describe(e, 'Telegram')}).")]
+            if is_transient(e):
+                return [(WARN, f"⚠ BIN_CHANNEL {channel_id}: could not be checked ({_describe(e, 'Telegram')}).")]
+            return [(FAIL, f"✖ BIN_CHANNEL {channel_id}: could not be checked ({_describe(e, 'Telegram')}).")]
 
-    try:
-        await _timed(_can_read_history(client, channel_id, sample_message_id))
-    except MessageIdInvalid:
-        # A stale sample id is not a read problem: membership was verified above.
-        pass
-    except Exception as e:
-        if is_transient(e):
-            return [(WARN, f"⚠ BIN_CHANNEL {channel_id}: read access could not be checked "
-                           f"({_describe(e, 'Telegram')}).")]
-        if isinstance(e, (TypeError, AttributeError)):
-            # Our call was wrong, not the operator's setup.
-            logger.error(f"Preflight read check misused the client: {e}", exc_info=True)
-            return [(WARN, f"⚠ BIN_CHANNEL {channel_id}: read access could not be checked "
-                           "(the check itself failed; see the log).")]
-        return [(FAIL, MSG_PREFLIGHT_CHANNEL_UNREADABLE.format(channel_id=channel_id))]
+        status = getattr(member, "status", None)
+        if status == ChatMemberStatus.BANNED:
+            return [(FAIL, MSG_PREFLIGHT_CHANNEL_BANNED.format(channel_id=channel_id))]
+        if status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER):
+            return [(FAIL, MSG_PREFLIGHT_CHANNEL_CANNOT_POST.format(channel_id=channel_id))]
 
-    can_delete = getattr(privileges, "can_delete_messages", None)
-    if can_delete is False:
-        results.append((WARN, MSG_PREFLIGHT_CHANNEL_DELETE_DISABLED.format(channel_id=channel_id)))
-    role = "owner" if status == ChatMemberStatus.OWNER else "administrator"
-    results.append((OK, f"BIN_CHANNEL {channel_id}: {role}, can post, can read"))
-    return results
+        privileges = getattr(member, "privileges", None)
+        # ChatMember._parse omits chat for admins/owners; resolve it before
+        # applying channel-only rights.
+        if getattr(privileges, "can_post_messages", None) is False:
+            try:
+                if await _timed(_is_broadcast_target(client, member, channel_id)):
+                    return [(FAIL, MSG_PREFLIGHT_CHANNEL_POST_DISABLED.format(channel_id=channel_id))]
+            except Exception as e:
+                return [(WARN, f"⚠ BIN_CHANNEL {channel_id}: posting right could not be checked "
+                               f"({_describe(e, 'Telegram')}).")]
+
+        if inspect.isawaitable(sample):
+            sample_awaited = True
+            try:
+                sample = await sample
+            except Exception:
+                sample = None
+
+        try:
+            await _timed(_can_read_history(client, channel_id, sample))
+        except MessageIdInvalid:
+            # A stale sample id is not a read problem: membership was verified above.
+            pass
+        except Exception as e:
+            if is_transient(e):
+                return [(WARN, f"⚠ BIN_CHANNEL {channel_id}: read access could not be checked "
+                               f"({_describe(e, 'Telegram')}).")]
+            if isinstance(e, (TypeError, AttributeError)):
+                # Our call was wrong, not the operator's setup.
+                logger.error(f"Preflight read check misused the client: {e}", exc_info=True)
+                return [(WARN, f"⚠ BIN_CHANNEL {channel_id}: read access could not be checked "
+                               "(the check itself failed; see the log).")]
+            return [(FAIL, MSG_PREFLIGHT_CHANNEL_UNREADABLE.format(channel_id=channel_id))]
+
+        can_delete = getattr(privileges, "can_delete_messages", None)
+        if can_delete is False:
+            results.append((WARN, MSG_PREFLIGHT_CHANNEL_DELETE_DISABLED.format(channel_id=channel_id)))
+        role = "owner" if status == ChatMemberStatus.OWNER else "administrator"
+        results.append((OK, f"BIN_CHANNEL {channel_id}: {role}, can post, can read"))
+        return results
+    finally:
+        if inspect.iscoroutine(sample) and not sample_awaited:
+            sample.close()
 
 
 async def check_owner(client, owner_id: int) -> list[Result]:
@@ -360,8 +380,11 @@ async def check_force_channel(client, channel_id: int) -> list[Result]:
     return [(OK, f"FORCE_CHANNEL_ID {channel_id} readable, bot is a member")]
 
 
-async def storage_channel_problem(client, channel_id: int,
-                                 sample_message_id: int | None = None) -> str | None:
+async def storage_channel_problem(
+    client,
+    channel_id: int,
+    sample_message_id: int | Awaitable[int | None] | None = None,
+) -> str | None:
     """Return a definite result; raise when the probe is inconclusive."""
     results = await check_storage_channel(client, channel_id, sample_message_id)
     if any(status == FAIL for status, _text in results):
@@ -398,9 +421,10 @@ async def verify_configuration(report, *, reuse_me: bool = False) -> None:
     from Thunder.vars import Var
 
     sample_task = asyncio.create_task(sample_message_id(db))
+    interrupted = False
     try:
         async def check_channel():
-            return await check_storage_channel(StreamBot, Var.BIN_CHANNEL, await sample_task)
+            return await check_storage_channel(StreamBot, Var.BIN_CHANNEL, sample_task)
 
         independent = [
             check_bot_token(StreamBot, reuse_me=reuse_me),
@@ -418,6 +442,8 @@ async def verify_configuration(report, *, reuse_me: bool = False) -> None:
 
         results = await asyncio.gather(*independent, return_exceptions=True)
         for outcome in results:
+            if isinstance(outcome, BaseException) and not isinstance(outcome, Exception):
+                raise outcome
             # Each check catches its own errors, so this only fires on a bug in one.
             if isinstance(outcome, BaseException):
                 logger.error("A configuration check raised unexpectedly", exc_info=outcome)
@@ -426,9 +452,14 @@ async def verify_configuration(report, *, reuse_me: bool = False) -> None:
             report.extend(outcome)
 
         add_host_drift_warnings(report)
+    except BaseException:
+        interrupted = True
+        raise
     finally:
-        if not sample_task.done():
+        if not sample_task.done() and interrupted:
             sample_task.cancel()
+        # Await on normal early returns too: let the bounded lookup finish rather
+        # than cancelling an in-flight PyMongo operation.
         try:
             await sample_task
         except asyncio.CancelledError:
@@ -472,7 +503,14 @@ async def sample_message_id(database) -> int | None:
     try:
         with db_timeout(DB_SAMPLE_TIMEOUT_SECONDS):
             record = await asyncio.wait_for(
-                database.files_col.find_one({}, sort=[("created_at", -1)]), timeout=5)
+                database.files_col.find_one(
+                    {},
+                    sort=[("created_at", -1)],
+                    projection={"canonical_message_id": 1},
+                    max_time_ms=DB_SAMPLE_MAX_TIME_MS,
+                ),
+                timeout=DB_SAMPLE_WAIT_SECONDS,
+            )
     except Exception:
         return None
     if not record:

@@ -17,6 +17,7 @@ from pyrogram.errors import (
     ConnectionApiIdInvalid,
     FloodPremiumWait,
     FloodWait,
+    MessageIdInvalid,
     PeerIdInvalid,
     Unauthorized,
     UserNotParticipant,
@@ -251,6 +252,64 @@ async def test_a_bot_cannot_use_get_history_so_the_probe_reads_an_id():
     results = await preflight.check_storage_channel(client, CHANNEL, sample_message_id=123015)
     assert client.message_calls == [(CHANNEL, [123015])]
     assert client.sleep_thresholds == [0], "a raw invoke must surface flood waits"
+    assert any(status == preflight.OK for status, _text in results)
+
+
+async def test_membership_check_runs_before_the_sample_lookup_resolves():
+    class OrderedClient(FakeClient):
+        def __init__(self):
+            super().__init__(member_result=chat_member(ChatMemberStatus.ADMINISTRATOR))
+            self.member_called = asyncio.Event()
+
+        async def get_chat_member(self, chat_id, user_id):
+            self.member_called.set()
+            return await super().get_chat_member(chat_id, user_id)
+
+    client = OrderedClient()
+
+    async def sample():
+        await asyncio.wait_for(client.member_called.wait(), timeout=1)
+        return 77
+
+    results = await preflight.check_storage_channel(client, CHANNEL, asyncio.create_task(sample()))
+    assert results[0][0] == preflight.OK
+    assert client.message_calls == [(CHANNEL, [77])]
+
+
+async def test_early_channel_failure_does_not_await_the_sample_lookup():
+    class UnawaitedProbe:
+        def __init__(self):
+            self.awaited = False
+
+        def __await__(self):
+            self.awaited = True
+            yield from ()
+            return 5
+
+    probe = UnawaitedProbe()
+    client = FakeClient(member_error=UserNotParticipant())
+    results = await preflight.check_storage_channel(client, CHANNEL, probe)
+    assert results[0][0] == preflight.FAIL
+    assert probe.awaited is False
+
+
+async def test_an_early_return_closes_an_unawaited_sample_coroutine():
+    async def sample():
+        return 5
+
+    coroutine = sample()
+    client = FakeClient(member_error=UserNotParticipant())
+    results = await preflight.check_storage_channel(client, CHANNEL, coroutine)
+    assert results[0][0] == preflight.FAIL
+    assert coroutine.cr_frame is None
+
+
+async def test_an_invalid_sample_message_id_still_confirms_read_access():
+    client = FakeClient(
+        member_result=chat_member(ChatMemberStatus.ADMINISTRATOR),
+        messages_error=MessageIdInvalid(),
+    )
+    results = await preflight.check_storage_channel(client, CHANNEL, 123)
     assert any(status == preflight.OK for status, _text in results)
 
 
@@ -772,12 +831,62 @@ async def test_cancelling_verification_also_cancels_the_sample_message_lookup(mo
     monkeypatch.setattr(preflight, "check_owner", quick)
     monkeypatch.setattr(preflight, "check_database", quick)
     monkeypatch.setattr(preflight, "check_shortener", quick)
+    monkeypatch.setattr(preflight, "check_storage_channel", quick)
     task = asyncio.create_task(preflight.verify_configuration(preflight.Report()))
     await asyncio.sleep(0)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
     assert sample_cancelled.is_set()
+
+
+async def test_verification_propagates_a_cancelled_check_instead_of_warning(monkeypatch):
+    from Thunder.vars import Var
+
+    async def quick(*args, **kwargs):
+        return []
+
+    async def cancelled(*args, **kwargs):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(Var, "FORCE_CHANNEL_ID", 0)
+    monkeypatch.setattr(preflight, "sample_message_id", quick)
+    monkeypatch.setattr(preflight, "check_bot_token", cancelled)
+    monkeypatch.setattr(preflight, "check_owner", quick)
+    monkeypatch.setattr(preflight, "check_database", quick)
+    monkeypatch.setattr(preflight, "check_shortener", quick)
+    monkeypatch.setattr(preflight, "check_storage_channel", quick)
+    with pytest.raises(asyncio.CancelledError):
+        await preflight.verify_configuration(preflight.Report())
+
+
+async def test_normal_early_return_lets_the_sample_lookup_finish(monkeypatch):
+    from Thunder.vars import Var
+
+    sample_done = asyncio.Event()
+
+    async def sample_lookup(database):
+        await asyncio.sleep(0.01)
+        sample_done.set()
+        return 1
+
+    async def quick(*args, **kwargs):
+        return []
+
+    async def failing_channel(*args, **kwargs):
+        return [(preflight.FAIL, "not a member")]
+
+    monkeypatch.setattr(Var, "FORCE_CHANNEL_ID", 0)
+    monkeypatch.setattr(preflight, "sample_message_id", sample_lookup)
+    monkeypatch.setattr(preflight, "check_bot_token", quick)
+    monkeypatch.setattr(preflight, "check_owner", quick)
+    monkeypatch.setattr(preflight, "check_database", quick)
+    monkeypatch.setattr(preflight, "check_shortener", quick)
+    monkeypatch.setattr(preflight, "check_storage_channel", failing_channel)
+    report = preflight.Report()
+    await preflight.verify_configuration(report)
+    assert sample_done.is_set(), "normal early return must not cancel the DB lookup"
+    assert report.failures
 
 
 # -- report rendering -----------------------------------------------------------
