@@ -107,6 +107,27 @@ def test_vars_enforces_the_workers_minimum():
     assert "at least 1" in text
 
 
+@pytest.mark.parametrize(("name", "default"), [
+    ("MAX_CONCURRENT_STREAMS_TOTAL", "16"),
+    ("MAX_CONCURRENT_CLIENT_STARTUPS", "4"),
+])
+def test_capacity_limits_have_defaults_and_accept_zero(name, default):
+    probe = f"from Thunder.vars import Var; print('VALUE', Var.{name})"
+    result = run({}, probe)
+    assert result.returncode == 0, result.stderr[-800:]
+    assert f"VALUE {default}" in result.stdout
+    result = run({name: "0"}, probe)
+    assert result.returncode == 0, result.stderr[-800:]
+    assert "VALUE 0" in result.stdout
+
+
+@pytest.mark.parametrize("name", ["MAX_CONCURRENT_STREAMS_TOTAL", "MAX_CONCURRENT_CLIENT_STARTUPS"])
+def test_capacity_limits_reject_negative_values(name):
+    text = problems({name: "-1"})
+    assert name in text
+    assert "at least 0" in text
+
+
 def test_vars_rejects_a_non_channel_bin_channel():
     text = problems({"BIN_CHANNEL": "0"})
     assert "BIN_CHANNEL" in text

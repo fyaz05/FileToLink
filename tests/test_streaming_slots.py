@@ -15,7 +15,7 @@ from pyrogram.errors import FloodWait
 
 from Thunder.bot import multi_clients, work_loads
 from Thunder.server import stream_routes as sr
-from Thunder.server.exceptions import FileNotFound, StreamRetryable, StreamThrottled
+from Thunder.server.exceptions import FileNotFound, InvalidHash, StreamRetryable, StreamThrottled
 from Thunder.utils.flood_wait import FloodBudget
 from Thunder.vars import Var
 
@@ -305,7 +305,9 @@ async def test_canonical_route_behaviours_and_errors(server):
 async def test_canonical_lookup_outage_returns_503(server, path, monkeypatch):
     base, holder = server
     logged = []
+    warnings = []
     monkeypatch.setattr(sr.logger, "error", lambda msg, *a, **kw: logged.append((msg, kw)))
+    monkeypatch.setattr(sr.logger, "warning", lambda msg, *a, **kw: warnings.append(msg))
     holder["lookup_error"] = PyMongoError("mongodb://user:secret@host")
     root = base.rsplit("/", 1)[0]
     async with aiohttp.ClientSession() as session:
@@ -319,13 +321,16 @@ async def test_canonical_lookup_outage_returns_503(server, path, monkeypatch):
     assert any("PyMongoError" in msg for msg, _ in logged)
     assert all("secret" not in msg for msg, _ in logged)
     assert all(kw.get("exc_info") is not True for _, kw in logged)
+    assert warnings == []
     assert work_loads[0] == 0
 
 
 async def test_canonical_record_decode_error_returns_500(server, monkeypatch):
     base, holder = server
     logged = []
+    warnings = []
     monkeypatch.setattr(sr.logger, "error", lambda msg, *a, **kw: logged.append((msg, kw)))
+    monkeypatch.setattr(sr.logger, "warning", lambda msg, *a, **kw: warnings.append(msg))
     holder["lookup_error"] = InvalidBSON("corrupt record")
     root = base.rsplit("/", 1)[0]
     async with aiohttp.ClientSession() as session:
@@ -335,17 +340,24 @@ async def test_canonical_record_decode_error_returns_500(server, monkeypatch):
             assert "corrupt record" not in body
     assert any("InvalidBSON" in msg for msg, _ in logged)
     assert all("corrupt record" not in msg for msg, _ in logged)
+    assert warnings == []
     assert work_loads[0] == 0
 
 
-async def test_canonical_preview_missing_record_returns_404(server):
+async def test_canonical_preview_missing_record_returns_404(server, monkeypatch):
     base, holder = server
     holder["canonical_record"] = None
+    warnings = []
+    monkeypatch.setattr(sr.logger, "warning", lambda msg, *a, **kw: warnings.append(msg))
     root = base.rsplit("/", 1)[0]
     async with aiohttp.ClientSession() as session:
         async with session.get(f"{root}/watch/f/{'a' * 20}/video.mp4") as response:
             assert response.status == 404
             await response.read()
+        async with session.get(f"{root}/f/{'a' * 20}/video.mp4") as response:
+            assert response.status == 404
+            await response.read()
+    assert warnings == []
 
 
 async def test_conditional_get_returns_304_without_opening_a_stream(server):
@@ -743,3 +755,101 @@ async def test_capacity_limit_does_not_touch_counter(server):
         async with session.get(base) as response:
             assert response.status == 503
     assert work_loads[0] == sr.MAX_CONCURRENT_PER_CLIENT
+
+
+async def test_global_cap_overflow_returns_429_with_headers_and_no_work(server, monkeypatch):
+    base, holder = server
+    monkeypatch.setattr(Var, "MAX_CONCURRENT_STREAMS_TOTAL", 1)
+    work_loads[0] = 1
+    warnings = []
+    monkeypatch.setattr(sr.logger, "warning", lambda msg, *a, **kw: warnings.append(msg))
+    async with aiohttp.ClientSession() as session:
+        async with session.get(base) as response:
+            body = await response.text()
+            assert response.status == 429
+            assert response.headers["Retry-After"] == str(sr.OVERLOAD_RETRY_AFTER_SECONDS)
+            assert response.headers["Access-Control-Allow-Origin"] == "*"
+            assert "Retry-After" in response.headers["Access-Control-Expose-Headers"]
+            assert "1" in body
+    assert holder["streamer"].get_message_calls == []
+    assert holder["streamer"].stream_calls == []
+    assert work_loads[0] == 1
+    assert warnings == []
+
+
+async def test_per_client_saturation_returns_503_before_global_cap(server, monkeypatch):
+    base, holder = server
+    monkeypatch.setattr(Var, "MAX_CONCURRENT_STREAMS_TOTAL", 1)
+    work_loads[0] = sr.MAX_CONCURRENT_PER_CLIENT
+    async with aiohttp.ClientSession() as session:
+        async with session.get(base) as response:
+            assert response.status == 503
+            assert response.headers["Retry-After"] == str(sr.OVERLOAD_RETRY_AFTER_SECONDS)
+            await response.read()
+    assert holder["streamer"].get_message_calls == []
+    assert work_loads[0] == sr.MAX_CONCURRENT_PER_CLIENT
+
+
+async def test_global_cap_zero_disables_check_on_the_route(server, monkeypatch):
+    base, _ = server
+    monkeypatch.setattr(Var, "MAX_CONCURRENT_STREAMS_TOTAL", 0)
+    work_loads[0] = sr.MAX_CONCURRENT_PER_CLIENT
+    work_loads[1] = sr.MAX_CONCURRENT_PER_CLIENT
+    work_loads[2] = 1
+    async with aiohttp.ClientSession() as session:
+        async with session.get(base) as response:
+            body = await response.read()
+            assert response.status == 200
+            assert len(body) == FILE_SIZE
+
+    for _ in range(400):
+        if work_loads.get(2, 0) == 1:
+            break
+        await asyncio.sleep(0.02)
+    assert work_loads[2] == 1
+
+
+async def test_canonical_overflow_returns_429_before_database_lookup(server, monkeypatch):
+    base, _ = server
+    monkeypatch.setattr(Var, "MAX_CONCURRENT_STREAMS_TOTAL", 1)
+    work_loads[0] = 1
+    lookups = []
+
+    async def fail_lookup(secure_hash):
+        lookups.append(secure_hash)
+        raise AssertionError("overflow must not query the database")
+
+    monkeypatch.setattr(sr, "get_file_by_hash", fail_lookup)
+    root = base.rsplit("/", 1)[0]
+    async with aiohttp.ClientSession() as session:
+        async with session.get(f"{root}/f/{'a' * 20}/video.mp4") as response:
+            await response.read()
+            assert response.status == 429
+            assert response.headers["Retry-After"] == str(sr.OVERLOAD_RETRY_AFTER_SECONDS)
+            assert response.headers["Access-Control-Allow-Origin"] == "*"
+    assert lookups == []
+    assert work_loads[0] == 1
+
+
+async def test_canonical_invalid_hash_is_rejected_before_global_cap(server, monkeypatch):
+    base, _ = server
+    monkeypatch.setattr(Var, "MAX_CONCURRENT_STREAMS_TOTAL", 1)
+    work_loads[0] = 1
+    lookups = []
+
+    def reject_hash(_secure_hash):
+        raise InvalidHash("Invalid canonical file hash")
+
+    async def record_lookup(secure_hash):
+        lookups.append(secure_hash)
+        return None
+
+    monkeypatch.setattr(sr, "validate_public_hash", reject_hash)
+    monkeypatch.setattr(sr, "get_file_by_hash", record_lookup)
+    root = base.rsplit("/", 1)[0]
+    async with aiohttp.ClientSession() as session:
+        async with session.get(f"{root}/f/bad/video.mp4") as response:
+            await response.read()
+            assert response.status == 404
+    assert lookups == []
+    assert work_loads[0] == 1

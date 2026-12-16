@@ -14,6 +14,7 @@ from Thunder.server.stream_routes import (
     select_optimal_client,
     validate_public_hash,
 )
+from Thunder.vars import Var
 
 
 class TestParseMediaRequest:
@@ -238,3 +239,54 @@ class TestSelectOptimalClient:
         with pytest.raises(web.HTTPServiceUnavailable) as exc:
             select_optimal_client()
         assert exc.value.status == 503
+
+    def test_global_cap_returns_429_without_changing_state(self, monkeypatch):
+        monkeypatch.setattr(Var, "MAX_CONCURRENT_STREAMS_TOTAL", 3)
+        work_loads.clear()
+        work_loads[0] = 1
+        work_loads[1] = 2
+        monkeypatch.setattr(sr, "get_streamer", lambda _cid: pytest.fail("must not select a client"))
+        with pytest.raises(web.HTTPTooManyRequests) as exc:
+            select_optimal_client()
+        assert exc.value.status == 429
+        assert exc.value.headers["Retry-After"] == str(sr.OVERLOAD_RETRY_AFTER_SECONDS)
+        assert exc.value.headers["Access-Control-Allow-Origin"] == "*"
+        assert "Retry-After" in exc.value.headers["Access-Control-Expose-Headers"]
+        assert "3" in (exc.value.text or "")
+        assert work_loads == {0: 1, 1: 2}
+        assert sr._last_selected_client_id is None
+
+    def test_global_cap_allows_streams_below_the_limit(self, monkeypatch):
+        monkeypatch.setattr(Var, "MAX_CONCURRENT_STREAMS_TOTAL", 3)
+        work_loads.clear()
+        work_loads[0] = 1
+        work_loads[1] = 1
+        monkeypatch.setattr(sr, "get_streamer", lambda cid: cid)
+        client_id, streamer = select_optimal_client()
+        assert client_id == 0
+        assert streamer == 0
+        assert sum(work_loads.values()) == 2
+
+    def test_global_cap_zero_disables_the_limit(self, monkeypatch):
+        monkeypatch.setattr(Var, "MAX_CONCURRENT_STREAMS_TOTAL", 0)
+        work_loads.clear()
+        work_loads[0] = MAX_CONCURRENT_PER_CLIENT
+        work_loads[1] = MAX_CONCURRENT_PER_CLIENT
+        work_loads[2] = 1
+        work_loads[3] = 1
+        monkeypatch.setattr(sr, "get_streamer", lambda cid: cid)
+        client_id, _streamer = select_optimal_client()
+        assert client_id == 2
+        assert work_loads[2] == 1
+
+    def test_per_client_saturation_takes_precedence_over_global_cap(self, monkeypatch):
+        monkeypatch.setattr(Var, "MAX_CONCURRENT_STREAMS_TOTAL", 1)
+        work_loads.clear()
+        work_loads[0] = MAX_CONCURRENT_PER_CLIENT
+        with pytest.raises(web.HTTPServiceUnavailable) as exc:
+            select_optimal_client()
+        assert not isinstance(exc.value, web.HTTPTooManyRequests)
+        assert exc.value.status == 503
+        assert exc.value.headers["Retry-After"] == str(sr.OVERLOAD_RETRY_AFTER_SECONDS)
+        assert work_loads == {0: MAX_CONCURRENT_PER_CLIENT}
+        assert sr._last_selected_client_id is None

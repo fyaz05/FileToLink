@@ -107,6 +107,16 @@ def _unavailable(
     )
 
 
+def _too_many_requests(
+    text: str,
+    retry_after: int | float = OVERLOAD_RETRY_AFTER_SECONDS,
+) -> web.HTTPTooManyRequests:
+    return web.HTTPTooManyRequests(
+        text=text,
+        headers={**CORS_HEADERS, "Retry-After": str(max(1, round(retry_after)))},
+    )
+
+
 async def _load_canonical_record(secure_hash: str) -> dict:
     """Look up a canonical record, keeping outages distinct from true misses."""
     try:
@@ -143,6 +153,12 @@ def select_optimal_client() -> tuple[int, ByteStreamer]:
         raise _unavailable(
             "All Telegram clients are currently at capacity "
             f"({load_range} active streams). Please retry shortly."
+        )
+
+    cap = Var.MAX_CONCURRENT_STREAMS_TOTAL
+    if cap > 0 and sum(work_loads.values()) >= cap:
+        raise _too_many_requests(
+            f"Server is handling the maximum of {cap} concurrent streams. Please retry shortly."
         )
 
     global _last_selected_client_id
@@ -674,10 +690,12 @@ async def _deliver_media(
     serve: Callable[[ByteStreamer, Deadline], Awaitable[web.StreamResponse]],
 ) -> web.StreamResponse:
     client_id: int | None = None
+    admitted = False
     deadline = Deadline(Var.OPERATION_SETUP_DEADLINE)
     try:
         client_id, streamer = select_optimal_client()
         work_loads[client_id] += 1
+        admitted = True
         return await serve(streamer, deadline)
     except StreamThrottled as e:
         if request.get(HEADERS_SENT_KEY):
@@ -711,6 +729,13 @@ async def _deliver_media(
             # response; a non-HTTP error aborts the connection instead.
             logger.debug(f"{label} HTTP error after headers sent: {e}")
             raise ConnectionResetError(f"{label} stream failed after headers were sent") from e
+        if not admitted and e.status in (429, 503):
+            logger.debug(f"{label} admission rejected: {e}")
+            raise
+        if e.status == 404 or e.status >= 500:
+            # Canonical lookup/extraction errors are already logged by the route.
+            logger.debug(f"{label} HTTP error: {e}")
+            raise
         logger.warning(f"HTTP exception in {label} stream: {e}")
         raise
     except TimeoutError as e:
@@ -737,10 +762,7 @@ async def _deliver_media(
 async def canonical_media_delivery(request: web.Request):
     try:
         secure_hash = validate_public_hash(request.match_info["secure_hash"])
-        file_record = await _load_canonical_record(secure_hash)
-        unique_id = _resolve_unique_id(file_record)
-        media_ref = int(file_record["canonical_message_id"])
-    except (InvalidHash, FileNotFound) as e:
+    except InvalidHash as e:
         logger.debug(f"Canonical client error: {type(e).__name__} - {e}", exc_info=True)
         raise web.HTTPNotFound(text="Resource not found", headers=CORS_HEADERS) from e
     except web.HTTPException:
@@ -752,18 +774,32 @@ async def canonical_media_delivery(request: web.Request):
             text=f"An unexpected server error occurred: {error_id}",
             headers=CORS_HEADERS) from e
 
-    return await _deliver_media(
-        request,
-        "canonical",
-        lambda streamer, deadline: _serve_media_response(
+    async def serve(streamer: ByteStreamer, deadline: Deadline) -> web.StreamResponse:
+        try:
+            file_record = await _load_canonical_record(secure_hash)
+            unique_id = _resolve_unique_id(file_record)
+            media_ref = int(file_record["canonical_message_id"])
+        except (InvalidHash, FileNotFound) as e:
+            logger.debug(f"Canonical client error: {type(e).__name__} - {e}", exc_info=True)
+            raise web.HTTPNotFound(text="Resource not found", headers=CORS_HEADERS) from e
+        except web.HTTPException:
+            raise
+        except Exception as e:
+            error_id = secrets.token_hex(6)
+            logger.error(f"Canonical server error {error_id}: {e}", exc_info=True)
+            raise web.HTTPInternalServerError(
+                text=f"An unexpected server error occurred: {error_id}",
+                headers=CORS_HEADERS) from e
+        return await _serve_media_response(
             request,
             file_info=file_record,
             streamer=streamer,
             media_ref=media_ref,
             unique_id=unique_id,
             deadline=deadline,
-        ),
-    )
+        )
+
+    return await _deliver_media(request, "canonical", serve)
 
 
 @routes.get(r"/{path:.+}", allow_head=True)

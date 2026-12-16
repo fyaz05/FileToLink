@@ -49,6 +49,10 @@ class Var:
     OPERATION_SETUP_DEADLINE: int = int_env("OPERATION_SETUP_DEADLINE", 360, minimum=1)
     # Aborts a stream that makes no progress; not a total-download cap.
     STREAM_IDLE_TIMEOUT: int = int_env("STREAM_IDLE_TIMEOUT", 60, minimum=1)
+    # Process-wide active stream cap; 0 disables it.
+    MAX_CONCURRENT_STREAMS_TOTAL: int = int_env("MAX_CONCURRENT_STREAMS_TOTAL", 16, minimum=0)
+    # Bounds secondary client construction/start; 0 disables the bound.
+    MAX_CONCURRENT_CLIENT_STARTUPS: int = int_env("MAX_CONCURRENT_CLIENT_STARTUPS", 4, minimum=0)
 
     # A channel id is always negative; a positive value would resolve to a user
     # chat, and every upload would fail with a confusing copy error.

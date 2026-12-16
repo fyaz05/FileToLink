@@ -496,12 +496,277 @@ async def test_secondary_starts_run_concurrently(monkeypatch):
 
     tokens = {index: (f"MULTI_TOKEN{index}", "123456:AA" + "x" * 30) for index in range(1, 7)}
     install(monkeypatch, CountingClient, tokens)
+    monkeypatch.setattr(clients_module.Var, "MAX_CONCURRENT_CLIENT_STARTUPS", 0)
     monkeypatch.setattr(asyncio, "sleep", yielding_sleep)
 
     await clients_module.initialize_clients(preflight.Report())
-    assert state["peak"] == len(tokens), "all secondary starts must overlap"
+    assert state["peak"] == len(tokens), "0 disables the startup bound"
     assert sleeps == [], "concurrent starts need no pacing sleeps"
     assert sorted(clients_module.multi_clients) == [0, 1, 2, 3, 4, 5, 6]
+
+
+async def test_secondary_startups_are_bounded(monkeypatch):
+    real_sleep = asyncio.sleep
+    state = {"active": 0, "peak": 0}
+
+    class CountingClient(HealthyClient):
+        async def start(self):
+            state["active"] += 1
+            state["peak"] = max(state["peak"], state["active"])
+            await real_sleep(0.01)
+            state["active"] -= 1
+
+    tokens = {index: (f"MULTI_TOKEN{index}", "123456:AA" + "x" * 30) for index in range(1, 6)}
+    install(monkeypatch, CountingClient, tokens)
+    monkeypatch.setattr(clients_module.Var, "MAX_CONCURRENT_CLIENT_STARTUPS", 2)
+
+    await clients_module.initialize_clients(preflight.Report())
+    assert state["peak"] == 2
+    assert sorted(clients_module.multi_clients) == [0, 1, 2, 3, 4, 5]
+
+
+async def test_a_failed_start_releases_its_startup_slot_before_cleanup(monkeypatch):
+    stop_entered = asyncio.Event()
+    release_stop = asyncio.Event()
+    second_started = asyncio.Event()
+
+    class SlowCleanupClient:
+        def __init__(self, bot_token, **_kwargs):
+            self.bot_token = bot_token
+            self.is_initialized = False
+            self.is_connected = False
+
+        async def start(self):
+            if "first" in self.bot_token:
+                self.is_connected = True
+                raise OSError("network unreachable")
+            self.is_connected = True
+            second_started.set()
+
+        async def stop(self, block=True):
+            stop_entered.set()
+            await release_stop.wait()
+            self.is_connected = False
+
+        async def get_me(self):
+            return User(id=123456, first_name="Secondary", username="secondary_bot", is_bot=True)
+
+        async def get_chat_member(self, chat_id, user_id):
+            return admin_member()
+
+        async def get_messages(self, chat_id, message_ids=None):
+            return None
+
+    tokens = {
+        1: ("MULTI_TOKEN1", "123456:first"),
+        2: ("MULTI_TOKEN2", "123456:second"),
+    }
+    install(monkeypatch, SlowCleanupClient, tokens)
+    monkeypatch.setattr(clients_module.Var, "MAX_CONCURRENT_CLIENT_STARTUPS", 1)
+    task = asyncio.create_task(clients_module.initialize_clients(preflight.Report()))
+    await asyncio.wait_for(stop_entered.wait(), 1)
+    await asyncio.wait_for(second_started.wait(), 1)
+    release_stop.set()
+    await task
+
+    assert 1 not in clients_module.multi_clients
+    assert 2 in clients_module.multi_clients
+    assert 1 not in clients_module.cleanup_registry
+
+
+async def test_a_verified_client_is_published_before_a_blocked_sibling_starts(monkeypatch):
+    real_sleep = asyncio.sleep
+    first_check_entered = asyncio.Event()
+    release_first_check = asyncio.Event()
+    second_start = asyncio.Event()
+    release_second = asyncio.Event()
+
+    class BlockingSiblingClient(HealthyClient):
+        def __init__(self, bot_token, **kwargs):
+            super().__init__(**kwargs)
+            self.bot_token = bot_token
+            self.is_initialized = True
+
+        async def start(self):
+            if "second" in self.bot_token:
+                second_start.set()
+                await release_second.wait()
+
+    async def fake_check(client, key, *_args, **_kwargs):
+        if key == "MULTI_TOKEN1":
+            first_check_entered.set()
+            await release_first_check.wait()
+        return [(preflight.OK, f"{key} ok")]
+
+    tokens = {
+        1: ("MULTI_TOKEN1", "123456:first"),
+        2: ("MULTI_TOKEN2", "654321:second"),
+    }
+    monkeypatch.setattr(clients_module, "check_secondary_client", fake_check)
+    install(monkeypatch, BlockingSiblingClient, tokens)
+    monkeypatch.setattr(clients_module.Var, "MAX_CONCURRENT_CLIENT_STARTUPS", 1)
+    task = asyncio.create_task(clients_module.initialize_clients(preflight.Report()))
+    try:
+        await asyncio.wait_for(first_check_entered.wait(), 1)
+        # Verification must not hold the startup permit.
+        await asyncio.wait_for(second_start.wait(), 1)
+        assert 1 not in clients_module.multi_clients
+        assert 2 not in clients_module.multi_clients
+        release_first_check.set()
+        for _ in range(100):
+            if 1 in clients_module.multi_clients:
+                break
+            await real_sleep(0.01)
+        assert clients_module.multi_clients.get(1) is not None
+        assert 2 not in clients_module.multi_clients
+        assert not task.done()
+        release_second.set()
+        await task
+    finally:
+        release_first_check.set()
+        release_second.set()
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    assert sorted(clients_module.multi_clients) == [0, 1, 2]
+
+
+async def test_check_report_entries_follow_token_order(monkeypatch):
+    token2_checked = asyncio.Event()
+
+    async def fake_check(client, key, *_args, **_kwargs):
+        if key == "MULTI_TOKEN1":
+            await token2_checked.wait()
+        else:
+            token2_checked.set()
+        return [(preflight.OK, f"{key} ok")]
+
+    tokens = {
+        1: ("MULTI_TOKEN1", "123456:first"),
+        2: ("MULTI_TOKEN2", "654321:second"),
+    }
+    monkeypatch.setattr(clients_module, "check_secondary_client", fake_check)
+    report = install(monkeypatch, HealthyClient, tokens)
+    monkeypatch.setattr(clients_module.Var, "MAX_CONCURRENT_CLIENT_STARTUPS", 2)
+    await clients_module.initialize_clients(report)
+    assert [text for status, text in report.results if status == preflight.OK] == [
+        "MULTI_TOKEN1 ok",
+        "MULTI_TOKEN2 ok",
+    ]
+
+
+async def test_reportless_startup_skips_verification_and_publishes(monkeypatch):
+    async def fail_check(*_args, **_kwargs):
+        raise AssertionError("verification should be skipped without a report")
+
+    tokens = {1: ("MULTI_TOKEN1", "123456:first")}
+    monkeypatch.setattr(clients_module, "check_secondary_client", fail_check)
+    install(monkeypatch, HealthyClient, tokens)
+    await clients_module.initialize_clients()
+    assert clients_module.multi_clients.get(1) is not None
+    assert clients_module.client_keys[1] == "MULTI_TOKEN1"
+    assert 1 not in clients_module.cleanup_registry
+
+
+async def test_cancelling_startup_joins_workers_and_keeps_started_clients_cleanable(monkeypatch):
+    check_entered = asyncio.Event()
+    second_start = asyncio.Event()
+
+    class BlockingClient(HealthyClient):
+        is_initialized = True
+        instances = []
+
+        def __init__(self, bot_token, **kwargs):
+            super().__init__(**kwargs)
+            self.bot_token = bot_token
+            self.instances.append(self)
+
+        async def start(self):
+            if "second" in self.bot_token:
+                second_start.set()
+                await asyncio.Event().wait()
+
+    async def blocking_check(*_args, **_kwargs):
+        check_entered.set()
+        await asyncio.Event().wait()
+
+    tokens = {
+        1: ("MULTI_TOKEN1", "123456:first"),
+        2: ("MULTI_TOKEN2", "654321:second"),
+        3: ("MULTI_TOKEN3", "789012:third"),
+    }
+    monkeypatch.setattr(clients_module, "check_secondary_client", blocking_check)
+    install(monkeypatch, BlockingClient, tokens)
+    monkeypatch.setattr(clients_module.Var, "MAX_CONCURRENT_CLIENT_STARTUPS", 1)
+    task = asyncio.create_task(clients_module.initialize_clients(preflight.Report()))
+    await asyncio.wait_for(check_entered.wait(), 1)
+    await asyncio.wait_for(second_start.wait(), 1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 1)
+
+    assert 1 not in clients_module.multi_clients
+    assert 2 not in clients_module.multi_clients
+    assert 3 not in clients_module.multi_clients
+    assert 1 in clients_module.cleanup_registry
+    assert 2 in clients_module.cleanup_registry
+    assert 3 not in clients_module.cleanup_registry
+
+
+async def test_a_check_error_leaves_earlier_published_clients_routed(monkeypatch):
+    class CheckError(RuntimeError):
+        pass
+
+    class ActiveHealthyClient(HealthyClient):
+        is_initialized = True
+        is_connected = True
+
+    async def fake_check(client, key, *_args, **_kwargs):
+        if key == "MULTI_TOKEN2":
+            raise CheckError("check failed")
+        return [(preflight.OK, f"{key} ok")]
+
+    tokens = {
+        1: ("MULTI_TOKEN1", "123456:first"),
+        2: ("MULTI_TOKEN2", "654321:second"),
+    }
+    monkeypatch.setattr(clients_module, "check_secondary_client", fake_check)
+    report = install(monkeypatch, ActiveHealthyClient, tokens)
+    with pytest.raises(CheckError):
+        await clients_module.initialize_clients(report)
+
+    assert report.passed
+    assert clients_module.multi_clients.get(1) is not None
+    assert 2 not in clients_module.multi_clients
+    assert 1 not in clients_module.cleanup_registry
+    assert 2 in clients_module.cleanup_registry
+
+
+async def test_start_report_entries_follow_token_order(monkeypatch):
+    class MixedStartClient:
+        def __init__(self, bot_token, **_kwargs):
+            self.bot_token = bot_token
+            self.is_initialized = False
+            self.is_connected = False
+
+        async def start(self):
+            if "bad" in self.bot_token:
+                raise AccessTokenInvalid()
+            if "flaky" in self.bot_token:
+                raise OSError("network unreachable")
+
+        async def stop(self, block=True):
+            return None
+
+    tokens = {
+        1: ("MULTI_TOKEN1", "123456:bad"),
+        2: ("MULTI_TOKEN2", "654321:flaky"),
+    }
+    report = install(monkeypatch, MixedStartClient, tokens)
+    await clients_module.initialize_clients(report)
+    assert [status for status, _text in report.results] == [preflight.FAIL, WARN]
+    assert "MULTI_TOKEN1" in report.results[0][1]
+    assert "MULTI_TOKEN2" in report.results[1][1]
 
 
 async def test_cancelled_and_failed_secondary_start_closes_open_storage(monkeypatch):

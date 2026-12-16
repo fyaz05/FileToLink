@@ -141,6 +141,8 @@ base64-encoded `config.env` via `CONFIG_ENV_B64` (direct env vars still win).
 | `SLEEP_THRESHOLD` | Flood-wait threshold in seconds | `600` |
 | `OPERATION_SETUP_DEADLINE` | Wall-clock limit for peer resolution, metadata fetch and the first media chunk | `360` |
 | `STREAM_IDLE_TIMEOUT` | Abort a stream after this many seconds without progress; also caps a flood sleep, not the total download | `60` |
+| `MAX_CONCURRENT_STREAMS_TOTAL` | Process-wide active stream cap; overflow returns `429 + Retry-After`; `0` disables it | `16` |
+| `MAX_CONCURRENT_CLIENT_STARTUPS` | Maximum concurrent secondary client constructions/starts at startup; `0` disables the bound | `4` |
 | `WORKERS` | Async workers | `8` |
 | `NAME` | Bot name; also the MongoDB database name (unsafe chars become `_`) | `ThunderF2L` |
 | `BIND_ADDRESS` | Bind address | `0.0.0.0` |
@@ -179,7 +181,7 @@ These values are read by wzgram from the process environment; changing any of th
 | `WZGRAM_DL_BURST_BOT` | `8` | Burst size for that per-stream rate bucket. |
 | `WZGRAM_MAX_READ_AHEAD` | `64` | 1 MiB chunks of process-wide read-ahead shared by all clients, streams and `save_file`; read at import, so restart required. The first fetch is outside this budget. |
 
-Thunder passes `max_concurrent_transmissions=1000` (wzgram default `16`) to each client and leaves `rate_limits` unset, so wzgram's per-client transmission and category rate limiters are off; Thunder's 8-stream-per-client admission check is the active guard.
+Thunder passes `max_concurrent_transmissions=1000` (wzgram default `16`) to each client and leaves `rate_limits` unset, so wzgram's per-client transmission and category rate limiters are off. Admission uses the 8-stream-per-client check (`503 + Retry-After`) and the process-wide `MAX_CONCURRENT_STREAMS_TOTAL` cap (`429 + Retry-After`); the global cap can be disabled with `0`.
 
 ## Usage and Commands
 
