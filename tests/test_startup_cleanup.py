@@ -201,7 +201,16 @@ entry.rate_limiter.shutdown = shutdown
 entry.drain_background_touch_tasks = drain
 entry.db.close = close
 
+class DoneAwaitable:
+    def __await__(self):
+        if False:
+            yield
+        return []
+
 class Prewarm:
+    def __init__(self):
+        self.shortener_task = DoneAwaitable()
+
     async def aclose(self):
         return None
 
@@ -336,6 +345,163 @@ async def main():
     assert calls == ["cancel", "prewarm", "prewarm_cancelled", "database"], calls
 
 entry.LOOP.run_until_complete(main())
+from Thunder.utils.logger import listener
+listener.stop()
+entry.LOOP.close()
+print("CLEANUP_OK")
+''')
+
+
+def test_failed_index_build_marks_the_summary_degraded():
+    run_probe(r'''
+import asyncio
+import Thunder.__main__ as entry
+from Thunder.server.stream_routes import configuration_summary
+from Thunder.utils import preflight
+
+summary = configuration_summary(preflight.Report())
+assert summary["ready"] is True
+assert summary["degraded"] is False
+assert summary["indexes_ok"] is None
+
+async def failing_indexes(**kwargs):
+    return False
+
+entry.db.ensure_indexes = failing_indexes
+
+async def main():
+    task = entry.schedule_index_ensure(summary)
+    assert await task is False
+    await asyncio.sleep(0)
+    assert summary["ready"] is False, summary
+    assert summary["degraded"] is True, summary
+    assert summary["indexes_ok"] is False, summary
+
+entry.LOOP.run_until_complete(main())
+from Thunder.utils.logger import listener
+listener.stop()
+entry.LOOP.close()
+print("CLEANUP_OK")
+''')
+
+
+def test_shortener_probe_warning_marks_summary_degraded():
+    run_probe(r'''
+import Thunder.__main__ as entry
+from Thunder.server.stream_routes import configuration_summary
+from Thunder.utils import preflight
+
+summary = configuration_summary(preflight.Report())
+report = preflight.Report()
+warnings = []
+
+class Prewarm:
+    def __init__(self):
+        self.shortener_task = self._result()
+
+    async def _result(self):
+        return [(preflight.WARN, "⚠ URL_SHORTENER_SITE: check failed (the provider did not answer in time).")]
+
+entry.logger.warning = lambda text: warnings.append(text)
+entry.LOOP.run_until_complete(entry.record_shortener_probe(Prewarm(), report, summary))
+assert summary["warnings"] == 1, summary
+assert summary["ready"] is False, summary
+assert summary["degraded"] is True, summary
+assert len(warnings) == 1 and "URL_SHORTENER_SITE" in warnings[0], warnings
+from Thunder.utils.logger import listener
+listener.stop()
+entry.LOOP.close()
+print("CLEANUP_OK")
+''')
+
+
+def test_startup_elapsed_uses_the_monotonic_clock():
+    run_probe(r'''
+import builtins
+import Thunder.__main__ as entry
+
+printed = []
+real_print = builtins.print
+builtins.print = lambda *args, **kwargs: printed.append(" ".join(str(arg) for arg in args))
+
+class FakeTime:
+    def __init__(self):
+        self.values = iter([100.0, 112.5])
+
+    def monotonic(self):
+        return next(self.values)
+
+entry.time = FakeTime()
+
+class Bot:
+    async def start(self):
+        return None
+
+    async def get_me(self):
+        from types import SimpleNamespace
+        return SimpleNamespace(username="bot", first_name="Bot")
+
+async def verify(report, **_kwargs):
+    return None
+
+async def noop(*args, **kwargs):
+    return None
+
+async def no_public_url(*args, **kwargs):
+    return []
+
+async def web_server():
+    return {}
+
+class Runner:
+    def __init__(self, app, **kwargs):
+        pass
+
+    async def setup(self):
+        return None
+
+class Site:
+    def __init__(self, runner, address, port):
+        pass
+
+    async def start(self):
+        return None
+
+class Prewarm:
+    def __init__(self):
+        self.shortener_task = None
+
+    async def aclose(self):
+        return None
+
+entry.CHECK_ONLY = False
+entry.StreamBot = Bot()
+entry.print_banner = lambda: None
+entry.preflight.verify_configuration = verify
+entry.preflight.check_public_url = no_public_url
+entry.preflight.collect_shortener_prewarm = noop
+entry.initialize_clients = noop
+entry.start_secondary_clients = noop
+entry.record_shortener_probe = noop
+entry.web_server = web_server
+entry.web.AppRunner = Runner
+entry.web.TCPSite = Site
+entry.set_commands = noop
+entry._handle_restart_message = noop
+entry.import_plugins = noop
+entry.request_executor = noop
+entry.ping_server = noop
+entry.schedule_token_cleanup = noop
+entry.watch_channel = noop
+entry.idle = noop
+entry.start_prewarm = lambda: Prewarm()
+entry.schedule_index_ensure = lambda *_args: None
+entry.logger.info = lambda *args, **kwargs: None
+entry.logger.error = lambda *args, **kwargs: None
+
+entry.LOOP.run_until_complete(entry._start_services({"app_runner": None, "background_tasks": []}))
+builtins.print = real_print
+assert any("Startup Time: 12.50 seconds" in line for line in printed), printed
 from Thunder.utils.logger import listener
 listener.stop()
 entry.LOOP.close()
@@ -491,7 +657,16 @@ entry.rate_limiter.shutdown = shutdown
 entry.drain_background_touch_tasks = drain
 entry.db.close = close
 
+class DoneAwaitable:
+    def __await__(self):
+        if False:
+            yield
+        return []
+
 class Prewarm:
+    def __init__(self):
+        self.shortener_task = DoneAwaitable()
+
     async def aclose(self):
         return None
 
@@ -589,7 +764,16 @@ entry.preflight.verify_configuration = verify
 entry.initialize_clients = initialize
 entry.asyncio.sleep = no_sleep
 
+class DoneAwaitable:
+    def __await__(self):
+        if False:
+            yield
+        return []
+
 class Prewarm:
+    def __init__(self):
+        self.shortener_task = DoneAwaitable()
+
     async def aclose(self):
         return None
 
@@ -635,7 +819,16 @@ entry.initialize_clients = fail_secondaries
 entry.logger.info = lambda text: logs.append(text)
 entry.logger.error = lambda *args, **kwargs: None
 
+class DoneAwaitable:
+    def __await__(self):
+        if False:
+            yield
+        return []
+
 class Prewarm:
+    def __init__(self):
+        self.shortener_task = DoneAwaitable()
+
     async def aclose(self):
         return None
 
@@ -663,7 +856,16 @@ import Thunder.__main__ as entry
 
 entry.logger.error = lambda *args, **kwargs: None
 
+class DoneAwaitable:
+    def __await__(self):
+        if False:
+            yield
+        return []
+
 class Prewarm:
+    def __init__(self):
+        self.shortener_task = DoneAwaitable()
+
     async def aclose(self):
         return None
 
@@ -755,7 +957,16 @@ entry.preflight.verify_configuration = verify
 entry.initialize_clients = initialize
 entry.logger.error = lambda *args, **kwargs: None
 
+class DoneAwaitable:
+    def __await__(self):
+        if False:
+            yield
+        return []
+
 class Prewarm:
+    def __init__(self):
+        self.shortener_task = DoneAwaitable()
+
     async def aclose(self):
         return None
 
@@ -827,7 +1038,16 @@ entry.initialize_clients = initialize
 entry.logger.info = lambda *args, **kwargs: None
 entry.logger.error = lambda *args, **kwargs: None
 
+class DoneAwaitable:
+    def __await__(self):
+        if False:
+            yield
+        return []
+
 class Prewarm:
+    def __init__(self):
+        self.shortener_task = DoneAwaitable()
+
     async def aclose(self):
         return None
 
@@ -1168,10 +1388,20 @@ entry.web.AppRunner = Runner
 entry.web.TCPSite = Site
 entry.set_commands = stop_after_bind
 entry._handle_restart_message = noop
+entry.record_shortener_probe = noop
 entry.logger.info = lambda *args, **kwargs: None
 entry.logger.error = lambda *args, **kwargs: None
 
+class DoneAwaitable:
+    def __await__(self):
+        if False:
+            yield
+        return []
+
 class Prewarm:
+    def __init__(self):
+        self.shortener_task = DoneAwaitable()
+
     async def aclose(self):
         return None
 
@@ -1248,7 +1478,16 @@ async def blocking_public_url(*args, **kwargs):
 async def noop(*args, **kwargs):
     return None
 
+class DoneAwaitable:
+    def __await__(self):
+        if False:
+            yield
+        return []
+
 class Prewarm:
+    def __init__(self):
+        self.shortener_task = DoneAwaitable()
+
     async def aclose(self):
         return None
 
@@ -1264,6 +1503,7 @@ entry.web.AppRunner = Runner
 entry.web.TCPSite = Site
 entry.set_commands = failing_commands
 entry._handle_restart_message = noop
+entry.record_shortener_probe = noop
 entry.start_prewarm = lambda: Prewarm()
 entry.logger.info = lambda *args, **kwargs: None
 entry.logger.error = lambda *args, **kwargs: None
@@ -1340,7 +1580,16 @@ async def noop(*args, **kwargs):
 async def warning_public_url(*args, **kwargs):
     return [(preflight.WARN, "⚠ public URL warning")]
 
+class DoneAwaitable:
+    def __await__(self):
+        if False:
+            yield
+        return []
+
 class Prewarm:
+    def __init__(self):
+        self.shortener_task = DoneAwaitable()
+
     async def aclose(self):
         return None
 
@@ -1356,6 +1605,7 @@ entry.web.AppRunner = Runner
 entry.web.TCPSite = Site
 entry.set_commands = noop
 entry._handle_restart_message = noop
+entry.record_shortener_probe = noop
 entry.import_plugins = noop
 entry.request_executor = noop
 entry.ping_server = noop
@@ -1363,7 +1613,7 @@ entry.schedule_token_cleanup = noop
 entry.watch_channel = noop
 entry.idle = noop
 entry.start_prewarm = lambda: Prewarm()
-entry.schedule_index_ensure = lambda: asyncio.create_task(asyncio.sleep(0))
+entry.schedule_index_ensure = lambda *_args: asyncio.create_task(asyncio.sleep(0))
 entry.logger.info = lambda *args, **kwargs: None
 entry.logger.error = lambda *args, **kwargs: None
 
@@ -1374,6 +1624,8 @@ async def main():
     assert summary["warnings"] == 1, summary
     assert summary["passed"] == 1, summary
     assert summary["failures"] == 0, summary
+    assert summary["ready"] is False, summary
+    assert summary["degraded"] is True, summary
 
 entry.LOOP.run_until_complete(main())
 from Thunder.utils.logger import listener
@@ -1398,14 +1650,22 @@ entry.logger.info = lambda text: logs.append(text)
 
 base_report = preflight.Report()
 base_report.add(preflight.OK, "BOT_TOKEN verified")
-summary = {"startup": True}
+summary = {
+    "ready": True,
+    "degraded": False,
+    "passed": 1,
+    "warnings": 0,
+    "failures": 0,
+    "indexes_ok": None,
+}
 entry.LOOP.run_until_complete(entry.start_secondary_clients(base_report, summary))
 text = "\n".join(logs)
 assert "MULTI_TOKEN12" in text, text
 assert "BOT_TOKEN verified" not in text, text
 assert "did not start" not in text, text
 assert "Fix them, then restart to apply" in text, text
-assert summary["startup"] is False
+assert summary["ready"] is False, summary
+assert summary["degraded"] is True, summary
 from Thunder.utils.logger import listener
 listener.stop()
 entry.LOOP.close()
@@ -1427,7 +1687,7 @@ entry.initialize_clients = initialize
 entry.logger.info = lambda text: logs.append(text)
 
 base_report = preflight.Report()
-summary = {"startup": True}
+summary = {"ready": True, "degraded": False, "passed": 0, "warnings": 0, "failures": 0, "indexes_ok": None}
 entry.LOOP.run_until_complete(entry.start_secondary_clients(base_report, summary))
 assert logs == [], logs
 from Thunder.utils.logger import listener

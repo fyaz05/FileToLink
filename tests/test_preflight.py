@@ -1041,8 +1041,46 @@ async def test_verification_consumes_prewarm_results_without_rerunning_checks(mo
     assert calls == {"database": 1, "sample": 1, "shortener": 1}
     texts = [text for _status, text in report.results]
     assert "database ok" in texts
-    assert "shortener ok" in texts
+    assert "shortener ok" not in texts, "optional probe is consumed post-bind"
     assert "channel ok" in texts
+    results = await preflight.collect_shortener_prewarm(prewarm, report)
+    assert results == [(preflight.OK, "shortener ok")]
+    assert "shortener ok" in [text for _status, text in report.results]
+
+
+async def test_prewarmed_shortener_does_not_block_verification(monkeypatch):
+    from Thunder.vars import Var
+
+    shortener_started = asyncio.Event()
+    release_shortener = asyncio.Event()
+
+    async def slow_shortener(*args):
+        shortener_started.set()
+        await release_shortener.wait()
+        return [(preflight.OK, "shortener ok")]
+
+    async def quick(*args, **kwargs):
+        return []
+
+    async def channel(*args, **kwargs):
+        return []
+
+    monkeypatch.setattr(Var, "FORCE_CHANNEL_ID", 0)
+    monkeypatch.setattr(preflight, "check_database", quick)
+    monkeypatch.setattr(preflight, "sample_message_id", quick)
+    monkeypatch.setattr(preflight, "check_shortener", slow_shortener)
+    monkeypatch.setattr(preflight, "check_bot_token", quick)
+    monkeypatch.setattr(preflight, "check_owner", quick)
+    monkeypatch.setattr(preflight, "check_storage_channel", channel)
+    prewarm = preflight.Prewarm(object(), True, "site", "key")
+    await shortener_started.wait()
+    report = preflight.Report()
+    await asyncio.wait_for(preflight.verify_configuration(report, prewarm=prewarm), timeout=1)
+    assert not prewarm.shortener_task.done(), "verification must not wait for the shortener"
+    release_shortener.set()
+    results = await preflight.collect_shortener_prewarm(prewarm, report)
+    assert results == [(preflight.OK, "shortener ok")]
+    assert "shortener ok" in [text for _status, text in report.results]
 
 
 async def test_normal_early_return_lets_the_sample_lookup_finish(monkeypatch):
@@ -1221,14 +1259,14 @@ async def test_a_trailing_slash_does_not_double_up(monkeypatch):
 
 
 async def test_a_healthy_url_passes(monkeypatch):
-    install_http(monkeypatch, FakeResponse(payload={"server": {"status": "operational"}}))
+    install_http(monkeypatch, FakeResponse(payload={"server": {"status": "ready"}}))
     results = await preflight.check_public_url("https://bot.example.com")
     assert results[0][0] == preflight.OK
 
 
 async def test_the_probe_accepts_the_expected_bot_identity(monkeypatch):
     install_http(monkeypatch, FakeResponse(payload={
-        "server": {"status": "operational"},
+        "server": {"status": "ready"},
         "telegram_bot": {"username": "@Thunder_Bot"},
     }))
     results = await preflight.check_public_url("https://bot.example.com", "thunder_bot")

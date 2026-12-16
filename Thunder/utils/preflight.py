@@ -248,6 +248,13 @@ class Prewarm:
         await asyncio.gather(*self.tasks, return_exceptions=True)
 
 
+async def collect_shortener_prewarm(prewarm: Prewarm, report) -> list[Result]:
+    """Consume the prewarmed shortener result once it finishes."""
+    results = await prewarm.shortener_task
+    report.extend(results)
+    return results
+
+
 # -- primary client -------------------------------------------------------------
 
 TOKEN_REJECTED_ERRORS = (AccessTokenExpired, AccessTokenInvalid, Unauthorized)
@@ -465,21 +472,18 @@ async def verify_configuration(
             return await check_storage_channel(StreamBot, Var.BIN_CHANNEL, sample_task)
 
         database_check = prewarm.database_task if prewarm is not None else check_database(db)
-        shortener_check = (
-            prewarm.shortener_task
-            if prewarm is not None
-            else check_shortener(
-                Var.SHORTEN_ENABLED or Var.SHORTEN_MEDIA_LINKS,
-                Var.URL_SHORTENER_SITE,
-                Var.URL_SHORTENER_API_KEY,
-            )
-        )
         independent = [
             check_bot_token(StreamBot, reuse_me=reuse_me),
             check_owner(StreamBot, Var.OWNER_ID),
             database_check,
-            shortener_check,
         ]
+        if prewarm is None:
+            # Optional external probe: prewarmed results are consumed post-bind.
+            independent.append(check_shortener(
+                Var.SHORTEN_ENABLED or Var.SHORTEN_MEDIA_LINKS,
+                Var.URL_SHORTENER_SITE,
+                Var.URL_SHORTENER_API_KEY,
+            ))
         if Var.FORCE_CHANNEL_ID:
             independent.append(check_force_channel(StreamBot, Var.FORCE_CHANNEL_ID))
         independent.append(check_channel())

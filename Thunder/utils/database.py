@@ -3,6 +3,7 @@
 import asyncio
 import datetime
 import secrets
+import time
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
@@ -91,40 +92,73 @@ class Database:
                 logger.warning(f"Deduplicated {result.deleted_count} duplicate user documents.")
 
     async def ensure_indexes(self, *, raise_on_error: bool = True) -> bool:
-        try:
-            # One absolute budget for the whole build; each index gets what is left.
-            with db_timeout(DB_INDEX_TIMEOUT_SECONDS):
-                await self.banned_users_col.create_index("user_id", unique=True)
-                await self.banned_channels_col.create_index("channel_id", unique=True)
-                await self.token_col.create_index("token", unique=True)
-                await self.authorized_users_col.create_index("user_id", unique=True)
-                try:
-                    await self.col.create_index("id", unique=True)
-                except DuplicateKeyError:
-                    logger.warning("Duplicate users found, deduplicating...")
-                    await self._deduplicate_users()
-                    await self.col.create_index("id", unique=True)
-                await self.token_col.create_index("expires_at", expireAfterSeconds=0)
-                await self.token_col.create_index("activated")
-                await self.restart_message_col.create_index("message_id", unique=True)
-                await self.restart_message_col.create_index("timestamp", expireAfterSeconds=3600)
-                await self.files_col.create_index("file_unique_id", unique=True)
-                await self.files_col.create_index("public_hash", unique=True)
-                await self.files_col.create_index("canonical_message_id", unique=True)
-                await self.files_col.create_index("created_at")
-                await self.files_col.create_index("last_seen_at")
-                await self.file_ingest_locks_col.create_index("expires_at", expireAfterSeconds=0)
-                await self.preflight_col.create_index(
-                    "created_at", expireAfterSeconds=PREFLIGHT_MARKER_TTL_SECONDS
-                )
+        deadline = time.monotonic() + DB_INDEX_TIMEOUT_SECONDS
+        failures: list[Exception] = []
 
-            logger.debug("Database indexes ensured.")
-            return True
-        except Exception as e:
-            logger.error(f"Error in ensure_indexes: {e}", exc_info=True)
-            if raise_on_error:
+        async def attempt(label: str, operation) -> None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"index budget exhausted before {label}")
+            with db_timeout(remaining):
+                await operation()
+
+        async def create_user_id_index() -> None:
+            try:
+                await self.col.create_index("id", unique=True)
+            except DuplicateKeyError:
+                logger.warning("Duplicate users found, deduplicating...")
+                await self._deduplicate_users()
+                await self.col.create_index("id", unique=True)
+
+        index_specs = (
+            ("banned_users.user_id",
+             lambda: self.banned_users_col.create_index("user_id", unique=True)),
+            ("banned_channels.channel_id",
+             lambda: self.banned_channels_col.create_index("channel_id", unique=True)),
+            ("tokens.token",
+             lambda: self.token_col.create_index("token", unique=True)),
+            ("authorized_users.user_id",
+             lambda: self.authorized_users_col.create_index("user_id", unique=True)),
+            ("users.id", create_user_id_index),
+            ("tokens.expires_at",
+             lambda: self.token_col.create_index("expires_at", expireAfterSeconds=0)),
+            ("tokens.activated",
+             lambda: self.token_col.create_index("activated")),
+            ("restart_message.message_id",
+             lambda: self.restart_message_col.create_index("message_id", unique=True)),
+            ("restart_message.timestamp",
+             lambda: self.restart_message_col.create_index("timestamp", expireAfterSeconds=3600)),
+            ("files.file_unique_id",
+             lambda: self.files_col.create_index("file_unique_id", unique=True)),
+            ("files.public_hash",
+             lambda: self.files_col.create_index("public_hash", unique=True)),
+            ("files.canonical_message_id",
+             lambda: self.files_col.create_index("canonical_message_id", unique=True)),
+            ("files.created_at",
+             lambda: self.files_col.create_index("created_at")),
+            ("files.last_seen_at",
+             lambda: self.files_col.create_index("last_seen_at")),
+            ("file_ingest_locks.expires_at",
+             lambda: self.file_ingest_locks_col.create_index("expires_at", expireAfterSeconds=0)),
+            ("preflight.created_at",
+             lambda: self.preflight_col.create_index(
+                 "created_at", expireAfterSeconds=PREFLIGHT_MARKER_TTL_SECONDS)),
+        )
+        for label, operation in index_specs:
+            try:
+                await attempt(label, operation)
+            except asyncio.CancelledError:
                 raise
+            except Exception as e:
+                logger.error(f"Error ensuring index {label}: {type(e).__name__}")
+                failures.append(e)
+
+        if failures:
+            if raise_on_error:
+                raise failures[0]
             return False
+        logger.debug("Database indexes ensured.")
+        return True
 
     async def ping(self) -> dict:
         return await self._client.admin.command("ping")

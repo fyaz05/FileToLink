@@ -5,7 +5,6 @@ import gzip
 import hashlib
 import re
 import secrets
-import time
 from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from typing import NamedTuple
@@ -17,7 +16,7 @@ from pymongo.errors import PyMongoError
 from pyrogram.errors import Flood, MessageIdInvalid
 from pyrogram.types import Message
 
-from Thunder import StartTime, __version__
+from Thunder import __version__, uptime_seconds
 from Thunder.bot import StreamBot, multi_clients, work_loads
 from Thunder.server.exceptions import FileNotFound, InvalidHash, StreamRetryable, StreamThrottled
 from Thunder.utils.bot_utils import quote_media_name
@@ -492,7 +491,7 @@ async def root_redirect(request):
 
 @routes.get("/status", allow_head=True)
 async def status_endpoint(request):
-    uptime = time.time() - StartTime
+    uptime = uptime_seconds()
     total_load = sum(work_loads.values())
     bot_username = StreamBot.me.username if StreamBot.me else None
 
@@ -500,10 +499,11 @@ async def status_endpoint(request):
 
     # Cached counts only: frequent public probes must not run checks or expose IDs/hosts.
     configuration = request.app.get(CONFIGURATION_STATUS_KEY)
+    ready = bool(configuration is not None and configuration.get("ready"))
 
     payload = {
         "server": {
-            "status": "operational",
+            "status": "ready" if ready else "degraded",
             "version": __version__,
             "uptime": get_readable_time(uptime)
         },
@@ -527,19 +527,39 @@ async def status_endpoint(request):
 CONFIGURATION_STATUS_KEY = web.AppKey("configuration_status", dict)
 
 
-def configuration_summary(report) -> dict:
+def _readiness(warnings: int, failures: int, indexes_ok: bool | None) -> bool:
+    return warnings == 0 and failures == 0 and indexes_ok is not False
+
+
+def configuration_summary(report, *, indexes_ok: bool | None = None) -> dict:
+    warnings = len(report.warnings) if report else 0
+    failures = len(report.failures) if report else 0
+    ready = _readiness(warnings, failures, indexes_ok)
     return {
-        "startup": bool(report is not None and not report.failures),
+        "ready": ready,
+        "degraded": not ready,
         "passed": len(report.passed) if report else 0,
-        "warnings": len(report.warnings) if report else 0,
-        "failures": len(report.failures) if report else 0,
+        "warnings": warnings,
+        "failures": failures,
+        "indexes_ok": indexes_ok,
     }
 
 
 def refresh_configuration_summary(target: dict, report) -> None:
     """Mutate in place; replacing app state after startup is deprecated."""
+    indexes_ok = target.get("indexes_ok")
     target.clear()
-    target.update(configuration_summary(report))
+    target.update(configuration_summary(report, indexes_ok=indexes_ok))
+
+
+def set_indexes_ok(target: dict | None, ok: bool) -> None:
+    """Record the background index build result in the live summary."""
+    if target is None:
+        return
+    target["indexes_ok"] = ok
+    ready = _readiness(target.get("warnings", 0), target.get("failures", 0), ok)
+    target["ready"] = ready
+    target["degraded"] = not ready
 
 
 @routes.options("/status")

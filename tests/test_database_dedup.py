@@ -2,8 +2,9 @@
 from types import SimpleNamespace
 from typing import cast
 
+import pytest
 from pymongo.asynchronous.collection import AsyncCollection
-from pymongo.errors import DuplicateKeyError
+from pymongo.errors import DuplicateKeyError, OperationFailure
 
 from Thunder.utils.database import PREFLIGHT_MARKER_TTL_SECONDS, Database
 
@@ -98,6 +99,59 @@ async def test_ensure_indexes_expires_preflight_markers():
     assert preflight.indexes == [
         (("created_at",), {"expireAfterSeconds": PREFLIGHT_MARKER_TTL_SECONDS})
     ]
+
+
+class FailingIndexCollection(FakeCollection):
+    def __init__(self, failing_key):
+        super().__init__()
+        self.failing_key = failing_key
+
+    async def create_index(self, *args, **kwargs):
+        self.indexes.append((args, kwargs))
+        if args and args[0] == self.failing_key:
+            raise OperationFailure("index failed", code=1)
+        return "index_name"
+
+
+async def test_ensure_indexes_attempts_every_index_after_a_failure():
+    failing = FailingIndexCollection("user_id")
+    db = make_db(FakeCollection())
+    db.banned_users_col = failing
+
+    assert await db.ensure_indexes(raise_on_error=False) is False
+    assert failing.indexes, "the failing index was attempted"
+    assert db.files_col.indexes, "later indexes must still be attempted"
+    assert db.preflight_col.indexes, "the last index must still be attempted"
+
+
+async def test_ensure_indexes_raises_first_failure_after_attempting_the_rest():
+    failing = FailingIndexCollection("user_id")
+    db = make_db(FakeCollection())
+    db.banned_users_col = failing
+
+    with pytest.raises(OperationFailure):
+        await db.ensure_indexes()
+    assert db.files_col.indexes
+    assert db.preflight_col.indexes
+
+
+class FailingDedupeCollection(FakeCollection):
+    async def create_index(self, *args, **kwargs):
+        self.indexes.append((args, kwargs))
+        if args == ("id",):
+            raise DuplicateKeyError("duplicate key error")
+        return "index_name"
+
+    async def aggregate(self, pipeline):
+        raise OperationFailure("dedupe failed", code=1)
+
+
+async def test_users_dedupe_failure_does_not_skip_later_indexes():
+    db = make_db(FailingDedupeCollection())
+
+    assert await db.ensure_indexes(raise_on_error=False) is False
+    assert db.files_col.indexes
+    assert db.preflight_col.indexes
 
 
 class RecordingCollection(FakeCollection):

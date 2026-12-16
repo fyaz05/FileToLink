@@ -8,8 +8,8 @@ import os
 import signal
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -54,6 +54,7 @@ try:
         CONFIGURATION_STATUS_KEY,
         configuration_summary,
         refresh_configuration_summary,
+        set_indexes_ok,
     )
     from Thunder.utils import preflight
     from Thunder.utils.broadcast import drain_broadcast_tasks
@@ -118,7 +119,7 @@ def print_banner():
     print(banner)
 
 
-def schedule_index_ensure() -> asyncio.Task[bool]:
+def schedule_index_ensure(status: dict | None = None) -> asyncio.Task[bool]:
     task = asyncio.create_task(
         db.ensure_indexes(raise_on_error=False),
         name="ensure_database_indexes"
@@ -131,10 +132,12 @@ def schedule_index_ensure() -> asyncio.Task[bool]:
                 print("   ✓ Database indexes ensured.")
             else:
                 print("   ▶ Database indexes could not be ensured during startup.")
+            set_indexes_ok(status, bool(created_indexes))
         except asyncio.CancelledError:
             pass
         except Exception as e:
-            logger.error(f"Background database index ensure failed: {e}", exc_info=True)
+            logger.error(f"Background database index ensure failed: {type(e).__name__}")
+            set_indexes_ok(status, False)
 
     task.add_done_callback(_log_index_failure)
     return task
@@ -439,6 +442,7 @@ async def check_configuration_only():
         else:
             try:
                 await preflight.verify_configuration(report, prewarm=prewarm, reuse_me=True)
+                await preflight.collect_shortener_prewarm(prewarm, report)
             except Exception as e:
                 logger.error(f"Configuration preflight aborted: {e}", exc_info=True)
                 report.add("fail", "✖ Configuration preflight could not finish; see the log.")
@@ -455,6 +459,21 @@ async def check_configuration_only():
 
     logger.info(report.render(verbose=VERBOSE, corrections=CORRECTIONS))
     raise SystemExit(exit_code)
+
+
+async def record_shortener_probe(prewarm: preflight.Prewarm, report, summary: dict) -> None:
+    """Record the prewarmed shortener result without delaying startup."""
+    try:
+        results = await preflight.collect_shortener_prewarm(prewarm, report)
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        logger.error(f"Shortener preflight failed: {type(e).__name__}")
+        return
+    refresh_configuration_summary(summary, report)
+    for status, text in results:
+        if status != preflight.OK:
+            logger.warning(f"   {text.splitlines()[0]}")
 
 
 async def _handle_restart_message() -> None:
@@ -485,7 +504,7 @@ async def start_services():
 
 
 async def _start_services(resources: dict):
-    start_time = datetime.now()
+    start_time = time.monotonic()
 
     if CHECK_ONLY:
         return await check_configuration_only()
@@ -558,6 +577,10 @@ async def _start_services(resources: dict):
         start_secondary_clients(report, app[CONFIGURATION_STATUS_KEY]),
         name="secondary_clients_task",
     ))
+    resources["background_tasks"].append(asyncio.create_task(
+        record_shortener_probe(prewarm, report, app[CONFIGURATION_STATUS_KEY]),
+        name="shortener_probe_task",
+    ))
 
     try:
         async with asyncio.TaskGroup() as tasks:
@@ -568,7 +591,7 @@ async def _start_services(resources: dict):
                 name="public_url_check_task",
             )
         print("   ✓ Bot commands set successfully.")
-        resources["background_tasks"].append(schedule_index_ensure())
+        resources["background_tasks"].append(schedule_index_ensure(app[CONFIGURATION_STATUS_KEY]))
         url_results = url_task.result()
         report.extend(url_results)
         refresh_configuration_summary(app[CONFIGURATION_STATUS_KEY], report)
@@ -627,7 +650,7 @@ async def _start_services(resources: dict):
         logger.info(report.render(verbose=VERBOSE, corrections=CORRECTIONS))
         raise SystemExit(1) from None
 
-    elapsed_time = (datetime.now() - start_time).total_seconds()
+    elapsed_time = time.monotonic() - start_time
     print("╠═══════════════════════════════════════════════════════════╣")
     print(f"   ▶ Bot Name: {bot_info.first_name}")
     print(f"   ▶ Username: @{bot_info.username}")

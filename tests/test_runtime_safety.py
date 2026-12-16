@@ -112,6 +112,7 @@ def test_status_reports_null_username_before_startup():
                         assert r.status == 200
                         payload = await r.json()
                         assert payload["telegram_bot"]["username"] is None
+                        assert payload["server"]["status"] == "degraded"
             finally:
                 await runner.cleanup()
         finally:
@@ -155,7 +156,15 @@ def test_status_exposes_the_startup_check_counts():
             await runner.cleanup()
 
         configuration = payload["configuration"]
-        assert configuration == {"startup": True, "passed": 3, "warnings": 1, "failures": 0}
+        assert configuration == {
+            "ready": False,
+            "degraded": True,
+            "passed": 3,
+            "warnings": 1,
+            "failures": 0,
+            "indexes_ok": None,
+        }
+        assert payload["server"]["status"] == "degraded"
         for leak in ("BIN_CHANNEL", "mongodb", "@", "-100"):
             assert leak not in str(configuration), f"/status leaks {leak}"
 
