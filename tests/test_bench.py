@@ -78,6 +78,61 @@ def test_capacity_rejects_missing_message_id_before_runtime_setup(tmp_path):
     assert list((tmp_path / "tmp").iterdir()) == []
 
 
+def test_capacity_rejects_non_numeric_message_id_env(tmp_path):
+    env = _clear_config_env(tmp_path)
+    env["BENCH_MESSAGE_ID"] = "not-a-number"
+    result = subprocess.run(
+        [sys.executable, str(REPO / "bench/capacity.py")],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120,
+    )
+    assert result.returncode == 2
+    assert "BENCH_MESSAGE_ID" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert list((tmp_path / "tmp").iterdir()) == []
+
+
+async def test_cleanup_logs_failures_and_continues(monkeypatch, capsys):
+    calls = []
+    secret_uri = "mongodb://user:secret@example.test/db"
+
+    async def record(label):
+        calls.append(label)
+
+    async def failing():
+        calls.append("database")
+        raise RuntimeError(f"{secret_uri} boom")
+
+    monkeypatch.setenv("DATABASE_URL", secret_uri)
+    rt = SimpleNamespace(
+        StreamBot=SimpleNamespace(is_initialized=False, is_connected=False),
+        cleanup_clients=lambda: record("clients"),
+        close_client_storage=lambda _bot: record("storage"),
+        drain_background_touch_tasks=lambda: record("touches"),
+        db=SimpleNamespace(close=failing),
+        close_shortener=lambda: record("shortener"),
+        ReadAhead=SimpleNamespace(acquire=None, release=None),
+        Session=SimpleNamespace(invoke=None),
+        ByteStreamer=SimpleNamespace(stream_file=None),
+    )
+    active = capacity._Instrumentation(
+        handler=logging.NullHandler(),
+        logger_names=(),
+        read_ahead_acquire=object(),
+        read_ahead_release=object(),
+        session_invoke=object(),
+        stream_file=object(),
+        runtime=rt,
+    )
+    monkeypatch.setattr(capacity, "_ACTIVE", active)
+    await capacity._cleanup_benchmark(rt, None, active)
+    captured = capsys.readouterr()
+    assert calls == ["clients", "storage", "touches", "database", "shortener"]
+    assert "cleanup database failed: RuntimeError" in captured.err
+    assert secret_uri not in captured.err
+    assert "*** boom" in captured.err
+    assert rt.ReadAhead.acquire is active.read_ahead_acquire
+
+
 def test_capacity_percentile_is_nearest_rank():
     values = [0.5, 0.1, 0.4, 0.2, 0.3]
     assert capacity.percentile(values, 50) == 0.3

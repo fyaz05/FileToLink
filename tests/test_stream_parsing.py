@@ -246,6 +246,7 @@ class TestSelectOptimalClient:
         work_loads[2] = 0
         assert select_optimal_client()[0] == 1
         assert select_optimal_client()[0] == 2
+        assert sr._client_last_used == {1: 2, 2: 3}
 
     def test_selection_never_changes_primary_load_or_rejected_state(self, monkeypatch):
         work_loads.clear()

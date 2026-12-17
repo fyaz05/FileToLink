@@ -180,6 +180,9 @@ def select_optimal_client() -> tuple[int, ByteStreamer]:
     streamer = get_streamer(client_id)
     _selection_sequence += 1
     _client_last_used[client_id] = _selection_sequence
+    if len(_client_last_used) > len(work_loads):
+        for stale_id in [cid for cid in _client_last_used if cid not in work_loads]:
+            del _client_last_used[stale_id]
     return client_id, streamer
 
 
