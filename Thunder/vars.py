@@ -21,6 +21,7 @@ from Thunder.utils.public_host import (
     platform_host_source,
     resolve_public_host,
 )
+from Thunder.utils.tuning import auto_env_int, auto_stream_cap
 
 ensure_config_env()
 
@@ -49,8 +50,9 @@ class Var:
     OPERATION_SETUP_DEADLINE: int = int_env("OPERATION_SETUP_DEADLINE", 360, minimum=1)
     # Aborts a stream that makes no progress; not a total-download cap.
     STREAM_IDLE_TIMEOUT: int = int_env("STREAM_IDLE_TIMEOUT", 60, minimum=1)
-    # Process-wide active stream cap; 0 disables it.
-    MAX_CONCURRENT_STREAMS_TOTAL: int = int_env("MAX_CONCURRENT_STREAMS_TOTAL", 16, minimum=0)
+    # Process-wide active stream cap; auto scales with token count; 0 disables it.
+    MAX_CONCURRENT_STREAMS_TOTAL: int = auto_env_int(
+        "MAX_CONCURRENT_STREAMS_TOTAL", auto_stream_cap(), minimum=0)
     # Bounds secondary client construction/start; 0 disables the bound.
     MAX_CONCURRENT_CLIENT_STARTUPS: int = int_env("MAX_CONCURRENT_CLIENT_STARTUPS", 4, minimum=0)
 

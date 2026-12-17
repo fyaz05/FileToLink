@@ -225,6 +225,9 @@ def load_config_env() -> bool:
             type(exc).__name__,
         )
         loaded_file = False
+    from Thunder.utils.tuning import apply_auto_read_ahead
+
+    apply_auto_read_ahead()
     return loaded_b64 or loaded_file
 
 
