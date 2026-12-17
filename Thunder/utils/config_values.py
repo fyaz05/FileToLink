@@ -15,6 +15,7 @@ CORRECTIONS: list[str] = []
 CONFIG_SOURCE_NOTES: list[str] = []
 _CONFIG_ENV_B64_SET = False
 _CONFIG_ENV_B64_LOADED = False
+_CONFIG_LOADED = False
 
 HEADER = "╠═════════════════ CHECKING CONFIGURATION ══════════════════╣"
 FOOTER = "╚═══════════════════════════════════════════════════════════╝"
@@ -196,6 +197,16 @@ def _load_config_env_b64() -> bool:
             type(exc).__name__,
         )
         return False
+
+
+def ensure_config_env() -> bool:
+    """Load config sources once per process; call load_config_env() to reload explicitly."""
+    global _CONFIG_LOADED
+    if _CONFIG_LOADED:
+        return False
+    loaded = load_config_env()
+    _CONFIG_LOADED = True
+    return loaded
 
 
 def load_config_env() -> bool:

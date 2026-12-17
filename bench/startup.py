@@ -123,7 +123,7 @@ def run_tokens(tokens: int, limits: list[int], trials: int, seed: int) -> list[d
         if limit >= tokens:
             continue  # same as unbounded for this token count
         bounded = [simulate_bounded(sample, limit) for sample in samples]
-        label = "unbounded" if limit <= 0 or limit >= tokens else str(limit)
+        label = "unbounded" if limit <= 0 else str(limit)
         rows.append({
             "label": f"candidate limit={label}",
             "limit": limit,
@@ -135,9 +135,10 @@ def run_tokens(tokens: int, limits: list[int], trials: int, seed: int) -> list[d
     return rows
 
 
-def print_markdown(tokens: int, trials: int, seed: int,
+def print_markdown(trials: int, seed: int,
                    limits: list[int], by_tokens: list[tuple[int, list[dict[str, Any]]]]) -> None:
-    print(f"# secondary startup simulation — tokens={tokens}, trials={trials}, seed={seed}")
+    token_label = ",".join(str(token_count) for token_count, _rows in by_tokens)
+    print(f"# secondary startup simulation — tokens={token_label}, trials={trials}, seed={seed}")
     print(f"latencies: connect {CONNECT_BASE}s ±{CONNECT_JITTER}s, "
           f"membership {MEMBERSHIP_BASE}s ±{MEMBERSHIP_JITTER}s, "
           f"history {HISTORY_BASE}s ±{HISTORY_JITTER}s (membership and history serial per client)")
@@ -177,7 +178,7 @@ def main() -> None:
                           "by_tokens": {str(t): rows for t, rows in by_tokens}},
                          indent=2, sort_keys=True))
     else:
-        print_markdown(token_counts[-1], args.trials, args.seed, limits, by_tokens)
+        print_markdown(args.trials, args.seed, limits, by_tokens)
 
 
 if __name__ == "__main__":

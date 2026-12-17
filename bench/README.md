@@ -103,3 +103,16 @@ Decision: default `MAX_CONCURRENT_CLIENT_STARTUPS=4`; the measured threshold is 
 ## wzgram rate limits
 
 The live sweep produced zero FloodWait errors and zero flood log waits, so there is no measured reason to enable wzgram's client-side `rate_limits`; leave it unset (`None`). Re-evaluate only if FloodWait measurements appear, with benchmarked category settings.
+
+## Live verification and tuning (2026-12-17)
+
+Two VPS runs with 8 real clients against message 83833 (104,281,184 bytes), Python 3.15.3 / 3.15.0rc3, wzgram 3.1.7, aiohttp 3.14.5.
+
+- **End-to-end PR vs main:** both served canonical/short downloads, Range, HEAD, ETag/304, preview, 404 and 416 identically. On a 20×4 MiB concurrent burst, PR returned `206:16, 429:4` with `Retry-After: 2` and main returned `206:20`; PR first-secondary-ready was 7.20 s vs 9.10 s, all-clients-ready 11.61 s vs 9.10 s.
+- **Single token:** 16 MiB stream took 0.48 s (~33 MiB/s burst), 32 MiB took 1.56 s (~20.5 MiB/s average; marginal 16→32 MiB ≈15 MiB/s), and 48 MiB hit a 2 s Telegram FloodWait. Sustained per-token ceiling is ~15 MiB/s with short burst headroom.
+- **Token scaling (16 MiB streams):** 4 tokens reached ~62.8 MiB/s (~15.7 MiB/s per token). With default RA 64, 6/8 tokens fell to ~60.9/53.2 MiB/s with 57/94 read-ahead waiters.
+- **Long-stream read-ahead:** each 16 MiB stream held ~15 slots (5 sessions × 3 workers); 8 long streams held ~121 slots. RA 64 → 97 waiters, RA 96 → 69 waiters, RA 128+ → 0 waiters. Default 64 fits ~4 long streams; short 4-chunk requests use ~3 slots/stream.
+- **Short-stream cap sweep (8 clients, 64 offered, 4 chunks, RA 64):** cap 16/20/24 gave ~65/65/70 MiB/s with 0 waiters; cap 32/48/0 gave ~70/66/59 MiB/s with 40/102/135 waiters. Cap 24 was the highest zero-waiter short-burst setting on the ~79 MiB/s test link.
+- **Sustained long-stream limits:** 16+ concurrent long streams on one IP triggered Telegram FloodWait / `ClientPayloadError`; cap 8 stayed clean. Tune long-stream concurrency near the active token count and raise read-ahead (`≈ 16 × concurrent long streams`) instead of only raising the stream cap.
+
+Decision unchanged: keep default `MAX_CONCURRENT_STREAMS_TOTAL=16` and `WZGRAM_MAX_READ_AHEAD=64` for general short-request traffic; raise read-ahead and keep cap near active tokens for long-stream workloads, and tune cap 20–24 only on faster links.

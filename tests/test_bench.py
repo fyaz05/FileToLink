@@ -22,6 +22,8 @@ def _clear_config_env(tmp_path: Path) -> dict[str, str]:
     }
     blocked = sample_keys | {
         "CONFIG_FILE", "CONFIG_ENV_B64", "LOG_DIR", "SESSION_DIR", "BENCH_MESSAGE_ID",
+        "WZGRAM_DL_POOL_BOT", "WZGRAM_DL_WORKERS_BOT", "WZGRAM_DL_RATE_BOT",
+        "WZGRAM_DL_BURST_BOT", "WZGRAM_MAX_READ_AHEAD",
     }
     env = {key: value for key, value in os.environ.items() if key not in blocked}
     env = {key: value for key, value in env.items() if not key.startswith("MULTI_TOKEN")}
@@ -74,6 +76,13 @@ def test_startup_percentile_is_nearest_rank():
     assert startup.percentile(values, 50) == 20.0
     assert startup.percentile(values, 25) == 10.0
     assert startup.percentile(values, 100) == 40.0
+
+
+def test_startup_markdown_header_lists_all_token_counts(capsys):
+    rows = startup.run_tokens(7, [0], trials=2, seed=1)
+    startup.print_markdown(trials=2, seed=1, limits=[0], by_tokens=[(7, rows), (16, rows)])
+    header = capsys.readouterr().out.splitlines()[0]
+    assert "tokens=7,16" in header
 
 
 def test_parse_pairs_skips_empty_items():

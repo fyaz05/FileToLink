@@ -176,14 +176,16 @@ These values are read by wzgram from the process environment; changing any of th
 | Variable | Default | Effect |
 | :--- | :--- | :--- |
 | `WZGRAM_DL_POOL_BOT` | `5` | Media sessions requested per active transfer per DC for a bot client; concurrent demand is summed per DC per client and capped at `16` (`MEDIA_POOL_CAP`). |
-| `WZGRAM_DL_WORKERS_BOT` | `3` | Concurrent `upload.GetFile` chunk workers per media session. |
+| `WZGRAM_DL_WORKERS_BOT` | `3` | Concurrent `upload.GetFile` chunk workers per pooled media session (a transfer starts `pool × workers` workers, capped by chunks). |
 | `WZGRAM_DL_RATE_BOT` | `16` | Initial per-transfer `upload.GetFile` rate (requests/s) for `AdaptiveBucket(rate=WZGRAM_DL_RATE_BOT, ceiling=max(rate, 150), burst=WZGRAM_DL_BURST_BOT)`; rate climbs on success and backs off on flood waits. CDN downloads use a fixed `TokenBucket(rate=WZGRAM_DL_RATE_BOT, burst=WZGRAM_DL_BURST_BOT)`. |
 | `WZGRAM_DL_BURST_BOT` | `8` | Burst size for the adaptive bucket and CDN token bucket. |
 | `WZGRAM_MAX_READ_AHEAD` | `64` | 1 MiB chunks of the event-loop read-ahead budget shared by all clients, streams and `save_file`; read at import, so restart required. The initial `upload.GetFile` fetch is outside this budget. |
 
 `save_file` acquires one read-ahead slot per 512 KiB part and uses `AdaptiveBucket(rate=rate_limit, ceiling=max(rate_limit, 300), burst=16, step=1.0)` with `WZGRAM_UPLOAD_RATE_BOT` (`32`), `WZGRAM_UPLOAD_RATE_USER` (`32`) and `WZGRAM_UPLOAD_RATE_PREMIUM` (`300`).
 
-Thunder passes `max_concurrent_transmissions=1000` (wzgram default `16`), raising the per-client `save_file_semaphore` and `get_file_semaphore` limits rather than removing them, and leaves `rate_limits` unset, so wzgram's category rate limiter is disabled. Admission uses the 8-stream-per-client check (`503 + Retry-After`) and the process-wide `MAX_CONCURRENT_STREAMS_TOTAL` cap (`429 + Retry-After`); the global cap can be disabled with `0`.
+Thunder passes `max_concurrent_transmissions=1000` (wzgram default `16`), raising the per-client `save_file_semaphore` and `get_file_semaphore` limits rather than removing them, and leaves `rate_limits` unset, so wzgram's category rate limiter is disabled. Admission uses the 8-stream-per-client check (`503 + Retry-After`) and the process-wide `MAX_CONCURRENT_STREAMS_TOTAL` cap (`429 + Retry-After`); the global cap can be disabled with `0`. With the default cap of `16` and the 8-stream-per-client limit, global `429` responses require at least three active clients; with one or two clients the per-client `503` check triggers first.
+
+**Tuning:** each bot token sustains about `15 MiB/s`; size token count to the server link (`≈ link MiB/s / 15`) instead of adding tokens past it. Short 4-chunk requests use ~3 read-ahead slots each, so `64` fits ~20 streams; long streams can prefetch ~15 slots each (`5` sessions × `3` workers), so `64` fits only ~4 long streams. For `N` concurrent long streams set `WZGRAM_MAX_READ_AHEAD ≈ 16 × N` (`128` for 8, `192` for 12) and keep `MAX_CONCURRENT_STREAMS_TOTAL` near the active token count; `16–24` works for short bursts (cap `24` measured highest zero-waiter short-burst throughput on a fast link). Excessive long-stream concurrency on one IP can trigger Telegram FloodWait even when the server link has headroom.
 
 ## Usage and Commands
 

@@ -1160,3 +1160,49 @@ async def test_unrequested_cancel_in_storage_close_does_not_escape():
     clients_module.cleanup_registry[1] = client
     await clients_module.cleanup_clients()
     assert clients_module.cleanup_registry.get(1) is client
+
+
+async def test_check_error_is_logged_when_a_fatal_error_wins(monkeypatch, caplog):
+    class CheckError(RuntimeError):
+        pass
+
+    class MixedClient:
+        is_initialized = True
+
+        def __init__(self, bot_token, **kwargs):
+            self.bot_token = bot_token
+            self.is_connected = False
+
+        async def start(self):
+            self.is_connected = True
+            if "fatal" in self.bot_token:
+                raise OSError("network unreachable")
+
+        async def stop(self, block=True):
+            if "fatal" in self.bot_token:
+                raise RuntimeError("stop failed")
+            self.is_connected = False
+            self.is_initialized = False
+
+    async def fake_check(client, key, *args, **kwargs):
+        if key == "MULTI_TOKEN1":
+            raise CheckError("check boom")
+        return [(preflight.OK, f"{key} ok")]
+
+    tokens = {
+        1: ("MULTI_TOKEN1", "123456:first"),
+        2: ("MULTI_TOKEN2", "654321:fatal"),
+    }
+    monkeypatch.setattr(clients_module, "check_secondary_client", fake_check)
+    report = install(monkeypatch, MixedClient, tokens)
+    clients_module.logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level("ERROR", logger=clients_module.logger.name):
+            with pytest.raises(RuntimeError, match="could not be started or stopped"):
+                await clients_module.initialize_clients(report)
+    finally:
+        clients_module.logger.removeHandler(caplog.handler)
+    assert any("check boom" in rec.getMessage() for rec in caplog.records)
+    assert 1 not in clients_module.multi_clients
+    assert 2 not in clients_module.multi_clients
+    assert clients_module.cleanup_registry.get(2) is not None

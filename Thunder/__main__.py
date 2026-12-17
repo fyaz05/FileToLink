@@ -39,13 +39,13 @@ LOOP.set_default_executor(DEFAULT_EXECUTOR)
 
 from Thunder.utils.config_values import (
     ConfigError,
-    load_config_env,
+    ensure_config_env,
     render_config_error,
     resolve_config_file,
 )
 
 # wzgram reads WZGRAM_MAX_READ_AHEAD when pyrogram.client is imported.
-load_config_env()
+ensure_config_env()
 
 from aiohttp import web
 from pyrogram import idle

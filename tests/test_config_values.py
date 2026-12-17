@@ -32,7 +32,11 @@ PLATFORM_VARIABLES = {
     "HEROKU_APP_NAME", "FLY_APP_NAME", "WEBSITE_HOSTNAME",
     "CONFIG_FILE", "CONFIG_ENV_B64",
 }
-CONFIG_VARIABLES = set(GOOD) | PLATFORM_VARIABLES | {
+WZGRAM_VARIABLES = {
+    "WZGRAM_DL_POOL_BOT", "WZGRAM_DL_WORKERS_BOT", "WZGRAM_DL_RATE_BOT",
+    "WZGRAM_DL_BURST_BOT", "WZGRAM_MAX_READ_AHEAD",
+}
+CONFIG_VARIABLES = set(GOOD) | PLATFORM_VARIABLES | WZGRAM_VARIABLES | {
     line.partition("=")[0].strip()
     for line in (REPO / "config_sample.env").read_text(encoding="utf-8").splitlines()
     if line.strip() and not line.lstrip().startswith("#") and "=" in line
@@ -583,6 +587,35 @@ def test_the_sample_env_values_are_verbatim_safe():
         assert '"' not in value, raw_line
         assert "'" not in value, raw_line
         assert "#" not in value, raw_line
+
+
+def test_sample_env_leaves_wzgram_overrides_unset():
+    sample = (REPO / "config_sample.env").read_text(encoding="utf-8")
+    active = {
+        line.partition("=")[0].strip()
+        for line in sample.splitlines()
+        if line.strip() and not line.lstrip().startswith("#") and "=" in line
+    }
+    assert not (active & WZGRAM_VARIABLES)
+
+
+def test_config_sources_warn_once_across_imports(tmp_path):
+    overrides = {
+        "CONFIG_ENV_B64": "!!!not-base64!!!",
+        "LOG_DIR": str(tmp_path / "logs"),
+        "SESSION_DIR": str(tmp_path / "sessions"),
+        "WZGRAM_MAX_READ_AHEAD": None,
+    }
+    probe = (
+        "import importlib; "
+        "importlib.import_module('Thunder.__main__'); "
+        "from Thunder.utils import logger as thunder_logger; "
+        "thunder_logger.listener.stop(); "
+        "getattr(thunder_logger.file_handler, 'close', lambda: None)()"
+    )
+    result = run(overrides, probe)
+    assert result.returncode == 0, result.stderr[-800:]
+    assert result.stderr.count("Ignoring CONFIG_ENV_B64") == 1
 
 
 @pytest.mark.parametrize("module", ["Thunder.bot", "Thunder.__main__"])

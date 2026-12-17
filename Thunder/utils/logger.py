@@ -16,9 +16,9 @@ from logging.handlers import QueueHandler, QueueListener, RotatingFileHandler
 from pathlib import Path
 from urllib.parse import unquote_plus
 
-from Thunder.utils.config_values import clean_env_str, load_config_env
+from Thunder.utils.config_values import clean_env_str, ensure_config_env
 
-load_config_env()
+ensure_config_env()
 
 _default_log_dir = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "logs"

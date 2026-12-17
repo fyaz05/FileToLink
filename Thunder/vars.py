@@ -6,10 +6,10 @@ from Thunder.utils.config_values import (
     PROBLEMS,
     ConfigError,
     bool_env,
+    ensure_config_env,
     int_env,
     int_set_env,
     is_valid_host,
-    load_config_env,
     mongo_uri_problem,
     normalise_host,
     str_env,
@@ -22,7 +22,7 @@ from Thunder.utils.public_host import (
     resolve_public_host,
 )
 
-load_config_env()
+ensure_config_env()
 
 
 class Var:

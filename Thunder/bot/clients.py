@@ -143,11 +143,10 @@ async def cleanup_clients():
 
 
 class _StartupOutcome(NamedTuple):
-    client_id: int
     client: Client | None
     start_error: Exception | None
     check_results: list[tuple[str, str]] | None
-    check_error: BaseException | None
+    check_error: Exception | None
     fatal_error: BaseException | None = None
 
 
@@ -238,15 +237,13 @@ async def initialize_clients(report=None):
         if _client_active(client):
             fatal = RuntimeError(f"Client {client_id} could not be started or stopped")
             fatal.__cause__ = exc
-            return _StartupOutcome(client_id, client, exc, None, None, fatal)
-        return _StartupOutcome(client_id, client, exc, None, None)
+            return _StartupOutcome(client, exc, None, None, fatal)
+        return _StartupOutcome(client, exc, None, None)
 
     async def start_client(client_id: int, key: str, token: str) -> _StartupOutcome:
         client: Client | None = None
-        acquired = False
         if semaphore is not None:
             await semaphore.acquire()
-            acquired = True
         try:
             try:
                 client = Client(
@@ -263,9 +260,8 @@ async def initialize_clients(report=None):
                 cleanup_registry[client_id] = client
                 await with_flood_retry(lambda: client.start())
             finally:
-                if acquired and semaphore is not None:
+                if semaphore is not None:
                     semaphore.release()
-                    acquired = False
         except asyncio.CancelledError as exc:
             if _cancellation_requested():
                 if client is not None:
@@ -274,25 +270,25 @@ async def initialize_clients(report=None):
                 raise
             normalized = _unexpected_cancellation(client_id, "start", exc)
             if client is None:
-                return _StartupOutcome(client_id, None, normalized, None, None)
+                return _StartupOutcome(None, normalized, None, None)
             return await fail_start(client_id, client, normalized, prelogged=True)
         except Exception as e:
             if client is None:
                 if report is None or classify_auth_error(e, "MULTI_TOKEN") is None:
                     logger.error(
                         f"   ✖ Failed to start Client ID {client_id}. Error: {e}", exc_info=e)
-                return _StartupOutcome(client_id, None, e, None, None)
+                return _StartupOutcome(None, e, None, None)
             return await fail_start(client_id, client, e)
         except BaseException as exc:
             if client is not None:
                 _remove_routing(client_id)
                 _retain_for_cleanup(client_id, client)
-            return _StartupOutcome(client_id, client, None, None, None, exc)
+            return _StartupOutcome(client, None, None, None, exc)
         print(f"   ◎ Client ID {client_id} started")
 
         if report is None:
             _publish_client(client_id, client, key, token)
-            return _StartupOutcome(client_id, client, None, None, None)
+            return _StartupOutcome(client, None, None, None)
 
         try:
             check_results = await check_secondary_client(
@@ -303,17 +299,17 @@ async def initialize_clients(report=None):
                 _retain_for_cleanup(client_id, client)
                 raise
             normalized = _unexpected_cancellation(client_id, "check", exc)
-            return _StartupOutcome(client_id, client, None, None, normalized)
+            return _StartupOutcome(client, None, None, normalized)
         except Exception as exc:
-            return _StartupOutcome(client_id, client, None, None, exc)
+            return _StartupOutcome(client, None, None, exc)
         except BaseException as exc:
             _remove_routing(client_id)
             _retain_for_cleanup(client_id, client)
-            return _StartupOutcome(client_id, client, None, None, None, exc)
+            return _StartupOutcome(client, None, None, None, exc)
 
         if not any(status == FAIL for status, _text in check_results):
             _publish_client(client_id, client, key, token)
-        return _StartupOutcome(client_id, client, None, check_results, None)
+        return _StartupOutcome(client, None, check_results, None)
 
     async def run_client(client_id: int, key: str, token: str) -> _StartupOutcome:
         try:
@@ -325,7 +321,7 @@ async def initialize_clients(report=None):
             if client is not None:
                 _remove_routing(client_id)
                 _retain_for_cleanup(client_id, client)
-            return _StartupOutcome(client_id, client, None, None, None, exc)
+            return _StartupOutcome(client, None, None, None, exc)
 
     tasks = [
         asyncio.create_task(run_client(client_id, key, token), name=f"secondary_start_{client_id}")
@@ -360,7 +356,7 @@ async def initialize_clients(report=None):
                     fatal_error = worker_error
             continue
 
-        if outcome.start_error is not None and report is not None:
+        if outcome.start_error is not None:
             _record_start_error(key, outcome.start_error)
         if outcome.fatal_error is not None:
             _remove_routing(client_id)
@@ -376,11 +372,12 @@ async def initialize_clients(report=None):
         if outcome.check_error is not None:
             _remove_routing(client_id)
             _retain_for_cleanup(client_id, client)
-            if isinstance(outcome.check_error, asyncio.CancelledError):
-                if cancelled_error is None:
-                    cancelled_error = outcome.check_error
-            elif first_error is None:
+            if first_error is None:
                 first_error = outcome.check_error
+            else:
+                logger.error(
+                    f"Additional secondary client check error: {outcome.check_error}",
+                    exc_info=outcome.check_error)
             continue
         if outcome.check_results is None:
             continue
@@ -395,8 +392,20 @@ async def initialize_clients(report=None):
                 first_error = RuntimeError(f"Unusable client {client_id} remained connected")
 
     if cancelled_error is not None:
+        if fatal_error is not None:
+            logger.error(
+                f"Secondary client fatal error during cancellation: {fatal_error}",
+                exc_info=fatal_error)
+        if first_error is not None:
+            logger.error(
+                f"Secondary client check error during cancellation: {first_error}",
+                exc_info=first_error)
         raise cancelled_error
     if fatal_error is not None:
+        if first_error is not None:
+            logger.error(
+                f"Secondary client check error alongside fatal error: {first_error}",
+                exc_info=first_error)
         raise fatal_error
     if first_error is not None:
         raise first_error
