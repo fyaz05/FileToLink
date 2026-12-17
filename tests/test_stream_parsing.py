@@ -166,8 +166,8 @@ class TestContentDisposition:
 
 class TestSelectOptimalClient:
     @pytest.fixture(autouse=True)
-    def reset_cursor(self, monkeypatch):
-        monkeypatch.setattr(sr, "_last_selected_client_id", None)
+    def reset_cursor(self):
+        sr.reset_selection_state()
 
     def test_picks_least_loaded(self, monkeypatch):
         work_loads.clear()
@@ -186,6 +186,44 @@ class TestSelectOptimalClient:
         monkeypatch.setattr(sr, "get_streamer", lambda cid: object())
         picks = [select_optimal_client()[0] for _ in range(6)]
         assert picks == [0, 1, 2, 0, 1, 2]
+        assert sr._selection_sequence == 6
+        assert sr._client_last_used == {0: 4, 1: 5, 2: 6}
+
+    def test_single_client_is_reselected(self, monkeypatch):
+        work_loads.clear()
+        work_loads[5] = 0
+        monkeypatch.setattr(sr, "get_streamer", lambda cid: object())
+        assert [select_optimal_client()[0] for _ in range(3)] == [5, 5, 5]
+        assert sr._client_last_used == {5: 3}
+
+    def test_staggered_ties_rotate_fairly(self, monkeypatch):
+        work_loads.clear()
+        work_loads.update({0: 0, 1: 1, 2: 1})
+        monkeypatch.setattr(sr, "get_streamer", lambda cid: object())
+        loads_sequence = (
+            {0: 0, 1: 1, 2: 1},
+            {0: 1, 1: 0, 2: 0},
+            {0: 0, 1: 1, 2: 1},
+            {0: 1, 1: 0, 2: 0},
+        )
+        picks = []
+        for loads in loads_sequence:
+            work_loads.clear()
+            work_loads.update(loads)
+            picks.append(select_optimal_client()[0])
+        assert picks == [0, 1, 0, 2]
+
+    def test_reset_selection_state_restarts_tie_break(self, monkeypatch):
+        work_loads.clear()
+        work_loads[0] = 0
+        work_loads[1] = 0
+        monkeypatch.setattr(sr, "get_streamer", lambda cid: object())
+        assert select_optimal_client()[0] == 0
+        assert select_optimal_client()[0] == 1
+        sr.reset_selection_state()
+        assert sr._client_last_used == {}
+        assert sr._selection_sequence == 0
+        assert select_optimal_client()[0] == 0
 
     def test_lower_load_beats_rotation(self, monkeypatch):
         work_loads.clear()
@@ -224,7 +262,8 @@ class TestSelectOptimalClient:
         with pytest.raises(web.HTTPServiceUnavailable):
             select_optimal_client()
         assert work_loads[0] == MAX_CONCURRENT_PER_CLIENT
-        assert sr._last_selected_client_id == 1
+        assert sr._client_last_used == {0: 1, 1: 2}
+        assert sr._selection_sequence == 2
 
     def test_raises_when_all_clients_saturated(self):
         work_loads.clear()
@@ -254,7 +293,8 @@ class TestSelectOptimalClient:
         assert "Retry-After" in exc.value.headers["Access-Control-Expose-Headers"]
         assert "3" in (exc.value.text or "")
         assert work_loads == {0: 1, 1: 2}
-        assert sr._last_selected_client_id is None
+        assert sr._client_last_used == {}
+        assert sr._selection_sequence == 0
 
     def test_global_cap_allows_streams_below_the_limit(self, monkeypatch):
         monkeypatch.setattr(Var, "MAX_CONCURRENT_STREAMS_TOTAL", 3)
@@ -289,4 +329,29 @@ class TestSelectOptimalClient:
         assert exc.value.status == 503
         assert exc.value.headers["Retry-After"] == str(sr.OVERLOAD_RETRY_AFTER_SECONDS)
         assert work_loads == {0: MAX_CONCURRENT_PER_CLIENT}
-        assert sr._last_selected_client_id is None
+        assert sr._client_last_used == {}
+        assert sr._selection_sequence == 0
+
+
+class TestGetStreamer:
+    def test_reuses_streamer_for_unchanged_client(self):
+        from Thunder.bot import multi_clients
+
+        client = object()
+        multi_clients[1] = client
+        streamer = sr.get_streamer(1)
+        assert streamer.client is client
+        assert sr.get_streamer(1) is streamer
+
+    def test_rebuilds_streamer_when_client_is_replaced(self):
+        from Thunder.bot import multi_clients
+
+        first = object()
+        second = object()
+        multi_clients[1] = first
+        streamer = sr.get_streamer(1)
+        multi_clients[1] = second
+        replacement = sr.get_streamer(1)
+        assert replacement is not streamer
+        assert replacement.client is second
+        assert sr.streamers[1] is replacement

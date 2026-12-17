@@ -50,6 +50,8 @@ async def close_client_storage(client) -> None:
 def _remove_routing(client_id: int) -> None:
     multi_clients.pop(client_id, None)
     work_loads.pop(client_id, None)
+    client_keys.pop(client_id, None)
+    client_bot_ids.pop(client_id, None)
 
 
 def _retain_for_cleanup(client_id: int, client) -> None:
@@ -59,35 +61,53 @@ def _retain_for_cleanup(client_id: int, client) -> None:
         cleanup_registry.pop(client_id, None)
 
 
+def _cancellation_requested() -> bool:
+    task = asyncio.current_task()
+    return task is not None and task.cancelling() > 0
+
+
+def _unexpected_cancellation(client_id: int, stage: str, exc: asyncio.CancelledError) -> RuntimeError:
+    message = f"Client {client_id} {stage} was cancelled unexpectedly"
+    logger.error(message, exc_info=True)
+    error = RuntimeError(message)
+    error.__cause__ = exc
+    return error
+
+
 async def _stop_client_storage(client_id: int, client) -> None:
     if not _client_has_open_storage(client):
         return
     try:
         await close_client_storage(client)
-    except asyncio.CancelledError:
-        task = asyncio.current_task()
-        if task is not None and task.cancelling():
+    except asyncio.CancelledError as exc:
+        if _cancellation_requested():
             raise
-        logger.warning("Client storage cleanup was interrupted; continuing")
+        _unexpected_cancellation(client_id, "storage cleanup", exc)
     except Exception as e:
         logger.error(f"Error closing storage for client {client_id}: {e}", exc_info=True)
 
 
 async def _close_failed_client(client_id: int, client) -> None:
-    for guard, action, label in (
-        (_client_active, lambda: with_flood_retry(lambda: client.stop()), "stopping"),
-        (_client_has_open_storage, lambda: close_client_storage(client), "closing storage for"),
-    ):
-        if not guard(client):
-            continue
-        try:
-            await action()
-        except (asyncio.CancelledError, KeyboardInterrupt):
-            _remove_routing(client_id)
-            _retain_for_cleanup(client_id, client)
-            raise
-        except Exception as exc:
-            logger.error(f"Error {label} failed client {client_id}: {exc}", exc_info=True)
+    try:
+        for guard, action, stage, label in (
+            (_client_active, lambda: with_flood_retry(lambda: client.stop()), "stop", "stopping"),
+            (_client_has_open_storage, lambda: close_client_storage(client), "storage", "closing storage for"),
+        ):
+            if not guard(client):
+                continue
+            try:
+                await action()
+            except (KeyboardInterrupt, SystemExit):
+                raise
+            except asyncio.CancelledError as exc:
+                if _cancellation_requested():
+                    raise
+                _unexpected_cancellation(client_id, stage, exc)
+            except Exception as exc:
+                logger.error(f"Error {label} failed client {client_id}: {exc}", exc_info=True)
+    finally:
+        _remove_routing(client_id)
+        _retain_for_cleanup(client_id, client)
 
 
 async def cleanup_clients():
@@ -128,6 +148,24 @@ class _StartupOutcome(NamedTuple):
     start_error: Exception | None
     check_results: list[tuple[str, str]] | None
     check_error: BaseException | None
+    fatal_error: BaseException | None = None
+
+
+async def _cancel_and_join(tasks: list[asyncio.Task]) -> None:
+    pending = [task for task in tasks if not task.done()]
+    for task in pending:
+        task.cancel()
+    while pending:
+        try:
+            await asyncio.wait(pending)
+        except asyncio.CancelledError:
+            for task in pending:
+                if not task.done():
+                    task.cancel()
+        pending = [task for task in pending if not task.done()]
+    for task in tasks:
+        if not task.cancelled():
+            task.exception()
 
 
 def _publish_client(client_id: int, client: Client, key: str, token: str) -> None:
@@ -182,6 +220,27 @@ async def initialize_clients(report=None):
         if Var.MAX_CONCURRENT_CLIENT_STARTUPS > 0 else None
     )
 
+    async def fail_start(
+        client_id: int,
+        client: Client,
+        exc: Exception,
+        *,
+        prelogged: bool = False,
+    ) -> _StartupOutcome:
+        await _close_failed_client(client_id, client)
+        should_log = (
+            not prelogged
+            and (report is None or classify_auth_error(exc, "MULTI_TOKEN") is None)
+        )
+        if should_log:
+            logger.error(
+                f"   ✖ Failed to start Client ID {client_id}. Error: {exc}", exc_info=exc)
+        if _client_active(client):
+            fatal = RuntimeError(f"Client {client_id} could not be started or stopped")
+            fatal.__cause__ = exc
+            return _StartupOutcome(client_id, client, exc, None, None, fatal)
+        return _StartupOutcome(client_id, client, exc, None, None)
+
     async def start_client(client_id: int, key: str, token: str) -> _StartupOutcome:
         client: Client | None = None
         acquired = False
@@ -207,21 +266,28 @@ async def initialize_clients(report=None):
                 if acquired and semaphore is not None:
                     semaphore.release()
                     acquired = False
-        except (asyncio.CancelledError, KeyboardInterrupt):
-            if client is not None:
-                _remove_routing(client_id)
-                _retain_for_cleanup(client_id, client)
-            raise
+        except asyncio.CancelledError as exc:
+            if _cancellation_requested():
+                if client is not None:
+                    _remove_routing(client_id)
+                    _retain_for_cleanup(client_id, client)
+                raise
+            normalized = _unexpected_cancellation(client_id, "start", exc)
+            if client is None:
+                return _StartupOutcome(client_id, None, normalized, None, None)
+            return await fail_start(client_id, client, normalized, prelogged=True)
         except Exception as e:
+            if client is None:
+                if report is None or classify_auth_error(e, "MULTI_TOKEN") is None:
+                    logger.error(
+                        f"   ✖ Failed to start Client ID {client_id}. Error: {e}", exc_info=e)
+                return _StartupOutcome(client_id, None, e, None, None)
+            return await fail_start(client_id, client, e)
+        except BaseException as exc:
             if client is not None:
-                await _close_failed_client(client_id, client)
                 _remove_routing(client_id)
                 _retain_for_cleanup(client_id, client)
-            if client is not None and _client_active(client):
-                raise RuntimeError(f"Client {client_id} could not be started or stopped") from e
-            if report is None or classify_auth_error(e, "MULTI_TOKEN") is None:
-                logger.error(f"   ✖ Failed to start Client ID {client_id}. Error: {e}", exc_info=True)
-            return _StartupOutcome(client_id, None, e, None, None)
+            return _StartupOutcome(client_id, client, None, None, None, exc)
         print(f"   ◎ Client ID {client_id} started")
 
         if report is None:
@@ -231,100 +297,109 @@ async def initialize_clients(report=None):
         try:
             check_results = await check_secondary_client(
                 client, key, Var.BIN_CHANNEL, token_bot_id(token), reuse_me=True)
-        except BaseException as exc:
-            task = asyncio.current_task()
-            if task is not None and task.cancelling():
+        except asyncio.CancelledError as exc:
+            if _cancellation_requested():
                 _remove_routing(client_id)
                 _retain_for_cleanup(client_id, client)
                 raise
+            normalized = _unexpected_cancellation(client_id, "check", exc)
+            return _StartupOutcome(client_id, client, None, None, normalized)
+        except Exception as exc:
             return _StartupOutcome(client_id, client, None, None, exc)
+        except BaseException as exc:
+            _remove_routing(client_id)
+            _retain_for_cleanup(client_id, client)
+            return _StartupOutcome(client_id, client, None, None, None, exc)
 
-        if any(status == FAIL for status, _text in check_results):
-            return _StartupOutcome(client_id, client, None, check_results, None)
-        _publish_client(client_id, client, key, token)
+        if not any(status == FAIL for status, _text in check_results):
+            _publish_client(client_id, client, key, token)
         return _StartupOutcome(client_id, client, None, check_results, None)
 
+    async def run_client(client_id: int, key: str, token: str) -> _StartupOutcome:
+        try:
+            return await start_client(client_id, key, token)
+        except asyncio.CancelledError:
+            raise
+        except BaseException as exc:
+            client = cleanup_registry.get(client_id)
+            if client is not None:
+                _remove_routing(client_id)
+                _retain_for_cleanup(client_id, client)
+            return _StartupOutcome(client_id, client, None, None, None, exc)
+
     tasks = [
-        asyncio.create_task(start_client(client_id, key, token), name=f"secondary_start_{client_id}")
+        asyncio.create_task(run_client(client_id, key, token), name=f"secondary_start_{client_id}")
         for client_id, key, token in pending
     ]
     try:
         raw_outcomes = await asyncio.gather(*tasks, return_exceptions=True)
     except asyncio.CancelledError:
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+        await _cancel_and_join(tasks)
         raise
 
     outcomes: dict[int, _StartupOutcome] = {}
-    cancelled_start: BaseException | None = None
-    first_start_error: BaseException | None = None
-    for result in raw_outcomes:
+    worker_errors: dict[int, BaseException] = {}
+    for (client_id, _key, _token), result in zip(pending, raw_outcomes, strict=True):
         if isinstance(result, _StartupOutcome):
-            outcomes[result.client_id] = result
-        elif isinstance(result, asyncio.CancelledError):
-            if cancelled_start is None:
-                cancelled_start = result
-        elif isinstance(result, BaseException) and first_start_error is None:
-            first_start_error = result
+            outcomes[client_id] = result
+        elif isinstance(result, BaseException):
+            worker_errors[client_id] = result
 
-    if cancelled_start is not None or first_start_error is not None:
-        # Record completed sibling failures before aborting so auth guidance isn't lost.
-        if report is not None:
-            for client_id, (key, _token) in tokens.items():
-                outcome = outcomes.get(client_id)
-                if outcome is not None and outcome.start_error is not None:
-                    _record_start_error(key, outcome.start_error)
-        if cancelled_start is not None:
-            raise cancelled_start
-        if first_start_error is not None:
-            raise first_start_error
-
-    if report is not None:
-        for client_id, (key, _token) in tokens.items():
-            outcome = outcomes.get(client_id)
-            if outcome is not None and outcome.start_error is not None:
-                _record_start_error(key, outcome.start_error)
-
-        cancelled_error: BaseException | None = None
-        first_error: BaseException | None = None
-        for client_id, (_key, _token) in tokens.items():
-            outcome = outcomes.get(client_id)
-            if outcome is None or outcome.start_error is not None or outcome.client is None:
-                continue
-            client = outcome.client
-            if outcome.check_error is not None:
-                _remove_routing(client_id)
-                _retain_for_cleanup(client_id, client)
-                if isinstance(outcome.check_error, asyncio.CancelledError):
+    cancelled_error: BaseException | None = None
+    fatal_error: BaseException | None = None
+    first_error: BaseException | None = None
+    for client_id, (key, _token) in tokens.items():
+        outcome = outcomes.get(client_id)
+        if outcome is None:
+            worker_error = worker_errors.get(client_id)
+            if worker_error is not None:
+                if isinstance(worker_error, asyncio.CancelledError):
                     if cancelled_error is None:
-                        cancelled_error = outcome.check_error
-                elif first_error is None:
-                    first_error = outcome.check_error
-                continue
-            if outcome.check_results is None:
-                continue
+                        cancelled_error = worker_error
+                elif fatal_error is None:
+                    fatal_error = worker_error
+            continue
 
+        if outcome.start_error is not None and report is not None:
+            _record_start_error(key, outcome.start_error)
+        if outcome.fatal_error is not None:
+            _remove_routing(client_id)
+            if outcome.client is not None:
+                _retain_for_cleanup(client_id, outcome.client)
+            if fatal_error is None:
+                fatal_error = outcome.fatal_error
+            continue
+        if outcome.start_error is not None or outcome.client is None:
+            continue
+        client = outcome.client
+
+        if outcome.check_error is not None:
+            _remove_routing(client_id)
+            _retain_for_cleanup(client_id, client)
+            if isinstance(outcome.check_error, asyncio.CancelledError):
+                if cancelled_error is None:
+                    cancelled_error = outcome.check_error
+            elif first_error is None:
+                first_error = outcome.check_error
+            continue
+        if outcome.check_results is None:
+            continue
+
+        if report is not None:
             report.extend(outcome.check_results)
-            # Broken clients would 404 their share of requests.
-            if any(status == FAIL for status, _text in outcome.check_results):
-                _remove_routing(client_id)
-                try:
-                    await client.stop()
-                except (asyncio.CancelledError, KeyboardInterrupt):
-                    _retain_for_cleanup(client_id, client)
-                    raise
-                except Exception as e:
-                    logger.error(f"Error stopping unusable client {client_id}: {e}", exc_info=True)
-                _retain_for_cleanup(client_id, client)
-                if _client_active(client) and first_error is None:
-                    first_error = RuntimeError(f"Unusable client {client_id} remained connected")
+        # Broken clients would 404 their share of requests.
+        if any(status == FAIL for status, _text in outcome.check_results):
+            _remove_routing(client_id)
+            await _close_failed_client(client_id, client)
+            if _client_active(client) and first_error is None:
+                first_error = RuntimeError(f"Unusable client {client_id} remained connected")
 
-        if cancelled_error is not None:
-            raise cancelled_error
-        if first_error is not None:
-            raise first_error
+    if cancelled_error is not None:
+        raise cancelled_error
+    if fatal_error is not None:
+        raise fatal_error
+    if first_error is not None:
+        raise first_error
 
     Var.MULTI_CLIENT = len(multi_clients) > 1
     if Var.MULTI_CLIENT:

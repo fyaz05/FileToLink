@@ -175,13 +175,15 @@ These values are read by wzgram from the process environment; changing any of th
 
 | Variable | Default | Effect |
 | :--- | :--- | :--- |
-| `WZGRAM_DL_POOL_BOT` | `5` | Media sessions per DC per bot client, created on demand; per-DC demand is capped at `16` (`MEDIA_POOL_CAP`). |
+| `WZGRAM_DL_POOL_BOT` | `5` | Media sessions requested per active transfer per DC for a bot client; concurrent demand is summed per DC per client and capped at `16` (`MEDIA_POOL_CAP`). |
 | `WZGRAM_DL_WORKERS_BOT` | `3` | Concurrent `upload.GetFile` chunk workers per media session. |
-| `WZGRAM_DL_RATE_BOT` | `16` | Starting per-stream `upload.GetFile` rate (requests/s); climbs to `150/s` on success and backs off on flood waits. |
-| `WZGRAM_DL_BURST_BOT` | `8` | Burst size for that per-stream rate bucket. |
-| `WZGRAM_MAX_READ_AHEAD` | `64` | 1 MiB chunks of process-wide read-ahead shared by all clients, streams and `save_file`; read at import, so restart required. The first fetch is outside this budget. |
+| `WZGRAM_DL_RATE_BOT` | `16` | Initial per-transfer `upload.GetFile` rate (requests/s) for `AdaptiveBucket(rate=WZGRAM_DL_RATE_BOT, ceiling=max(rate, 150), burst=WZGRAM_DL_BURST_BOT)`; rate climbs on success and backs off on flood waits. CDN downloads use a fixed `TokenBucket(rate=WZGRAM_DL_RATE_BOT, burst=WZGRAM_DL_BURST_BOT)`. |
+| `WZGRAM_DL_BURST_BOT` | `8` | Burst size for the adaptive bucket and CDN token bucket. |
+| `WZGRAM_MAX_READ_AHEAD` | `64` | 1 MiB chunks of process-wide read-ahead budget shared by all clients, streams and `save_file`; read at import, so restart required. The initial `upload.GetFile` fetch is outside this budget. |
 
-Thunder passes `max_concurrent_transmissions=1000` (wzgram default `16`) to each client and leaves `rate_limits` unset, so wzgram's per-client transmission and category rate limiters are off. Admission uses the 8-stream-per-client check (`503 + Retry-After`) and the process-wide `MAX_CONCURRENT_STREAMS_TOTAL` cap (`429 + Retry-After`); the global cap can be disabled with `0`.
+`save_file` acquires one read-ahead slot per 512 KiB part and uses `AdaptiveBucket(rate=rate_limit, ceiling=max(rate_limit, 300), burst=16, step=1.0)` with `WZGRAM_UPLOAD_RATE_BOT` (`32`), `WZGRAM_UPLOAD_RATE_USER` (`32`) and `WZGRAM_UPLOAD_RATE_PREMIUM` (`300`).
+
+Thunder passes `max_concurrent_transmissions=1000` (wzgram default `16`), raising the per-client `save_file_semaphore` and `get_file_semaphore` limits rather than removing them, and leaves `rate_limits` unset, so wzgram's category rate limiter is disabled. Admission uses the 8-stream-per-client check (`503 + Retry-After`) and the process-wide `MAX_CONCURRENT_STREAMS_TOTAL` cap (`429 + Retry-After`); the global cap can be disabled with `0`.
 
 ## Usage and Commands
 

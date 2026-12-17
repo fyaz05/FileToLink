@@ -7,6 +7,7 @@ using the same simulated network latencies as the PR-04 startup benchmark.
 import argparse
 import heapq
 import json
+import math
 import random
 from dataclasses import dataclass
 from typing import Any
@@ -99,8 +100,8 @@ def simulate_bounded(trial: Trial, limit: int) -> dict[str, Any]:
 
 def percentile(values: list[float], pct: float) -> float:
     ordered = sorted(values)
-    rank = max(1, int(len(ordered) * pct / 100 + 0.999999999) - 1)
-    return ordered[min(rank, len(ordered) - 1)]
+    rank = max(1, math.ceil(len(ordered) * pct / 100))
+    return ordered[min(rank, len(ordered)) - 1]
 
 
 def run_tokens(tokens: int, limits: list[int], trials: int, seed: int) -> list[dict[str, Any]]:

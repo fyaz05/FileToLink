@@ -26,6 +26,7 @@ __pycache__
 .coverage.json
 .vscode
 tests
+bench
 requirements-dev.txt
 pyproject.toml
 .github

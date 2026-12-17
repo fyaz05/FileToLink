@@ -4,11 +4,15 @@ import os
 import tempfile
 from pathlib import Path
 
-from pyrogram import Client
+from Thunder.utils.config_values import clean_env_str, load_config_env
 
-from Thunder.utils.config_values import clean_env_str
-from Thunder.utils.logger import logger, prepare_private_fallback_dir
-from Thunder.vars import Var
+# wzgram reads WZGRAM_MAX_READ_AHEAD when pyrogram.client is imported.
+load_config_env()
+
+from pyrogram import Client  # noqa: E402
+
+from Thunder.utils.logger import logger, prepare_private_fallback_dir  # noqa: E402
+from Thunder.vars import Var  # noqa: E402
 
 
 def _probe_writable_dir(target: Path) -> None:

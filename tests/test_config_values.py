@@ -585,6 +585,70 @@ def test_the_sample_env_values_are_verbatim_safe():
         assert "#" not in value, raw_line
 
 
+@pytest.mark.parametrize("module", ["Thunder.bot", "Thunder.__main__"])
+@pytest.mark.parametrize("source", ["config.env", "CONFIG_ENV_B64"])
+def test_config_sources_load_before_wzgram_import(tmp_path, module, source):
+    value = 17
+    overrides = {
+        "WZGRAM_MAX_READ_AHEAD": None,
+        "LOG_DIR": str(tmp_path / "logs"),
+        "SESSION_DIR": str(tmp_path / "sessions"),
+    }
+    config_text = None
+    if source == "config.env":
+        config_text = f"WZGRAM_MAX_READ_AHEAD={value}\n"
+    else:
+        encoded = base64.b64encode(f"WZGRAM_MAX_READ_AHEAD={value}\n".encode()).decode("ascii")
+        overrides["CONFIG_ENV_B64"] = encoded
+    probe = (
+        "import importlib; "
+        f"importlib.import_module({module!r}); "
+        "from pyrogram.client import Client; "
+        "print('VALUE', Client.MAX_READ_AHEAD_CHUNKS); "
+        "from Thunder.utils import logger as thunder_logger; "
+        "thunder_logger.listener.stop(); "
+        "getattr(thunder_logger.file_handler, 'close', lambda: None)()"
+    )
+    result = run(overrides, probe, config_text=config_text)
+    assert result.returncode == 0, result.stderr[-800:]
+    assert f"VALUE {value}" in result.stdout
+
+
+@pytest.mark.parametrize("source", ["config.env", "CONFIG_ENV_B64"])
+def test_bench_capacity_loads_config_before_wzgram_import(tmp_path, source):
+    value = 19
+    overrides = {
+        "WZGRAM_MAX_READ_AHEAD": None,
+        "LOG_DIR": str(tmp_path / "logs"),
+        "SESSION_DIR": str(tmp_path / "sessions"),
+    }
+    config_text = None
+    if source == "config.env":
+        config_text = f"WZGRAM_MAX_READ_AHEAD={value}\n"
+    else:
+        encoded = base64.b64encode(f"WZGRAM_MAX_READ_AHEAD={value}\n".encode()).decode("ascii")
+        overrides["CONFIG_ENV_B64"] = encoded
+    probe = (
+        "import asyncio; "
+        "from bench import capacity; "
+        "loop = capacity._new_loop(); "
+        "asyncio.set_event_loop(loop); "
+        "rt = capacity._load_runtime(); "
+        "from pyrogram.client import Client; "
+        "print('VALUE', Client.MAX_READ_AHEAD_CHUNKS); "
+        "loop.run_until_complete(rt.db.close()); "
+        "loop.run_until_complete(loop.shutdown_asyncgens()); "
+        "loop.close(); "
+        "asyncio.set_event_loop(None); "
+        "from Thunder.utils import logger as thunder_logger; "
+        "thunder_logger.listener.stop(); "
+        "getattr(thunder_logger.file_handler, 'close', lambda: None)()"
+    )
+    result = run(overrides, probe, config_text=config_text)
+    assert result.returncode == 0, result.stderr[-800:]
+    assert f"VALUE {value}" in result.stdout
+
+
 def test_config_env_b64_loads_config_with_direct_env_precedence():
     raw_cfg = (
         "\ufeff"

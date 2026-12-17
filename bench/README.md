@@ -9,7 +9,17 @@ python bench/capacity.py --message-id <id from BIN_CHANNEL> --chunks 4 --warmup 
   --pairs "1:1,1:8,1:16,4:4,4:8,4:16,4:32,8:8,8:16,8:32,8:64"
 ```
 
-`capacity.py` drives the real aiohttp routes with real Telegram clients (primary plus `MULTI_TOKEN` secondaries) against one streamable message. Each request reads 4 x 1 MiB chunks at distributed offsets. It records peak RSS (psutil, 50 ms samples), peak in-flight `upload.GetFile` RPCs (`Session.invoke`), read-ahead slots/peak waiters (`ReadAhead`), setup queue depth (`ByteStreamer.stream_file` until first chunk), p50/p95/p99 TTFB and total latency, HTTP status counts, `Retry-After` headers, FloodWait errors/log waits, and leftover slots after each scenario. Sessions and logs stay in a temp directory; configured secrets are redacted from errors.
+`capacity.py` drives the real aiohttp routes with real Telegram clients (primary plus `MULTI_TOKEN` secondaries) against one streamable message. Each request reads 4 x 1 MiB chunks at distributed offsets. It records peak RSS (psutil, 50 ms samples), peak in-flight `upload.GetFile` RPCs (`Session.invoke`), read-ahead slots and peak blocked waiters (`ReadAhead`, counted only when the slots are exhausted), setup queue depth (`ByteStreamer.stream_file` until first chunk), nearest-rank p50/p95/p99 TTFB and total latency, HTTP status counts, `Retry-After` headers, FloodWait errors/log waits, and leftover slots after each scenario. Sessions and logs stay in a temp directory; configured secrets are redacted from errors.
+
+### Recorded table semantics
+
+The pre-cap and post-cap tables below were recorded with an earlier harness revision and are kept as measured. Current runs differ in these details:
+
+- **Read-ahead waiters:** the old harness counted every `ReadAhead.acquire()` call as a waiter, including acquires that got a free slot immediately. Rows below the 64-slot budget therefore show at least `1` waiter even without real queueing. The current harness counts a waiter only when `ReadAhead._budget.locked()` is true; recorded waiter counts are upper bounds on blocking waiters.
+- **2xx and errors:** the old harness counted a request as `2xx`/`ok` and included its latency whenever the HTTP status was 200 or 206, even if the body read raised. Both recorded sweeps had empty `errors`; current runs still count the status but exclude errored 2xx responses from `ok`, TTFB and total latency.
+- **FloodWait logs:** the old log handler listened only to the `pyrogram.client` logger (where `Client.get_file` logs), not `pyrogram.session.session`. FloodWait errors were counted on `Session.invoke` for `upload.GetFile`; both recorded sweeps saw zero errors and zero log waits. Current runs attach the handler to both loggers.
+- **Percentiles:** the old harness used `int(n * pct / 100 + 0.999999999)`; current runs use nearest-rank `math.ceil(n * pct / 100)`. With these row sizes the recorded p50/p95/p99 values can come from an adjacent rank; use the tables as trend evidence, not exact percentile reproductions.
+- **Warmup:** the old warmup sent one stream per warmup client (up to `warmup-clients`, bounded by available clients) without clamping to `MAX_CONCURRENT_STREAMS_TOTAL`; current runs clamp warmup streams to the cap when it is set. The recorded post-cap warmup used 8 streams under the cap of 16.
 
 ### Pre-cap sweep
 

@@ -352,10 +352,11 @@ async def test_a_cancelled_failed_client_stop_keeps_it_available_for_cleanup(mon
 
     monkeypatch.setattr(clients_module, "check_secondary_client", failed_check)
     install(monkeypatch, CancelStopClient, {1: ("MULTI_TOKEN1", "123456:ok")})
-    with pytest.raises(asyncio.CancelledError):
+    with pytest.raises(RuntimeError, match="remained connected"):
         await clients_module.initialize_clients(preflight.Report())
 
     client = CancelStopClient.instances[0]
+    assert client.stop_calls == 1
     assert 1 not in clients_module.multi_clients
     assert clients_module.cleanup_registry.get(1) is client
     await clients_module.cleanup_clients()
@@ -821,3 +822,341 @@ async def test_cancelled_and_failed_secondary_start_closes_open_storage(monkeypa
     assert created[0].storage.close_calls == 1
     assert created[0].storage.conn is None
     assert 1 not in clients_module.cleanup_registry
+
+async def test_unrequested_cancel_during_start_is_reported_not_raised(monkeypatch, caplog):
+    class CancelStartClient:
+        is_initialized = False
+        instances = []
+
+        def __init__(self, **kwargs):
+            self.is_connected = False
+            self.stop_calls = 0
+            self.instances.append(self)
+
+        async def start(self):
+            self.is_connected = True
+            raise asyncio.CancelledError
+
+        async def stop(self, block=True):
+            self.stop_calls += 1
+            self.is_connected = False
+
+    report = install(monkeypatch, CancelStartClient, {1: ("MULTI_TOKEN1", "123456:ok")})
+    clients_module.logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level("ERROR", logger=clients_module.logger.name):
+            await clients_module.initialize_clients(report)
+    finally:
+        clients_module.logger.removeHandler(caplog.handler)
+    assert not report.failures
+    assert any(status == WARN and "start was cancelled unexpectedly" in text
+               for status, text in report.warnings)
+    client = CancelStartClient.instances[0]
+    assert client.stop_calls == 1
+    assert not client.is_connected
+    assert 1 not in clients_module.multi_clients
+    assert 1 not in clients_module.cleanup_registry
+    assert any("start was cancelled unexpectedly" in rec.getMessage() for rec in caplog.records)
+
+
+async def test_unrequested_cancel_during_check_is_retained_and_raised(monkeypatch):
+    class CheckCancelClient(HealthyClient):
+        is_initialized = True
+        is_connected = True
+        instances = []
+
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.stop_calls = 0
+            self.instances.append(self)
+
+        async def stop(self, block=True):
+            self.stop_calls += 1
+            self.is_connected = False
+            self.is_initialized = False
+
+    async def cancelling_check(*args, **kwargs):
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(clients_module, "check_secondary_client", cancelling_check)
+    install(monkeypatch, CheckCancelClient, {1: ("MULTI_TOKEN1", "123456:ok")})
+    with pytest.raises(RuntimeError, match="check was cancelled unexpectedly"):
+        await clients_module.initialize_clients(preflight.Report())
+
+    client = CheckCancelClient.instances[0]
+    assert 1 not in clients_module.multi_clients
+    assert clients_module.cleanup_registry.get(1) is client
+    assert client.stop_calls == 0
+    await clients_module.cleanup_clients()
+    assert client.stop_calls == 1
+    assert 1 not in clients_module.cleanup_registry
+
+
+async def test_unrequested_cancel_during_failed_start_stop_is_normalized(monkeypatch):
+    class CancelStopAfterStartFailure:
+        is_initialized = False
+        is_connected = False
+        instances = []
+
+        def __init__(self, **kwargs):
+            self.stop_calls = 0
+            self.instances.append(self)
+
+        async def start(self):
+            self.is_connected = True
+            raise OSError("network unreachable")
+
+        async def stop(self, block=True):
+            self.stop_calls += 1
+            if self.stop_calls == 1:
+                raise asyncio.CancelledError
+            self.is_connected = False
+
+    install(monkeypatch, CancelStopAfterStartFailure, {1: ("MULTI_TOKEN1", "123456:ok")})
+    with pytest.raises(RuntimeError, match="could not be started or stopped"):
+        await clients_module.initialize_clients(preflight.Report())
+
+    client = CancelStopAfterStartFailure.instances[0]
+    assert client.stop_calls == 1
+    assert clients_module.cleanup_registry.get(1) is client
+    assert 1 not in clients_module.multi_clients
+    await clients_module.cleanup_clients()
+    assert client.stop_calls == 2
+    assert not client.is_connected
+    assert 1 not in clients_module.cleanup_registry
+
+
+@pytest.mark.parametrize("exc_cls", [KeyboardInterrupt, SystemExit])
+async def test_close_failed_client_propagates_interrupts_and_retains(exc_cls):
+    class InterruptStop:
+        is_initialized = True
+        is_connected = True
+
+        async def stop(self, block=True):
+            raise exc_cls()
+
+    client = InterruptStop()
+    clients_module.cleanup_registry[1] = client
+    with pytest.raises(exc_cls):
+        await clients_module._close_failed_client(1, client)
+    assert 1 not in clients_module.multi_clients
+    assert clients_module.cleanup_registry.get(1) is client
+
+
+async def test_cancel_and_join_survives_repeat_cancellation_and_retrieves_errors():
+    caught = asyncio.Event()
+
+    async def stubborn():
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            caught.set()
+            await asyncio.Event().wait()
+            raise
+
+    task = asyncio.create_task(stubborn())
+    await asyncio.sleep(0)
+    joiner = asyncio.create_task(clients_module._cancel_and_join([task]))
+    await caught.wait()
+    joiner.cancel()
+    await asyncio.wait_for(joiner, 1)
+    assert task.cancelled()
+
+    async def failing():
+        raise RuntimeError("boom")
+
+    done = asyncio.create_task(failing())
+    await asyncio.sleep(0)
+    await clients_module._cancel_and_join([done])
+    assert isinstance(done.exception(), RuntimeError)
+
+
+@pytest.mark.parametrize(
+    "fatal_cls",
+    [KeyboardInterrupt, SystemExit, type("FatalBase", (BaseException,), {})],
+    ids=["keyboard-interrupt", "system-exit", "custom-base"],
+)
+async def test_fatal_start_base_exception_waits_for_sibling_processing(monkeypatch, fatal_cls):
+    class FatalStartClient:
+        is_initialized = True
+        instances = []
+
+        def __init__(self, bot_token, **kwargs):
+            self.bot_token = bot_token
+            self.is_connected = False
+            self.stops = 0
+            self.instances.append(self)
+
+        async def start(self):
+            if "fatal" in self.bot_token:
+                self.is_connected = True
+                raise fatal_cls("boom")
+
+        async def stop(self, block=True):
+            self.stops += 1
+            self.is_connected = False
+            self.is_initialized = False
+
+    async def failed_check(client, key, *args, **kwargs):
+        return [(preflight.FAIL, f"{key} unusable")]
+
+    monkeypatch.setattr(clients_module, "check_secondary_client", failed_check)
+    tokens = {
+        1: ("MULTI_TOKEN1", "123456:fatal"),
+        2: ("MULTI_TOKEN2", "654321:ok"),
+    }
+    report = install(monkeypatch, FatalStartClient, tokens)
+    with pytest.raises(fatal_cls):
+        await clients_module.initialize_clients(report)
+
+    fatal_client = next(c for c in FatalStartClient.instances if "fatal" in c.bot_token)
+    sibling = next(c for c in FatalStartClient.instances if "fatal" not in c.bot_token)
+    assert any(status == preflight.FAIL and "MULTI_TOKEN2" in text
+               for status, text in report.results)
+    assert sibling.stops == 1
+    assert 2 not in clients_module.multi_clients
+    assert 2 not in clients_module.cleanup_registry
+    assert clients_module.cleanup_registry.get(1) is fatal_client
+    await clients_module.cleanup_clients()
+    assert fatal_client.stops == 1
+    assert 1 not in clients_module.cleanup_registry
+
+
+async def test_fatal_check_base_exception_waits_for_sibling(monkeypatch):
+    class FatalCheckBase(BaseException):
+        pass
+
+    class ActiveClient(HealthyClient):
+        is_initialized = True
+        is_connected = True
+        instances = []
+
+        def __init__(self, bot_token, **kwargs):
+            super().__init__(**kwargs)
+            self.bot_token = bot_token
+            self.stops = 0
+            self.instances.append(self)
+
+        async def stop(self, block=True):
+            self.stops += 1
+            self.is_connected = False
+            self.is_initialized = False
+
+    async def fatal_check(client, key, *args, **kwargs):
+        if key == "MULTI_TOKEN1":
+            raise FatalCheckBase("check boom")
+        return [(preflight.OK, f"{key} ok")]
+
+    monkeypatch.setattr(clients_module, "check_secondary_client", fatal_check)
+    tokens = {
+        1: ("MULTI_TOKEN1", "123456:first"),
+        2: ("MULTI_TOKEN2", "654321:second"),
+    }
+    report = install(monkeypatch, ActiveClient, tokens)
+    with pytest.raises(FatalCheckBase):
+        await clients_module.initialize_clients(report)
+
+    assert report.passed
+    assert clients_module.multi_clients.get(2) is not None
+    assert 1 not in clients_module.multi_clients
+    assert 1 in clients_module.cleanup_registry
+    await clients_module.cleanup_clients()
+    assert 1 not in clients_module.cleanup_registry
+
+
+async def test_failed_check_stop_retries_flood_wait_and_closes_storage(monkeypatch):
+    class Storage:
+        def __init__(self):
+            self.conn = object()
+            self.close_calls = 0
+
+        async def close(self):
+            self.close_calls += 1
+            self.conn = None
+
+    class ActiveFloodClient:
+        is_initialized = True
+        is_connected = True
+        instances = []
+
+        def __init__(self, **kwargs):
+            self.stops = 0
+            self.storage = Storage()
+            self.instances.append(self)
+
+        async def start(self):
+            return None
+
+        async def stop(self, block=True):
+            self.stops += 1
+            if self.stops == 1:
+                raise FloodWait(value=0)
+            self.is_initialized = False
+            self.is_connected = False
+
+    async def failed_check(*args, **kwargs):
+        return [(preflight.FAIL, "unusable")]
+
+    monkeypatch.setattr(clients_module, "check_secondary_client", failed_check)
+    report = install(monkeypatch, ActiveFloodClient, {1: ("MULTI_TOKEN1", "123456:ok")})
+    await clients_module.initialize_clients(report)
+
+    client = ActiveFloodClient.instances[0]
+    assert client.stops == 2
+    assert client.storage.close_calls == 1
+    assert client.storage.conn is None
+    assert 1 not in clients_module.multi_clients
+    assert 1 not in clients_module.cleanup_registry
+    assert any(status == preflight.FAIL for status, _ in report.results)
+
+
+async def test_reportless_fatal_start_error_aborts_after_publishing_sibling(monkeypatch):
+    class MixedClient:
+        is_initialized = True
+
+        def __init__(self, bot_token, **kwargs):
+            self.bot_token = bot_token
+            self.is_connected = False
+            self.stops = 0
+
+        async def start(self):
+            if "broken" in self.bot_token:
+                self.is_connected = True
+                raise OSError("network unreachable")
+
+        async def stop(self, block=True):
+            self.stops += 1
+            if "broken" in self.bot_token and self.stops == 1:
+                raise RuntimeError("stop failed")
+            self.is_connected = False
+            self.is_initialized = False
+
+    tokens = {
+        1: ("MULTI_TOKEN1", "123456:broken"),
+        2: ("MULTI_TOKEN2", "654321:ok"),
+    }
+    install(monkeypatch, MixedClient, tokens)
+    with pytest.raises(RuntimeError, match="could not be started or stopped"):
+        await clients_module.initialize_clients()
+
+    assert 2 in clients_module.multi_clients
+    assert 1 not in clients_module.multi_clients
+    assert 1 in clients_module.cleanup_registry
+
+
+async def test_unrequested_cancel_in_storage_close_does_not_escape():
+    class Storage:
+        conn = object()
+
+        async def close(self):
+            raise asyncio.CancelledError
+
+    class StoredClient:
+        is_initialized = False
+        is_connected = False
+        storage = Storage()
+
+    client = StoredClient()
+    clients_module.cleanup_registry[1] = client
+    await clients_module.cleanup_clients()
+    assert clients_module.cleanup_registry.get(1) is client

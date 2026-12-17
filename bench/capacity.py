@@ -14,61 +14,29 @@ import importlib
 import io
 import json
 import logging
+import math
 import os
 import re
+import shutil
 import sys
 import tempfile
 import time
 from collections import Counter
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
-
-import aiohttp
-import psutil
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-# Keep sessions and logs out of the checkout before Thunder imports them.
-_BENCH_STATE = Path(tempfile.mkdtemp(prefix="thunder_capacity_"))
-os.environ.setdefault("LOG_DIR", str(_BENCH_STATE / "logs"))
-os.environ.setdefault("SESSION_DIR", str(_BENCH_STATE / "sessions"))
-
-
-def _new_loop() -> asyncio.AbstractEventLoop:
-    for name in ("uvloop", "winloop"):
-        try:
-            backend = importlib.import_module(name)
-        except (ImportError, OSError, RuntimeError):
-            continue
-        return backend.new_event_loop()
-    return asyncio.new_event_loop()
-
-
-LOOP = _new_loop()
-asyncio.set_event_loop(LOOP)
-
-import pyrogram  # noqa: E402
-from aiohttp import web  # noqa: E402
-from pyrogram import (  # noqa: E402
-    client as pg_client,
-    raw,
-)
-from pyrogram.errors import FloodPremiumWait, FloodWait  # noqa: E402
-from pyrogram.session.session import Session  # noqa: E402
-
-from Thunder.bot import StreamBot, multi_clients, work_loads  # noqa: E402
-from Thunder.bot.clients import cleanup_clients, initialize_clients  # noqa: E402
-from Thunder.server import stream_routes as sr  # noqa: E402
-from Thunder.utils import preflight  # noqa: E402
-from Thunder.utils.custom_dl import CHUNK_SIZE, ByteStreamer  # noqa: E402
-from Thunder.utils.flood_wait import with_flood_retry  # noqa: E402
-
 _SECRET_ENV_KEYS = {
     "API_HASH", "BOT_TOKEN", "DATABASE_URL", "CONFIG_ENV_B64", "URL_SHORTENER_API_KEY",
 }
+
+type Outcome = tuple[int, int, float | None, float, str | None, str | None]
 
 
 def _secret_values() -> list[str]:
@@ -101,7 +69,6 @@ class Metrics:
     ra_waiters_peak: int = 0
     setup_waiters: int = 0
     setup_waiters_peak: int = 0
-    rss_baseline_mb: float = 0.0
     rss_peak_mb: float = 0.0
     status_counts: Counter[int] = field(default_factory=Counter)
 
@@ -114,44 +81,67 @@ class Metrics:
         self.ra_held_peak = self.ra_held
         self.ra_waiters_peak = 0
         self.setup_waiters_peak = 0
-        self.rss_baseline_mb = baseline_mb
         self.rss_peak_mb = baseline_mb
         self.status_counts = Counter()
 
 
 METRICS = Metrics()
-_ORIG_READ_AHEAD_ACQUIRE = pg_client.ReadAhead.acquire
-_ORIG_READ_AHEAD_RELEASE = pg_client.ReadAhead.release
-_ORIG_SESSION_INVOKE = Session.invoke
-_ORIG_STREAM_FILE = ByteStreamer.stream_file
 
 
-async def _tracked_read_ahead_acquire(self):
-    METRICS.ra_waiters += 1
-    METRICS.ra_waiters_peak = max(METRICS.ra_waiters_peak, METRICS.ra_waiters)
+@dataclass
+class _Instrumentation:
+    handler: logging.Handler
+    logger_names: tuple[str, ...]
+    read_ahead_acquire: Any
+    read_ahead_release: Any
+    session_invoke: Any
+    stream_file: Any
+    runtime: SimpleNamespace
+
+
+_ACTIVE: _Instrumentation | None = None
+
+
+def _active_instrumentation() -> _Instrumentation:
+    active = _ACTIVE
+    if active is None:
+        raise RuntimeError("benchmark instrumentation is not installed")
+    return active
+
+
+async def _tracked_read_ahead_acquire(self: Any) -> None:
+    active = _active_instrumentation()
+    waiting = self._budget.locked()
+    if waiting:
+        METRICS.ra_waiters += 1
+        METRICS.ra_waiters_peak = max(METRICS.ra_waiters_peak, METRICS.ra_waiters)
     try:
-        await _ORIG_READ_AHEAD_ACQUIRE(self)
+        await active.read_ahead_acquire(self)
     finally:
-        METRICS.ra_waiters -= 1
+        if waiting:
+            METRICS.ra_waiters -= 1
     METRICS.ra_held += 1
     METRICS.ra_held_peak = max(METRICS.ra_held_peak, METRICS.ra_held)
 
 
-def _tracked_read_ahead_release(self):
+def _tracked_read_ahead_release(self: Any) -> None:
+    active = _active_instrumentation()
     before = self._held
-    _ORIG_READ_AHEAD_RELEASE(self)
+    active.read_ahead_release(self)
     if before and self._held < before:
         METRICS.ra_held -= 1
 
 
-async def _tracked_session_invoke(self, query, *args, **kwargs):
-    if not isinstance(query, raw.functions.upload.GetFile):
-        return await _ORIG_SESSION_INVOKE(self, query, *args, **kwargs)
+async def _tracked_session_invoke(self: Any, query: Any, *args: Any, **kwargs: Any) -> Any:
+    active = _active_instrumentation()
+    rt = active.runtime
+    if not isinstance(query, rt.raw.functions.upload.GetFile):
+        return await active.session_invoke(self, query, *args, **kwargs)
     METRICS.rpc_active += 1
     METRICS.rpc_peak = max(METRICS.rpc_peak, METRICS.rpc_active)
     try:
-        return await _ORIG_SESSION_INVOKE(self, query, *args, **kwargs)
-    except (FloodWait, FloodPremiumWait) as exc:
+        return await active.session_invoke(self, query, *args, **kwargs)
+    except (rt.FloodWait, rt.FloodPremiumWait) as exc:
         METRICS.flood_errors += 1
         try:
             METRICS.flood_wait_seconds += float(getattr(exc, "value", 0) or 0)
@@ -167,7 +157,7 @@ class _TrackedStream:
 
     __slots__ = ("_inner", "_setup_open")
 
-    def __init__(self, inner):
+    def __init__(self, inner: Any):
         self._inner = inner
         self._setup_open = True
         METRICS.setup_waiters += 1
@@ -178,10 +168,10 @@ class _TrackedStream:
             self._setup_open = False
             METRICS.setup_waiters -= 1
 
-    def __aiter__(self):
+    def __aiter__(self) -> _TrackedStream:
         return self
 
-    async def __anext__(self):
+    async def __anext__(self) -> Any:
         try:
             chunk = await self._inner.__anext__()
         except BaseException:
@@ -197,9 +187,17 @@ class _TrackedStream:
             await aclose()
 
 
-def _tracked_stream_file(self, media_ref, offset=0, limit=0, budget=None,
-                         max_flood_wait=None, deadline=None):
-    return _TrackedStream(_ORIG_STREAM_FILE(
+def _tracked_stream_file(
+    self: Any,
+    media_ref: Any,
+    offset: int = 0,
+    limit: int = 0,
+    budget: Any = None,
+    max_flood_wait: Any = None,
+    deadline: Any = None,
+) -> _TrackedStream:
+    active = _active_instrumentation()
+    return _TrackedStream(active.stream_file(
         self, media_ref, offset=offset, limit=limit, budget=budget,
         max_flood_wait=max_flood_wait, deadline=deadline,
     ))
@@ -225,26 +223,137 @@ class _FloodLogHandler(logging.Handler):
                 pass
 
 
-def install_instrumentation() -> logging.Handler:
-    pg_client.ReadAhead.acquire = _tracked_read_ahead_acquire
-    pg_client.ReadAhead.release = _tracked_read_ahead_release
-    Session.invoke = _tracked_session_invoke
-    ByteStreamer.stream_file = _tracked_stream_file
+def install_instrumentation(rt: SimpleNamespace) -> _Instrumentation:
+    global _ACTIVE
     handler = _FloodLogHandler()
-    logging.getLogger(pg_client.Client.get_file.__module__).addHandler(handler)
-    return handler
+    logger_names = tuple(dict.fromkeys((
+        rt.pg_client.Client.get_file.__module__,
+        rt.Session.__module__,
+    )))
+    active = _Instrumentation(
+        handler=handler,
+        logger_names=logger_names,
+        read_ahead_acquire=rt.ReadAhead.acquire,
+        read_ahead_release=rt.ReadAhead.release,
+        session_invoke=rt.Session.invoke,
+        stream_file=rt.ByteStreamer.stream_file,
+        runtime=rt,
+    )
+    _ACTIVE = active
+    rt.ReadAhead.acquire = _tracked_read_ahead_acquire
+    rt.ReadAhead.release = _tracked_read_ahead_release
+    rt.Session.invoke = _tracked_session_invoke
+    rt.ByteStreamer.stream_file = _tracked_stream_file
+    for name in logger_names:
+        logging.getLogger(name).addHandler(handler)
+    return active
 
 
-def remove_instrumentation(handler: logging.Handler) -> None:
-    pg_client.ReadAhead.acquire = _ORIG_READ_AHEAD_ACQUIRE
-    pg_client.ReadAhead.release = _ORIG_READ_AHEAD_RELEASE
-    Session.invoke = _ORIG_SESSION_INVOKE
-    ByteStreamer.stream_file = _ORIG_STREAM_FILE
-    logging.getLogger(pg_client.Client.get_file.__module__).removeHandler(handler)
+def remove_instrumentation(rt: SimpleNamespace, active: _Instrumentation) -> None:
+    global _ACTIVE
+    rt.ReadAhead.acquire = active.read_ahead_acquire
+    rt.ReadAhead.release = active.read_ahead_release
+    rt.Session.invoke = active.session_invoke
+    rt.ByteStreamer.stream_file = active.stream_file
+    for name in active.logger_names:
+        logging.getLogger(name).removeHandler(active.handler)
+    if _ACTIVE is active:
+        _ACTIVE = None
 
 
-async def sample_memory(stop: asyncio.Event) -> None:
-    process = psutil.Process()
+def _load_runtime() -> SimpleNamespace:
+    from Thunder.utils.config_values import load_config_env
+
+    load_config_env()
+
+    import aiohttp
+    import psutil
+    import pyrogram
+    from aiohttp import web
+    from pyrogram import client as pg_client, raw
+    from pyrogram.errors import FloodPremiumWait, FloodWait
+    from pyrogram.session.session import Session
+
+    from Thunder.bot import StreamBot, multi_clients, work_loads
+    from Thunder.bot.clients import cleanup_clients, close_client_storage, initialize_clients
+    from Thunder.server import stream_routes as sr
+    from Thunder.utils import preflight
+    from Thunder.utils.canonical_files import drain_background_touch_tasks
+    from Thunder.utils.custom_dl import CHUNK_SIZE, ByteStreamer
+    from Thunder.utils.database import db
+    from Thunder.utils.flood_wait import with_flood_retry
+    from Thunder.utils.shortener import close_shortener
+    from Thunder.vars import Var
+
+    return SimpleNamespace(
+        aiohttp=aiohttp,
+        psutil=psutil,
+        pyrogram=pyrogram,
+        pg_client=pg_client,
+        web=web,
+        raw=raw,
+        FloodWait=FloodWait,
+        FloodPremiumWait=FloodPremiumWait,
+        Session=Session,
+        ReadAhead=pg_client.ReadAhead,
+        StreamBot=StreamBot,
+        multi_clients=multi_clients,
+        work_loads=work_loads,
+        cleanup_clients=cleanup_clients,
+        close_client_storage=close_client_storage,
+        initialize_clients=initialize_clients,
+        sr=sr,
+        preflight=preflight,
+        drain_background_touch_tasks=drain_background_touch_tasks,
+        CHUNK_SIZE=CHUNK_SIZE,
+        ByteStreamer=ByteStreamer,
+        db=db,
+        with_flood_retry=with_flood_retry,
+        close_shortener=close_shortener,
+        Var=Var,
+    )
+
+
+def _new_loop() -> asyncio.AbstractEventLoop:
+    for name in ("uvloop", "winloop"):
+        try:
+            backend = importlib.import_module(name)
+        except (ImportError, OSError, RuntimeError):
+            continue
+        return backend.new_event_loop()
+    return asyncio.new_event_loop()
+
+
+def _shutdown_loop(loop: asyncio.AbstractEventLoop) -> None:
+    try:
+        pending = [task for task in asyncio.all_tasks(loop) if not task.done()]
+        for task in pending:
+            task.cancel()
+        if pending:
+            loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+        loop.run_until_complete(loop.shutdown_asyncgens())
+        shutdown_executor = getattr(loop, "shutdown_default_executor", None)
+        if shutdown_executor is not None:
+            loop.run_until_complete(shutdown_executor())
+    finally:
+        loop.close()
+
+
+def _stop_logger(logger_mod: Any) -> None:
+    if logger_mod is None:
+        return
+    listener = getattr(logger_mod, "listener", None)
+    if listener is not None:
+        with contextlib.suppress(Exception):
+            listener.stop()
+    file_handler = getattr(logger_mod, "file_handler", None)
+    if file_handler is not None:
+        with contextlib.suppress(Exception):
+            file_handler.close()
+
+
+async def sample_memory(rt: SimpleNamespace, stop: asyncio.Event) -> None:
+    process = rt.psutil.Process()
     while not stop.is_set():
         rss = process.memory_info().rss / (1024 * 1024)
         METRICS.rss_peak_mb = max(METRICS.rss_peak_mb, rss)
@@ -254,15 +363,15 @@ async def sample_memory(stop: asyncio.Event) -> None:
             pass
 
 
-async def wait_for_slots_released(wait_limit: float = 5.0) -> dict[str, int]:
+async def wait_for_slots_released(rt: SimpleNamespace, wait_limit: float = 5.0) -> dict[str, int]:
     deadline = time.monotonic() + wait_limit
     while time.monotonic() < deadline:
-        if (sum(work_loads.values()) == 0 and METRICS.ra_held == 0
+        if (sum(rt.work_loads.values()) == 0 and METRICS.ra_held == 0
                 and METRICS.rpc_active == 0 and METRICS.setup_waiters == 0):
             break
         await asyncio.sleep(0.02)
     return {
-        "work": sum(work_loads.values()),
+        "work": sum(rt.work_loads.values()),
         "ra": METRICS.ra_held,
         "rpc": METRICS.rpc_active,
         "setup": METRICS.setup_waiters,
@@ -273,12 +382,56 @@ def percentile(values: list[float], pct: float) -> float | None:
     if not values:
         return None
     ordered = sorted(values)
-    rank = max(1, int(len(ordered) * pct / 100 + 0.999999999) - 1)
-    return ordered[min(rank, len(ordered) - 1)]
+    rank = max(1, math.ceil(len(ordered) * pct / 100))
+    return ordered[min(rank, len(ordered)) - 1]
 
 
-async def fetch_target(message_id: int) -> dict[str, Any]:
-    streamer = sr.get_streamer(0)
+def clamp_chunks(chunks: int, file_size: int, chunk_size: int) -> int:
+    total_chunks = max(1, (file_size + chunk_size - 1) // chunk_size)
+    return max(1, min(chunks, total_chunks))
+
+
+def warmup_stream_count(client_count: int, cap: int) -> int:
+    streams = max(1, client_count)
+    if cap > 0:
+        return min(streams, cap)
+    return streams
+
+
+def _aggregate_outcomes(outcomes: Sequence[Outcome]) -> dict[str, Any]:
+    statuses: Counter[int] = Counter()
+    errors: Counter[str] = Counter()
+    retry_after: dict[int, set[str]] = {}
+    ttfb: list[float] = []
+    total: list[float] = []
+    bytes_received = 0
+    ok = 0
+    for status, received, first_byte, elapsed, error, retry_after_value in outcomes:
+        statuses[status] += 1
+        bytes_received += received
+        if error:
+            errors[error] += 1
+        if retry_after_value:
+            retry_after.setdefault(status, set()).add(retry_after_value)
+        if status in (200, 206) and not error:
+            ok += 1
+            ttfb.append(first_byte if first_byte is not None else elapsed)
+            total.append(elapsed)
+    return {
+        "statuses": statuses,
+        "errors": errors,
+        "retry_after": {
+            str(status): sorted(values) for status, values in sorted(retry_after.items())
+        },
+        "ok": ok,
+        "bytes": bytes_received,
+        "ttfb": ttfb,
+        "total": total,
+    }
+
+
+async def fetch_target(rt: SimpleNamespace, message_id: int) -> dict[str, Any]:
+    streamer = rt.sr.get_streamer(0)
     message = await streamer.get_message(message_id)
     info = streamer.get_file_info_sync(message)
     unique_id = info.get("unique_id")
@@ -290,7 +443,12 @@ async def fetch_target(message_id: int) -> dict[str, Any]:
     }
 
 
-async def request_stream(session, url: str, byte_range: str, start_barrier: asyncio.Event):
+async def request_stream(
+    session: Any,
+    url: str,
+    byte_range: str,
+    start_barrier: asyncio.Event,
+) -> Outcome:
     await start_barrier.wait()
     started = time.monotonic()
     status = 0
@@ -314,34 +472,43 @@ async def request_stream(session, url: str, byte_range: str, start_barrier: asyn
         return status, received, first_byte_at, time.monotonic() - started, type(exc).__name__, None
 
 
-async def run_scenario(base_url: str, message_id: int, target: dict[str, Any],
-                       active_ids: list[int], streams: int,
-                       chunks: int) -> dict[str, Any]:
-    work_loads.clear()
+async def run_scenario(
+    rt: SimpleNamespace,
+    base_url: str,
+    message_id: int,
+    target: dict[str, Any],
+    active_ids: list[int],
+    streams: int,
+    chunks: int,
+) -> dict[str, Any]:
+    rt.work_loads.clear()
     for client_id in active_ids:
-        work_loads[client_id] = 0
-    sr._last_selected_client_id = None
+        rt.work_loads[client_id] = 0
+    rt.sr.reset_selection_state()
 
-    total_chunks = max(1, (target["file_size"] + CHUNK_SIZE - 1) // CHUNK_SIZE)
-    chunks = max(1, min(chunks, total_chunks))
-    max_start = max(0, total_chunks - chunks)
+    chunk_size = rt.CHUNK_SIZE
+    file_size = target["file_size"]
+    clamped_chunks = clamp_chunks(chunks, file_size, chunk_size)
+    total_chunks = max(1, (file_size + chunk_size - 1) // chunk_size)
+    max_start = max(0, total_chunks - clamped_chunks)
     url = f"{base_url}/{target['secure_hash']}{message_id}/bench"
 
-    process = psutil.Process()
+    process = rt.psutil.Process()
     baseline_mb = process.memory_info().rss / (1024 * 1024)
     METRICS.reset_run(baseline_mb)
     stop_sampler = asyncio.Event()
-    sampler = asyncio.create_task(sample_memory(stop_sampler), name="bench_memory_sampler")
+    sampler = asyncio.create_task(
+        sample_memory(rt, stop_sampler), name="bench_memory_sampler")
     barrier = asyncio.Event()
-    connector = aiohttp.TCPConnector(limit=0)
-    timeout = aiohttp.ClientTimeout(total=60, sock_read=30)
+    connector = rt.aiohttp.TCPConnector(limit=0)
+    timeout = rt.aiohttp.ClientTimeout(total=60, sock_read=30)
+    tasks: list[asyncio.Task[Outcome]] = []
     try:
-        async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
-            tasks = []
+        async with rt.aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
             for index in range(streams):
-                start_chunk = (index * chunks) % (max_start + 1) if max_start else 0
-                start = start_chunk * CHUNK_SIZE
-                end = min(target["file_size"] - 1, start + chunks * CHUNK_SIZE - 1)
+                start_chunk = (index * clamped_chunks) % (max_start + 1) if max_start else 0
+                start = start_chunk * chunk_size
+                end = min(file_size - 1, start + clamped_chunks * chunk_size - 1)
                 byte_range = f"bytes={start}-{end}"
                 tasks.append(asyncio.create_task(
                     request_stream(session, url, byte_range, barrier),
@@ -350,39 +517,31 @@ async def run_scenario(base_url: str, message_id: int, target: dict[str, Any],
             barrier.set()
             outcomes = await asyncio.gather(*tasks)
     finally:
+        barrier.set()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
         stop_sampler.set()
-        await sampler
+        await asyncio.gather(sampler, return_exceptions=True)
 
-    ttfb: list[float] = []
-    total: list[float] = []
-    statuses: Counter[int] = Counter()
-    errors: Counter[str] = Counter()
-    retry_after: dict[int, set[str]] = {}
-    bytes_received = 0
-    for status, received, first_byte, elapsed, error, retry_after_value in outcomes:
-        statuses[status] += 1
-        bytes_received += received
-        if error:
-            errors[error] += 1
-        if retry_after_value:
-            retry_after.setdefault(status, set()).add(retry_after_value)
-        if status in (200, 206):
-            ttfb.append(first_byte if first_byte is not None else elapsed)
-            total.append(elapsed)
+    summary = _aggregate_outcomes(outcomes)
+    statuses: Counter[int] = summary["statuses"]
     METRICS.status_counts.update(statuses)
-    leftovers = await wait_for_slots_released()
+    leftovers = await wait_for_slots_released(rt)
     if any(leftovers.values()):
         print(f"warning: slots not released after scenario: {leftovers}", file=sys.stderr)
 
     result: dict[str, Any] = {
         "clients": len(active_ids),
         "streams": streams,
-        "chunks_per_stream": chunks,
+        "chunks_per_stream": clamped_chunks,
         "statuses": dict(sorted(statuses.items())),
-        "retry_after": {str(status): sorted(values) for status, values in sorted(retry_after.items())},
-        "errors": dict(errors),
-        "ok": sum(1 for status in statuses.elements() if status in (200, 206)),
-        "bytes": bytes_received,
+        "retry_after": summary["retry_after"],
+        "errors": dict(summary["errors"]),
+        "ok": summary["ok"],
+        "bytes": summary["bytes"],
         "rss_baseline_mb": round(baseline_mb, 1),
         "rss_peak_mb": round(METRICS.rss_peak_mb, 1),
         "rss_delta_mb": round(max(0.0, METRICS.rss_peak_mb - baseline_mb), 1),
@@ -390,12 +549,12 @@ async def run_scenario(base_url: str, message_id: int, target: dict[str, Any],
         "read_ahead_held_peak": METRICS.ra_held_peak,
         "read_ahead_waiters_peak": METRICS.ra_waiters_peak,
         "setup_queue_peak": METRICS.setup_waiters_peak,
-        "ttfb_p50_s": percentile(ttfb, 50),
-        "ttfb_p95_s": percentile(ttfb, 95),
-        "ttfb_p99_s": percentile(ttfb, 99),
-        "total_p50_s": percentile(total, 50),
-        "total_p95_s": percentile(total, 95),
-        "total_p99_s": percentile(total, 99),
+        "ttfb_p50_s": percentile(summary["ttfb"], 50),
+        "ttfb_p95_s": percentile(summary["ttfb"], 95),
+        "ttfb_p99_s": percentile(summary["ttfb"], 99),
+        "total_p50_s": percentile(summary["total"], 50),
+        "total_p95_s": percentile(summary["total"], 95),
+        "total_p99_s": percentile(summary["total"], 99),
         "flood_errors": METRICS.flood_errors,
         "flood_wait_seconds": round(METRICS.flood_wait_seconds, 1),
         "flood_log_waits": METRICS.flood_log_waits,
@@ -455,14 +614,37 @@ def parse_pairs(pairs_text: str) -> list[tuple[int, int]]:
     return pairs
 
 
-async def amain(args: argparse.Namespace) -> int:
-    handler = install_instrumentation()
+async def _cleanup_benchmark(
+    rt: SimpleNamespace,
+    runner: Any,
+    active: _Instrumentation,
+) -> None:
+    async def step(action: Callable[[], Awaitable[Any]]) -> None:
+        try:
+            await action()
+        except Exception:
+            pass
+
+    if runner is not None:
+        await step(runner.cleanup)
+    await step(rt.cleanup_clients)
+    if getattr(rt.StreamBot, "is_initialized", False) or getattr(rt.StreamBot, "is_connected", False):
+        await step(lambda: rt.with_flood_retry(lambda: rt.StreamBot.stop()))
+    await step(lambda: rt.close_client_storage(rt.StreamBot))
+    await step(rt.drain_background_touch_tasks)
+    await step(rt.db.close)
+    await step(rt.close_shortener)
+    remove_instrumentation(rt, active)
+
+
+async def amain(rt: SimpleNamespace, args: argparse.Namespace) -> int:
+    active = install_instrumentation(rt)
     started_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     metadata: dict[str, Any] = {
         "started_at": started_at,
         "python": sys.version.split()[0],
-        "wzgram": getattr(pyrogram, "__version__", "unknown"),
-        "aiohttp": aiohttp.__version__,
+        "wzgram": getattr(rt.pyrogram, "__version__", "unknown"),
+        "aiohttp": rt.aiohttp.__version__,
         "message_id": args.message_id,
         "chunks_per_stream": args.chunks,
     }
@@ -471,31 +653,33 @@ async def amain(args: argparse.Namespace) -> int:
     try:
         startup_stdout = io.StringIO()
         with contextlib.redirect_stdout(startup_stdout):
-            await with_flood_retry(lambda: StreamBot.start())
-            report = preflight.Report()
-            await initialize_clients(report)
-        print(f"started clients: {len(multi_clients)} "
+            await rt.with_flood_retry(lambda: rt.StreamBot.start())
+            report = rt.preflight.Report()
+            await rt.initialize_clients(report)
+        print(f"started clients: {len(rt.multi_clients)} "
               f"(failures={len(report.failures)}, warnings={len(report.warnings)})")
         if report.failures:
             for _status, text in report.failures:
                 print(f"startup failure: {safe_text(text.splitlines()[0])}")
-        available_ids = sorted(multi_clients)
+        available_ids = sorted(rt.multi_clients)
         metadata["clients_available"] = len(available_ids)
-        if not available_ids or 0 not in multi_clients:
+        if not available_ids or 0 not in rt.multi_clients:
             print("no usable clients", file=sys.stderr)
             return 1
 
-        target = await fetch_target(args.message_id)
+        target = await fetch_target(rt, args.message_id)
         metadata["file_size"] = target["file_size"]
         if not target["secure_hash"] or target["file_size"] <= 0:
             print("message has no streamable media", file=sys.stderr)
             return 1
+        metadata["chunks_per_stream"] = clamp_chunks(
+            args.chunks, target["file_size"], rt.CHUNK_SIZE)
 
-        app = web.Application()
-        app.add_routes(sr.routes)
-        runner = web.AppRunner(app, handler_cancellation=True, shutdown_timeout=5)
+        app = rt.web.Application()
+        app.add_routes(rt.sr.routes)
+        runner = rt.web.AppRunner(app, handler_cancellation=True, shutdown_timeout=5)
         await runner.setup()
-        site = web.TCPSite(runner, "127.0.0.1", 0)
+        site = rt.web.TCPSite(runner, "127.0.0.1", 0)
         await site.start()
         base_url = f"http://127.0.0.1:{site.port}"
 
@@ -508,8 +692,10 @@ async def amain(args: argparse.Namespace) -> int:
 
         if args.warmup:
             warm_ids = available_ids[:max(1, min(len(available_ids), args.warmup_clients))]
-            await run_scenario(base_url, args.message_id, target, warm_ids,
-                               len(warm_ids), args.chunks)
+            warm_streams = warmup_stream_count(
+                len(warm_ids), rt.Var.MAX_CONCURRENT_STREAMS_TOTAL)
+            await run_scenario(rt, base_url, args.message_id, target, warm_ids,
+                               warm_streams, args.chunks)
             print(f"warmup: {len(warm_ids)} client(s), statuses {format_statuses(dict(METRICS.status_counts))}")
 
         for client_count, streams in pairs:
@@ -517,7 +703,7 @@ async def amain(args: argparse.Namespace) -> int:
                 print(f"skip {client_count} clients: only {len(available_ids)} available")
                 continue
             active_ids = available_ids[:client_count]
-            row = await run_scenario(base_url, args.message_id, target, active_ids,
+            row = await run_scenario(rt, base_url, args.message_id, target, active_ids,
                                      streams, args.chunks)
             results.append(row)
             print(f"done clients={client_count} streams={streams} "
@@ -535,16 +721,7 @@ async def amain(args: argparse.Namespace) -> int:
         print(f"benchmark failed: {type(exc).__name__}: {safe_text(str(exc))}", file=sys.stderr)
         return 1
     finally:
-        if runner is not None:
-            with contextlib.suppress(Exception):
-                await runner.cleanup()
-        cleanup_stdout = io.StringIO()
-        with contextlib.redirect_stdout(cleanup_stdout), contextlib.suppress(Exception):
-            await cleanup_clients()
-        if getattr(StreamBot, "is_initialized", False) or getattr(StreamBot, "is_connected", False):
-            with contextlib.suppress(Exception):
-                await with_flood_retry(lambda: StreamBot.stop())
-        remove_instrumentation(handler)
+        await _cleanup_benchmark(rt, runner, active)
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -566,9 +743,35 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-if __name__ == "__main__":
-    arguments = parse_args()
-    if arguments.message_id <= 0:
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    if args.message_id <= 0:
         print("pass --message-id or set BENCH_MESSAGE_ID", file=sys.stderr)
-        raise SystemExit(2)
-    raise SystemExit(LOOP.run_until_complete(amain(arguments)))
+        return 2
+    saved_env = os.environ.copy()
+    state = Path(tempfile.mkdtemp(prefix="thunder_capacity_"))
+    os.environ["LOG_DIR"] = str(state / "logs")
+    os.environ["SESSION_DIR"] = str(state / "sessions")
+    loop: asyncio.AbstractEventLoop | None = None
+    try:
+        loop = _new_loop()
+        asyncio.set_event_loop(loop)
+        rt = _load_runtime()
+        return loop.run_until_complete(amain(rt, args))
+    except Exception as exc:
+        print(f"benchmark failed: {type(exc).__name__}: {safe_text(str(exc))}", file=sys.stderr)
+        return 1
+    finally:
+        if loop is not None:
+            try:
+                _shutdown_loop(loop)
+            finally:
+                asyncio.set_event_loop(None)
+        _stop_logger(sys.modules.get("Thunder.utils.logger"))
+        os.environ.clear()
+        os.environ.update(saved_env)
+        shutil.rmtree(state, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
