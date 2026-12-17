@@ -50,6 +50,16 @@ def apply_auto_read_ahead() -> None:
     cleaned = raw.strip() if raw is not None else ""
     if cleaned and cleaned.lower() != "auto" and cleaned != _auto_read_ahead:
         _auto_read_ahead = None
+        if not re.fullmatch(r"[0-9]+", cleaned) or int(cleaned) <= 0:
+            from Thunder.utils import config_values
+
+            problem = (
+                f"WZGRAM_MAX_READ_AHEAD must be a positive whole number, not {cleaned!r}")
+            if problem not in config_values.PROBLEMS:
+                config_values.PROBLEMS.append(problem)
+            value = str(auto_read_ahead())
+            _auto_read_ahead = value
+            os.environ["WZGRAM_MAX_READ_AHEAD"] = value
         return
     value = str(auto_read_ahead())
     _auto_read_ahead = value

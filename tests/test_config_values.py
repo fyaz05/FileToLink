@@ -171,6 +171,13 @@ def test_stream_cap_auto_rejects_negative_values():
     assert "at least 0" in text
 
 
+@pytest.mark.parametrize("value", ["0", "-1", "abc"])
+def test_read_ahead_rejects_invalid_values(value):
+    text = problems({"WZGRAM_MAX_READ_AHEAD": value})
+    assert "WZGRAM_MAX_READ_AHEAD" in text
+    assert "positive" in text
+
+
 def test_configured_token_count_deduplicates_and_skips_invalid(monkeypatch):
     from Thunder.utils import tuning
 

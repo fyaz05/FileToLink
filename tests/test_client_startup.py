@@ -1,6 +1,7 @@
 """Rejected secondary tokens fail startup; transient failures only warn."""
 import asyncio
 import os
+from typing import cast
 
 import pytest
 from pyrogram.enums import ChatMemberStatus
@@ -962,13 +963,23 @@ async def test_cancel_and_join_survives_repeat_cancellation_and_retrieves_errors
     await asyncio.wait_for(joiner, 1)
     assert task.cancelled()
 
-    async def failing():
-        raise RuntimeError("boom")
+    class DoneTask:
+        def __init__(self):
+            self.exception_calls = 0
 
-    done = asyncio.create_task(failing())
-    await asyncio.sleep(0)
-    await clients_module._cancel_and_join([done])
-    assert isinstance(done.exception(), RuntimeError)
+        def done(self):
+            return True
+
+        def cancelled(self):
+            return False
+
+        def exception(self):
+            self.exception_calls += 1
+            return RuntimeError("boom")
+
+    done = DoneTask()
+    await clients_module._cancel_and_join([cast("asyncio.Task", done)])
+    assert done.exception_calls == 1
 
 
 @pytest.mark.parametrize(

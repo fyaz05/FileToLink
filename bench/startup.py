@@ -154,7 +154,7 @@ def print_markdown(trials: int, seed: int,
                   f"{row['peak_verifications']} |")
 
 
-def parse_args() -> argparse.Namespace:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tokens", default="7,16",
                         help="comma-separated secondary token counts")
@@ -163,15 +163,24 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--trials", type=int, default=200)
     parser.add_argument("--seed", type=int, default=20261216)
     parser.add_argument("--json", action="store_true")
-    return parser.parse_args()
+    args = parser.parse_args(argv)
+    try:
+        token_counts = [int(value) for value in args.tokens.split(",") if value.strip()]
+    except ValueError:
+        parser.error("--tokens must be comma-separated positive whole numbers")
+    if not token_counts or any(value <= 0 for value in token_counts):
+        parser.error("--tokens must be comma-separated positive whole numbers")
+    if args.trials <= 0:
+        parser.error("--trials must be a positive whole number")
+    args.token_counts = token_counts
+    return args
 
 
 def main() -> None:
     args = parse_args()
     limits = [int(value) for value in args.limits.split(",") if value.strip()]
-    token_counts = [int(value) for value in args.tokens.split(",") if value.strip()]
     by_tokens = [(tokens, run_tokens(tokens, limits, args.trials, args.seed))
-                 for tokens in token_counts]
+                 for tokens in args.token_counts]
     if args.json:
         print(json.dumps({"trials": args.trials, "seed": args.seed,
                           "by_tokens": {str(t): rows for t, rows in by_tokens}},

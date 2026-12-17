@@ -48,6 +48,25 @@ def test_bench_script_help_runs_without_config(tmp_path, script):
     assert list((tmp_path / "tmp").iterdir()) == []
 
 
+@pytest.mark.parametrize("args", [["--tokens", "0"], ["--tokens", "-1"], ["--trials", "0"]])
+def test_startup_cli_rejects_nonpositive_counts(tmp_path, args):
+    result = subprocess.run(
+        [sys.executable, str(REPO / "bench/startup.py"), *args],
+        cwd=tmp_path, capture_output=True, text=True, timeout=120,
+    )
+    assert result.returncode == 2
+    assert "positive" in result.stderr
+
+
+def test_startup_cli_allows_unbounded_limit(tmp_path):
+    result = subprocess.run(
+        [sys.executable, str(REPO / "bench/startup.py"),
+         "--tokens", "1", "--limits", "0", "--trials", "2"],
+        cwd=tmp_path, capture_output=True, text=True, timeout=120,
+    )
+    assert result.returncode == 0, result.stderr[-800:]
+
+
 def test_capacity_rejects_missing_message_id_before_runtime_setup(tmp_path):
     env = _clear_config_env(tmp_path)
     result = subprocess.run(

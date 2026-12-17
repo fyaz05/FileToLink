@@ -171,7 +171,7 @@ base64-encoded `config.env` via `CONFIG_ENV_B64` (direct env vars still win).
 
 ### Streaming Dependency Settings
 
-Read by wzgram from the environment; restart after changes.
+Read by wzgram from the environment; use positive integers; restart after changes.
 
 | Variable | Default | Effect |
 | :--- | :--- | :--- |

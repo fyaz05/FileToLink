@@ -275,12 +275,16 @@ def _load_runtime() -> SimpleNamespace:
     from Thunder.bot import StreamBot, multi_clients, work_loads
     from Thunder.bot.clients import cleanup_clients, close_client_storage, initialize_clients
     from Thunder.server import stream_routes as sr
-    from Thunder.utils import preflight
+    from Thunder.utils import logger as thunder_logger, preflight
     from Thunder.utils.canonical_files import drain_background_touch_tasks
     from Thunder.utils.custom_dl import CHUNK_SIZE, ByteStreamer
     from Thunder.utils.database import db
     from Thunder.utils.flood_wait import with_flood_retry
     from Thunder.utils.shortener import close_shortener
+
+    console_handler = getattr(thunder_logger, "console_handler", None)
+    if console_handler is not None and hasattr(console_handler, "setStream"):
+        console_handler.setStream(sys.stderr)
     from Thunder.vars import Var
 
     return SimpleNamespace(
@@ -655,10 +659,11 @@ async def amain(rt: SimpleNamespace, args: argparse.Namespace) -> int:
             report = rt.preflight.Report()
             await rt.initialize_clients(report)
         print(f"started clients: {len(rt.multi_clients)} "
-              f"(failures={len(report.failures)}, warnings={len(report.warnings)})")
+              f"(failures={len(report.failures)}, warnings={len(report.warnings)})",
+              file=sys.stderr)
         if report.failures:
             for _status, text in report.failures:
-                print(f"startup failure: {safe_text(text.splitlines()[0])}")
+                print(f"startup failure: {safe_text(text.splitlines()[0])}", file=sys.stderr)
         available_ids = sorted(rt.multi_clients)
         metadata["clients_available"] = len(available_ids)
         if not available_ids or 0 not in rt.multi_clients:
@@ -694,11 +699,13 @@ async def amain(rt: SimpleNamespace, args: argparse.Namespace) -> int:
                 len(warm_ids), rt.Var.MAX_CONCURRENT_STREAMS_TOTAL)
             await run_scenario(rt, base_url, args.message_id, target, warm_ids,
                                warm_streams, args.chunks)
-            print(f"warmup: {len(warm_ids)} client(s), statuses {format_statuses(dict(METRICS.status_counts))}")
+            print(f"warmup: {len(warm_ids)} client(s), statuses {format_statuses(dict(METRICS.status_counts))}",
+                  file=sys.stderr)
 
         for client_count, streams in pairs:
             if client_count > len(available_ids):
-                print(f"skip {client_count} clients: only {len(available_ids)} available")
+                print(f"skip {client_count} clients: only {len(available_ids)} available",
+                      file=sys.stderr)
                 continue
             active_ids = available_ids[:client_count]
             row = await run_scenario(rt, base_url, args.message_id, target, active_ids,
@@ -706,7 +713,8 @@ async def amain(rt: SimpleNamespace, args: argparse.Namespace) -> int:
             results.append(row)
             print(f"done clients={client_count} streams={streams} "
                   f"statuses={format_statuses(row['statuses'])} "
-                  f"ttfb_p95={format_seconds(row['ttfb_p95_s'])}s", flush=True)
+                  f"ttfb_p95={format_seconds(row['ttfb_p95_s'])}s",
+                  file=sys.stderr, flush=True)
 
         metadata["results"] = results
         if args.json:
