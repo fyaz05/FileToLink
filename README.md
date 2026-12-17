@@ -141,6 +141,8 @@ base64-encoded `config.env` via `CONFIG_ENV_B64` (direct env vars still win).
 | `SLEEP_THRESHOLD` | Flood-wait threshold in seconds | `600` |
 | `OPERATION_SETUP_DEADLINE` | Wall-clock limit for peer resolution, metadata fetch and the first media chunk | `360` |
 | `STREAM_IDLE_TIMEOUT` | Abort a stream after this many seconds without progress; also caps a flood sleep, not the total download | `60` |
+| `MAX_CONCURRENT_STREAMS_TOTAL` | Process-wide active stream cap; `auto` scales to token count (min `16`), numeric overrides, `0` disables; overflow returns `429 + Retry-After` | `auto` (`16` min) |
+| `MAX_CONCURRENT_CLIENT_STARTUPS` | Concurrent secondary client starts at boot; `0` disables the bound | `4` |
 | `WORKERS` | Async workers | `8` |
 | `NAME` | Bot name; also the MongoDB database name (unsafe chars become `_`) | `ThunderF2L` |
 | `BIND_ADDRESS` | Bind address | `0.0.0.0` |
@@ -166,6 +168,24 @@ base64-encoded `config.env` via `CONFIG_ENV_B64` (direct env vars still win).
 | `CONFIG_ENV_B64` | Base64-encoded `config.env` payload (direct env vars win) | *(empty)* |
 
 </details>
+
+### Streaming Dependency Settings
+
+Read by wzgram from the environment; use positive integers; restart after changes.
+
+| Variable | Default | Effect |
+| :--- | :--- | :--- |
+| `WZGRAM_DL_POOL_BOT` | `5` | Media sessions per active transfer per DC (capped at `16`). |
+| `WZGRAM_DL_WORKERS_BOT` | `3` | Chunk workers per pooled media session. |
+| `WZGRAM_DL_RATE_BOT` | `16` | Initial `GetFile` requests/s per transfer; adapts up to `max(rate, 150)`. CDN uses a fixed bucket. |
+| `WZGRAM_DL_BURST_BOT` | `8` | Burst size for the rate buckets. |
+| `WZGRAM_MAX_READ_AHEAD` | `auto` (`max(64, 16 × tokens)`) | 1 MiB read-ahead chunks shared by the event loop; auto scales with token count before wzgram import. |
+
+`save_file` shares the read-ahead budget (1 slot per 512 KiB) and uses upload rates `32`/`32`/`300` for bot/user/premium.
+
+Thunder uses `max_concurrent_transmissions=1000` and leaves wzgram `rate_limits` unset. Admission allows 8 streams per client (`503 + Retry-After`) and up to `MAX_CONCURRENT_STREAMS_TOTAL` process-wide (`429 + Retry-After`, `0` disables). With the 16-stream minimum cap, global `429` needs at least 3 active clients.
+
+**Tuning:** defaults scale with configured token count `N` (primary plus valid `MULTI_TOKEN` values): stream cap `max(16, N)`, read-ahead `max(64, 16 × N)`. Set `auto` or leave unset for this; set a number to override. Each token sustains about `15 MiB/s`; size tokens to the link (`≈ link MiB/s / 15`). Short 4-chunk requests use ~3 read-ahead slots; long streams use ~15, so auto fits one long stream per token (`80`/`160`/`240`/`400`/`768` for 5/10/15/25/48 tokens).
 
 ## Usage and Commands
 

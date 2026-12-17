@@ -3,6 +3,7 @@ import pytest
 from aiohttp import web
 
 from Thunder.bot import work_loads
+from Thunder.server import stream_routes as sr
 from Thunder.server.exceptions import InvalidHash
 from Thunder.server.stream_routes import (
     MAX_CONCURRENT_PER_CLIENT,
@@ -13,6 +14,7 @@ from Thunder.server.stream_routes import (
     select_optimal_client,
     validate_public_hash,
 )
+from Thunder.vars import Var
 
 
 class TestParseMediaRequest:
@@ -163,6 +165,10 @@ class TestContentDisposition:
 
 
 class TestSelectOptimalClient:
+    @pytest.fixture(autouse=True)
+    def reset_cursor(self):
+        sr.reset_selection_state()
+
     def test_picks_least_loaded(self, monkeypatch):
         work_loads.clear()
         work_loads[0] = 5
@@ -171,6 +177,93 @@ class TestSelectOptimalClient:
             "Thunder.server.stream_routes.get_streamer", lambda cid: object())
         client_id, _ = select_optimal_client()
         assert client_id == 1
+
+    def test_rotates_tied_clients(self, monkeypatch):
+        work_loads.clear()
+        work_loads[0] = 0
+        work_loads[1] = 0
+        work_loads[2] = 0
+        monkeypatch.setattr(sr, "get_streamer", lambda cid: object())
+        picks = [select_optimal_client()[0] for _ in range(6)]
+        assert picks == [0, 1, 2, 0, 1, 2]
+        assert sr._selection_sequence == 6
+        assert sr._client_last_used == {0: 4, 1: 5, 2: 6}
+
+    def test_single_client_is_reselected(self, monkeypatch):
+        work_loads.clear()
+        work_loads[5] = 0
+        monkeypatch.setattr(sr, "get_streamer", lambda cid: object())
+        assert [select_optimal_client()[0] for _ in range(3)] == [5, 5, 5]
+        assert sr._client_last_used == {5: 3}
+
+    def test_staggered_ties_rotate_fairly(self, monkeypatch):
+        work_loads.clear()
+        work_loads.update({0: 0, 1: 1, 2: 1})
+        monkeypatch.setattr(sr, "get_streamer", lambda cid: object())
+        loads_sequence = (
+            {0: 0, 1: 1, 2: 1},
+            {0: 1, 1: 0, 2: 0},
+            {0: 0, 1: 1, 2: 1},
+            {0: 1, 1: 0, 2: 0},
+        )
+        picks = []
+        for loads in loads_sequence:
+            work_loads.clear()
+            work_loads.update(loads)
+            picks.append(select_optimal_client()[0])
+        assert picks == [0, 1, 0, 2]
+
+    def test_reset_selection_state_restarts_tie_break(self, monkeypatch):
+        work_loads.clear()
+        work_loads[0] = 0
+        work_loads[1] = 0
+        monkeypatch.setattr(sr, "get_streamer", lambda cid: object())
+        assert select_optimal_client()[0] == 0
+        assert select_optimal_client()[0] == 1
+        sr.reset_selection_state()
+        assert sr._client_last_used == {}
+        assert sr._selection_sequence == 0
+        assert select_optimal_client()[0] == 0
+
+    def test_lower_load_beats_rotation(self, monkeypatch):
+        work_loads.clear()
+        work_loads[0] = 2
+        work_loads[1] = 2
+        work_loads[2] = 1
+        monkeypatch.setattr(sr, "get_streamer", lambda cid: object())
+        assert select_optimal_client()[0] == 2
+        work_loads[2] = 3
+        assert select_optimal_client()[0] == 0
+        assert select_optimal_client()[0] == 1
+
+    def test_cursor_falls_back_when_client_is_removed(self, monkeypatch):
+        work_loads.clear()
+        work_loads[0] = 0
+        work_loads[1] = 0
+        monkeypatch.setattr(sr, "get_streamer", lambda cid: object())
+        assert select_optimal_client()[0] == 0
+        work_loads.pop(0)
+        work_loads[2] = 0
+        assert select_optimal_client()[0] == 1
+        assert select_optimal_client()[0] == 2
+
+    def test_selection_never_changes_primary_load_or_rejected_state(self, monkeypatch):
+        work_loads.clear()
+        work_loads[0] = 3
+        work_loads[1] = 3
+        monkeypatch.setattr(sr, "get_streamer", lambda cid: object())
+        assert select_optimal_client()[0] == 0
+        assert work_loads[0] == 3
+        assert select_optimal_client()[0] == 1
+        assert work_loads[0] == 3
+
+        work_loads[0] = MAX_CONCURRENT_PER_CLIENT
+        work_loads[1] = MAX_CONCURRENT_PER_CLIENT
+        with pytest.raises(web.HTTPServiceUnavailable):
+            select_optimal_client()
+        assert work_loads[0] == MAX_CONCURRENT_PER_CLIENT
+        assert sr._client_last_used == {0: 1, 1: 2}
+        assert sr._selection_sequence == 2
 
     def test_raises_when_all_clients_saturated(self):
         work_loads.clear()
@@ -185,3 +278,80 @@ class TestSelectOptimalClient:
         with pytest.raises(web.HTTPServiceUnavailable) as exc:
             select_optimal_client()
         assert exc.value.status == 503
+
+    def test_global_cap_returns_429_without_changing_state(self, monkeypatch):
+        monkeypatch.setattr(Var, "MAX_CONCURRENT_STREAMS_TOTAL", 3)
+        work_loads.clear()
+        work_loads[0] = 1
+        work_loads[1] = 2
+        monkeypatch.setattr(sr, "get_streamer", lambda _cid: pytest.fail("must not select a client"))
+        with pytest.raises(web.HTTPTooManyRequests) as exc:
+            select_optimal_client()
+        assert exc.value.status == 429
+        assert exc.value.headers["Retry-After"] == str(sr.OVERLOAD_RETRY_AFTER_SECONDS)
+        assert exc.value.headers["Access-Control-Allow-Origin"] == "*"
+        assert "Retry-After" in exc.value.headers["Access-Control-Expose-Headers"]
+        assert "3" in (exc.value.text or "")
+        assert work_loads == {0: 1, 1: 2}
+        assert sr._client_last_used == {}
+        assert sr._selection_sequence == 0
+
+    def test_global_cap_allows_streams_below_the_limit(self, monkeypatch):
+        monkeypatch.setattr(Var, "MAX_CONCURRENT_STREAMS_TOTAL", 3)
+        work_loads.clear()
+        work_loads[0] = 1
+        work_loads[1] = 1
+        monkeypatch.setattr(sr, "get_streamer", lambda cid: cid)
+        client_id, streamer = select_optimal_client()
+        assert client_id == 0
+        assert streamer == 0
+        assert sum(work_loads.values()) == 2
+
+    def test_global_cap_zero_disables_the_limit(self, monkeypatch):
+        monkeypatch.setattr(Var, "MAX_CONCURRENT_STREAMS_TOTAL", 0)
+        work_loads.clear()
+        work_loads[0] = MAX_CONCURRENT_PER_CLIENT
+        work_loads[1] = MAX_CONCURRENT_PER_CLIENT
+        work_loads[2] = 1
+        work_loads[3] = 1
+        monkeypatch.setattr(sr, "get_streamer", lambda cid: cid)
+        client_id, _streamer = select_optimal_client()
+        assert client_id == 2
+        assert work_loads[2] == 1
+
+    def test_per_client_saturation_takes_precedence_over_global_cap(self, monkeypatch):
+        monkeypatch.setattr(Var, "MAX_CONCURRENT_STREAMS_TOTAL", 1)
+        work_loads.clear()
+        work_loads[0] = MAX_CONCURRENT_PER_CLIENT
+        with pytest.raises(web.HTTPServiceUnavailable) as exc:
+            select_optimal_client()
+        assert not isinstance(exc.value, web.HTTPTooManyRequests)
+        assert exc.value.status == 503
+        assert exc.value.headers["Retry-After"] == str(sr.OVERLOAD_RETRY_AFTER_SECONDS)
+        assert work_loads == {0: MAX_CONCURRENT_PER_CLIENT}
+        assert sr._client_last_used == {}
+        assert sr._selection_sequence == 0
+
+
+class TestGetStreamer:
+    def test_reuses_streamer_for_unchanged_client(self):
+        from Thunder.bot import multi_clients
+
+        client = object()
+        multi_clients[1] = client
+        streamer = sr.get_streamer(1)
+        assert streamer.client is client
+        assert sr.get_streamer(1) is streamer
+
+    def test_rebuilds_streamer_when_client_is_replaced(self):
+        from Thunder.bot import multi_clients
+
+        first = object()
+        second = object()
+        multi_clients[1] = first
+        streamer = sr.get_streamer(1)
+        multi_clients[1] = second
+        replacement = sr.get_streamer(1)
+        assert replacement is not streamer
+        assert replacement.client is second
+        assert sr.streamers[1] is replacement

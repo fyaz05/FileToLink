@@ -62,14 +62,25 @@ CORS_HEADERS = {
 }
 
 streamers = {}
+_client_last_used: dict[int, int] = {}
+_selection_sequence = 0
 
 HEADERS_SENT_KEY = web.RequestKey("thunder_media_headers_sent", bool)
 
 
+def reset_selection_state() -> None:
+    global _selection_sequence
+    _client_last_used.clear()
+    _selection_sequence = 0
+
+
 def get_streamer(client_id: int) -> ByteStreamer:
-    if client_id not in streamers:
-        streamers[client_id] = ByteStreamer(multi_clients[client_id])
-    return streamers[client_id]
+    client = multi_clients[client_id]
+    streamer = streamers.get(client_id)
+    if streamer is None or streamer.client is not client:
+        streamer = ByteStreamer(client)
+        streamers[client_id] = streamer
+    return streamer
 
 
 def parse_media_request(path: str) -> tuple[int, str]:
@@ -96,14 +107,22 @@ def validate_public_hash(public_hash: str) -> str:
     return secure_hash
 
 
+def _overload_headers(retry_after: int | float = OVERLOAD_RETRY_AFTER_SECONDS) -> dict[str, str]:
+    return {**CORS_HEADERS, "Retry-After": str(max(1, round(retry_after)))}
+
+
 def _unavailable(
     text: str,
     retry_after: int | float = OVERLOAD_RETRY_AFTER_SECONDS,
 ) -> web.HTTPServiceUnavailable:
-    return web.HTTPServiceUnavailable(
-        text=text,
-        headers={**CORS_HEADERS, "Retry-After": str(max(1, round(retry_after)))},
-    )
+    return web.HTTPServiceUnavailable(text=text, headers=_overload_headers(retry_after))
+
+
+def _too_many_requests(
+    text: str,
+    retry_after: int | float = OVERLOAD_RETRY_AFTER_SECONDS,
+) -> web.HTTPTooManyRequests:
+    return web.HTTPTooManyRequests(text=text, headers=_overload_headers(retry_after))
 
 
 async def _load_canonical_record(secure_hash: str) -> dict:
@@ -125,27 +144,43 @@ async def _load_canonical_record(secure_hash: str) -> dict:
     return record
 
 
-def select_optimal_client() -> tuple[int, ByteStreamer]:
+def _raise_if_overloaded() -> None:
     if not work_loads:
         # Transient, like the saturated case below: a 500 implies a broken
         # origin when the right answer is to retry.
         raise _unavailable(
             "No available clients to handle the request. Please try again later.")
 
-    available_clients = [
-        (cid, load) for cid, load in work_loads.items()
-        if load < MAX_CONCURRENT_PER_CLIENT]
-
-    if not available_clients:
-        loads = list(work_loads.values())
+    loads = list(work_loads.values())
+    if all(load >= MAX_CONCURRENT_PER_CLIENT for load in loads):
         load_range = f"~{min(loads)}–{max(loads)}" if min(loads) != max(loads) else f"~{min(loads)}"
         raise _unavailable(
             "All Telegram clients are currently at capacity "
             f"({load_range} active streams). Please retry shortly."
         )
 
-    client_id = min(available_clients, key=lambda x: x[1])[0]
-    return client_id, get_streamer(client_id)
+    cap = Var.MAX_CONCURRENT_STREAMS_TOTAL
+    if cap > 0 and sum(loads) >= cap:
+        raise _too_many_requests(
+            f"Server is handling the maximum of {cap} concurrent streams. Please retry shortly."
+        )
+
+
+def select_optimal_client() -> tuple[int, ByteStreamer]:
+    _raise_if_overloaded()
+    available_clients = [
+        (cid, load) for cid, load in work_loads.items()
+        if load < MAX_CONCURRENT_PER_CLIENT]
+
+    global _selection_sequence
+    client_id = min(
+        available_clients,
+        key=lambda item: (item[1], _client_last_used.get(item[0], 0)),
+    )[0]
+    streamer = get_streamer(client_id)
+    _selection_sequence += 1
+    _client_last_used[client_id] = _selection_sequence
+    return client_id, streamer
 
 
 def get_content_disposition(query: Mapping[str, str]) -> str:
@@ -664,10 +699,12 @@ async def _deliver_media(
     serve: Callable[[ByteStreamer, Deadline], Awaitable[web.StreamResponse]],
 ) -> web.StreamResponse:
     client_id: int | None = None
+    admitted = False
     deadline = Deadline(Var.OPERATION_SETUP_DEADLINE)
     try:
         client_id, streamer = select_optimal_client()
         work_loads[client_id] += 1
+        admitted = True
         return await serve(streamer, deadline)
     except StreamThrottled as e:
         if request.get(HEADERS_SENT_KEY):
@@ -701,6 +738,13 @@ async def _deliver_media(
             # response; a non-HTTP error aborts the connection instead.
             logger.debug(f"{label} HTTP error after headers sent: {e}")
             raise ConnectionResetError(f"{label} stream failed after headers were sent") from e
+        if not admitted and e.status in (429, 503):
+            logger.debug(f"{label} admission rejected: {e}")
+            raise
+        if e.status == 404 or e.status >= 500:
+            # Canonical lookup/extraction errors are already logged by the route.
+            logger.debug(f"{label} HTTP error: {e}")
+            raise
         logger.warning(f"HTTP exception in {label} stream: {e}")
         raise
     except TimeoutError as e:
@@ -727,6 +771,7 @@ async def _deliver_media(
 async def canonical_media_delivery(request: web.Request):
     try:
         secure_hash = validate_public_hash(request.match_info["secure_hash"])
+        _raise_if_overloaded()
         file_record = await _load_canonical_record(secure_hash)
         unique_id = _resolve_unique_id(file_record)
         media_ref = int(file_record["canonical_message_id"])
@@ -742,18 +787,17 @@ async def canonical_media_delivery(request: web.Request):
             text=f"An unexpected server error occurred: {error_id}",
             headers=CORS_HEADERS) from e
 
-    return await _deliver_media(
-        request,
-        "canonical",
-        lambda streamer, deadline: _serve_media_response(
+    async def serve(streamer: ByteStreamer, deadline: Deadline) -> web.StreamResponse:
+        return await _serve_media_response(
             request,
             file_info=file_record,
             streamer=streamer,
             media_ref=media_ref,
             unique_id=unique_id,
             deadline=deadline,
-        ),
-    )
+        )
+
+    return await _deliver_media(request, "canonical", serve)
 
 
 @routes.get(r"/{path:.+}", allow_head=True)

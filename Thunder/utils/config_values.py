@@ -15,6 +15,7 @@ CORRECTIONS: list[str] = []
 CONFIG_SOURCE_NOTES: list[str] = []
 _CONFIG_ENV_B64_SET = False
 _CONFIG_ENV_B64_LOADED = False
+_CONFIG_LOADED = False
 
 HEADER = "╠═════════════════ CHECKING CONFIGURATION ══════════════════╣"
 FOOTER = "╚═══════════════════════════════════════════════════════════╝"
@@ -198,6 +199,16 @@ def _load_config_env_b64() -> bool:
         return False
 
 
+def ensure_config_env() -> bool:
+    """Load config sources once per process; `load_config_env()` reloads."""
+    global _CONFIG_LOADED
+    if _CONFIG_LOADED:
+        return False
+    loaded = load_config_env()
+    _CONFIG_LOADED = True
+    return loaded
+
+
 def load_config_env() -> bool:
     """Load optional config env sources without replacing process environment values."""
     CONFIG_SOURCE_NOTES.clear()
@@ -214,6 +225,9 @@ def load_config_env() -> bool:
             type(exc).__name__,
         )
         loaded_file = False
+    from Thunder.utils.tuning import apply_auto_read_ahead
+
+    apply_auto_read_ahead()
     return loaded_b64 or loaded_file
 
 

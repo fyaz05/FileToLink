@@ -34,7 +34,7 @@ def test_dockerignore_excludes_local_operational_secrets():
         for line in (REPO / ".dockerignore").read_text(encoding="utf-8").splitlines()
         if line.strip() and not line.lstrip().startswith("#")
     }
-    for name in ("VPS.md", "PLAN.md", "log.text", "**/source.tar.gz"):
+    for name in ("VPS.md", "PLAN.md", "log.text", "**/source.tar.gz", "bench", "tests"):
         assert name in patterns, f"{name} must not enter the image build context"
 
 

@@ -32,7 +32,14 @@ PLATFORM_VARIABLES = {
     "HEROKU_APP_NAME", "FLY_APP_NAME", "WEBSITE_HOSTNAME",
     "CONFIG_FILE", "CONFIG_ENV_B64",
 }
-CONFIG_VARIABLES = set(GOOD) | PLATFORM_VARIABLES | {
+WZGRAM_VARIABLES = {
+    "WZGRAM_DL_POOL_BOT", "WZGRAM_DL_WORKERS_BOT", "WZGRAM_DL_RATE_BOT",
+    "WZGRAM_DL_BURST_BOT", "WZGRAM_MAX_READ_AHEAD",
+}
+TUNING_VARIABLES = WZGRAM_VARIABLES | {
+    "MAX_CONCURRENT_STREAMS_TOTAL", "MAX_CONCURRENT_CLIENT_STARTUPS",
+}
+CONFIG_VARIABLES = set(GOOD) | PLATFORM_VARIABLES | TUNING_VARIABLES | {
     line.partition("=")[0].strip()
     for line in (REPO / "config_sample.env").read_text(encoding="utf-8").splitlines()
     if line.strip() and not line.lstrip().startswith("#") and "=" in line
@@ -50,7 +57,10 @@ def clean_cv_state(monkeypatch):
 
 def run(overrides, probe="import Thunder.vars; print('OK')", *, config_text=None,
         config_bytes=None, unreadable=False):
-    env = {key: value for key, value in os.environ.items() if key not in CONFIG_VARIABLES}
+    env = {
+        key: value for key, value in os.environ.items()
+        if key not in CONFIG_VARIABLES and not key.startswith("MULTI_TOKEN")
+    }
     env.update(GOOD)
     for key, value in overrides.items():
         if value is None:
@@ -105,6 +115,157 @@ def test_vars_enforces_the_workers_minimum():
     text = problems({"WORKERS": "0"})
     assert "WORKERS" in text
     assert "at least 1" in text
+
+
+@pytest.mark.parametrize(("name", "default"), [
+    ("MAX_CONCURRENT_STREAMS_TOTAL", "16"),
+    ("MAX_CONCURRENT_CLIENT_STARTUPS", "4"),
+])
+def test_capacity_limits_have_defaults_and_accept_zero(name, default):
+    probe = f"from Thunder.vars import Var; print('VALUE', Var.{name})"
+    result = run({}, probe)
+    assert result.returncode == 0, result.stderr[-800:]
+    assert f"VALUE {default}" in result.stdout
+    result = run({name: "0"}, probe)
+    assert result.returncode == 0, result.stderr[-800:]
+    assert "VALUE 0" in result.stdout
+
+
+@pytest.mark.parametrize("name", ["MAX_CONCURRENT_STREAMS_TOTAL", "MAX_CONCURRENT_CLIENT_STARTUPS"])
+def test_capacity_limits_reject_negative_values(name):
+    text = problems({name: "-1"})
+    assert name in text
+    assert "at least 0" in text
+
+
+def _multi_token_overrides(total_tokens: int) -> dict[str, str]:
+    return {
+        f"MULTI_TOKEN{index}": f"{1000 + index}:AA" + "x" * 30
+        for index in range(1, total_tokens)
+    }
+
+
+@pytest.mark.parametrize(("total_tokens", "expected"), [
+    (1, 16), (5, 16), (16, 16), (17, 17), (25, 25), (48, 48),
+])
+def test_stream_cap_default_scales_with_token_count(total_tokens, expected):
+    probe = "from Thunder.vars import Var; print('VALUE', Var.MAX_CONCURRENT_STREAMS_TOTAL)"
+    result = run(_multi_token_overrides(total_tokens), probe)
+    assert result.returncode == 0, result.stderr[-800:]
+    assert f"VALUE {expected}" in result.stdout
+
+
+@pytest.mark.parametrize(("raw", "expected"), [("auto", 25), ("7", 7), ("0", 0)])
+def test_stream_cap_accepts_auto_and_explicit_values(raw, expected):
+    overrides = _multi_token_overrides(25)
+    overrides["MAX_CONCURRENT_STREAMS_TOTAL"] = raw
+    probe = "from Thunder.vars import Var; print('VALUE', Var.MAX_CONCURRENT_STREAMS_TOTAL)"
+    result = run(overrides, probe)
+    assert result.returncode == 0, result.stderr[-800:]
+    assert f"VALUE {expected}" in result.stdout
+
+
+def test_stream_cap_auto_rejects_negative_values():
+    text = problems({"MAX_CONCURRENT_STREAMS_TOTAL": "-1"})
+    assert "MAX_CONCURRENT_STREAMS_TOTAL" in text
+    assert "at least 0" in text
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "abc"])
+def test_read_ahead_rejects_invalid_values(value):
+    text = problems({"WZGRAM_MAX_READ_AHEAD": value})
+    assert "WZGRAM_MAX_READ_AHEAD" in text
+    assert "positive" in text
+
+
+def test_configured_token_count_deduplicates_and_skips_invalid(monkeypatch):
+    from Thunder.utils import tuning
+
+    for key in list(os.environ):
+        if key.startswith("MULTI_TOKEN"):
+            monkeypatch.delenv(key, raising=False)
+    primary = "123456:AA" + "x" * 30
+    monkeypatch.setenv("BOT_TOKEN", primary)
+    monkeypatch.setenv("MULTI_TOKEN1", primary)
+    monkeypatch.setenv("MULTI_TOKEN2", "654321:BB" + "y" * 30)
+    monkeypatch.setenv("MULTI_TOKEN3", "")
+    monkeypatch.setenv("MULTI_TOKENBAD", "789012:CC" + "z" * 30)
+    assert tuning.configured_token_count() == 2
+    assert tuning.auto_stream_cap() == 16
+    assert tuning.auto_read_ahead() == 64
+    assert tuning.auto_stream_cap(25) == 25
+    assert tuning.auto_read_ahead(25) == 400
+
+
+@pytest.mark.parametrize(("total_tokens", "expected"), [
+    (1, 64), (4, 64), (5, 80), (10, 160), (25, 400), (48, 768),
+])
+def test_read_ahead_default_scales_with_token_count(tmp_path, total_tokens, expected):
+    overrides = {
+        "WZGRAM_MAX_READ_AHEAD": None,
+        "LOG_DIR": str(tmp_path / "logs"),
+        "SESSION_DIR": str(tmp_path / "sessions"),
+        **_multi_token_overrides(total_tokens),
+    }
+    probe = (
+        "import Thunder.bot; "
+        "from pyrogram.client import Client; "
+        "print('VALUE', Client.MAX_READ_AHEAD_CHUNKS); "
+        "from Thunder.utils import logger as thunder_logger; "
+        "thunder_logger.listener.stop(); "
+        "getattr(thunder_logger.file_handler, 'close', lambda: None)()"
+    )
+    result = run(overrides, probe)
+    assert result.returncode == 0, result.stderr[-800:]
+    assert f"VALUE {expected}" in result.stdout
+
+
+@pytest.mark.parametrize("module", ["Thunder.bot", "Thunder.__main__"])
+def test_read_ahead_accepts_auto_keyword(tmp_path, module):
+    overrides = {
+        "WZGRAM_MAX_READ_AHEAD": "auto",
+        "LOG_DIR": str(tmp_path / "logs"),
+        "SESSION_DIR": str(tmp_path / "sessions"),
+        **_multi_token_overrides(5),
+    }
+    probe = (
+        "import importlib; "
+        f"importlib.import_module({module!r}); "
+        "from pyrogram.client import Client; "
+        "print('VALUE', Client.MAX_READ_AHEAD_CHUNKS); "
+        "from Thunder.utils import logger as thunder_logger; "
+        "thunder_logger.listener.stop(); "
+        "getattr(thunder_logger.file_handler, 'close', lambda: None)()"
+    )
+    result = run(overrides, probe)
+    assert result.returncode == 0, result.stderr[-800:]
+    assert "VALUE 80" in result.stdout
+
+
+def test_auto_tuning_sees_tokens_from_config_file(tmp_path):
+    config_text = "".join(
+        f"MULTI_TOKEN{index}=1000{index}:AA" + "x" * 30 + "\n"
+        for index in range(1, 6)
+    )
+    overrides = {
+        "WZGRAM_MAX_READ_AHEAD": None,
+        "LOG_DIR": str(tmp_path / "logs"),
+        "SESSION_DIR": str(tmp_path / "sessions"),
+    }
+    probe = (
+        "import Thunder.bot; "
+        "from pyrogram.client import Client; "
+        "from Thunder.vars import Var; "
+        "print('RA', Client.MAX_READ_AHEAD_CHUNKS); "
+        "print('CAP', Var.MAX_CONCURRENT_STREAMS_TOTAL); "
+        "from Thunder.utils import logger as thunder_logger; "
+        "thunder_logger.listener.stop(); "
+        "getattr(thunder_logger.file_handler, 'close', lambda: None)()"
+    )
+    result = run(overrides, probe, config_text=config_text)
+    assert result.returncode == 0, result.stderr[-800:]
+    assert "RA 96" in result.stdout
+    assert "CAP 16" in result.stdout
 
 
 def test_vars_rejects_a_non_channel_bin_channel():
@@ -562,6 +723,95 @@ def test_the_sample_env_values_are_verbatim_safe():
         assert '"' not in value, raw_line
         assert "'" not in value, raw_line
         assert "#" not in value, raw_line
+
+
+def test_sample_env_omits_advanced_tuning_vars():
+    sample = (REPO / "config_sample.env").read_text(encoding="utf-8")
+    for name in TUNING_VARIABLES:
+        assert name not in sample, name
+
+
+def test_config_sources_warn_once_across_imports(tmp_path):
+    overrides = {
+        "CONFIG_ENV_B64": "!!!not-base64!!!",
+        "LOG_DIR": str(tmp_path / "logs"),
+        "SESSION_DIR": str(tmp_path / "sessions"),
+        "WZGRAM_MAX_READ_AHEAD": None,
+    }
+    probe = (
+        "import importlib; "
+        "importlib.import_module('Thunder.__main__'); "
+        "from Thunder.utils import logger as thunder_logger; "
+        "thunder_logger.listener.stop(); "
+        "getattr(thunder_logger.file_handler, 'close', lambda: None)()"
+    )
+    result = run(overrides, probe)
+    assert result.returncode == 0, result.stderr[-800:]
+    assert result.stderr.count("Ignoring CONFIG_ENV_B64") == 1
+
+
+@pytest.mark.parametrize("module", ["Thunder.bot", "Thunder.__main__"])
+@pytest.mark.parametrize("source", ["config.env", "CONFIG_ENV_B64"])
+def test_config_sources_load_before_wzgram_import(tmp_path, module, source):
+    value = 17
+    overrides = {
+        "WZGRAM_MAX_READ_AHEAD": None,
+        "LOG_DIR": str(tmp_path / "logs"),
+        "SESSION_DIR": str(tmp_path / "sessions"),
+    }
+    config_text = None
+    if source == "config.env":
+        config_text = f"WZGRAM_MAX_READ_AHEAD={value}\n"
+    else:
+        encoded = base64.b64encode(f"WZGRAM_MAX_READ_AHEAD={value}\n".encode()).decode("ascii")
+        overrides["CONFIG_ENV_B64"] = encoded
+    probe = (
+        "import importlib; "
+        f"importlib.import_module({module!r}); "
+        "from pyrogram.client import Client; "
+        "print('VALUE', Client.MAX_READ_AHEAD_CHUNKS); "
+        "from Thunder.utils import logger as thunder_logger; "
+        "thunder_logger.listener.stop(); "
+        "getattr(thunder_logger.file_handler, 'close', lambda: None)()"
+    )
+    result = run(overrides, probe, config_text=config_text)
+    assert result.returncode == 0, result.stderr[-800:]
+    assert f"VALUE {value}" in result.stdout
+
+
+@pytest.mark.parametrize("source", ["config.env", "CONFIG_ENV_B64"])
+def test_bench_capacity_loads_config_before_wzgram_import(tmp_path, source):
+    value = 19
+    overrides = {
+        "WZGRAM_MAX_READ_AHEAD": None,
+        "LOG_DIR": str(tmp_path / "logs"),
+        "SESSION_DIR": str(tmp_path / "sessions"),
+    }
+    config_text = None
+    if source == "config.env":
+        config_text = f"WZGRAM_MAX_READ_AHEAD={value}\n"
+    else:
+        encoded = base64.b64encode(f"WZGRAM_MAX_READ_AHEAD={value}\n".encode()).decode("ascii")
+        overrides["CONFIG_ENV_B64"] = encoded
+    probe = (
+        "import asyncio; "
+        "from bench import capacity; "
+        "loop = capacity._new_loop(); "
+        "asyncio.set_event_loop(loop); "
+        "rt = capacity._load_runtime(); "
+        "from pyrogram.client import Client; "
+        "print('VALUE', Client.MAX_READ_AHEAD_CHUNKS); "
+        "loop.run_until_complete(rt.db.close()); "
+        "loop.run_until_complete(loop.shutdown_asyncgens()); "
+        "loop.close(); "
+        "asyncio.set_event_loop(None); "
+        "from Thunder.utils import logger as thunder_logger; "
+        "thunder_logger.listener.stop(); "
+        "getattr(thunder_logger.file_handler, 'close', lambda: None)()"
+    )
+    result = run(overrides, probe, config_text=config_text)
+    assert result.returncode == 0, result.stderr[-800:]
+    assert f"VALUE {value}" in result.stdout
 
 
 def test_config_env_b64_loads_config_with_direct_env_precedence():

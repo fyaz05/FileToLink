@@ -37,14 +37,21 @@ asyncio.set_event_loop(LOOP)
 DEFAULT_EXECUTOR = ThreadPoolExecutor(thread_name_prefix="thunder")
 LOOP.set_default_executor(DEFAULT_EXECUTOR)
 
+from Thunder.utils.config_values import (
+    ConfigError,
+    ensure_config_env,
+    render_config_error,
+    resolve_config_file,
+)
+
+# Load config before wzgram reads WZGRAM_MAX_READ_AHEAD.
+ensure_config_env()
+
 from aiohttp import web
 from pyrogram import idle
 from pyrogram.errors import MessageNotModified
 
 from Thunder import __version__
-
-# Import ConfigError before the package can raise it.
-from Thunder.utils.config_values import ConfigError, render_config_error, resolve_config_file
 
 try:
     from Thunder.bot import StreamBot, multi_clients, work_loads
