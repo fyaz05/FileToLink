@@ -1,7 +1,6 @@
 """Secondary-startup concurrency simulation.
 
-Compares the current all-at-once startup against a bounded connect pipeline
-using the same simulated network latencies as the PR-04 startup benchmark.
+Compares all-at-once startup with a bounded connect pipeline.
 """
 
 import argparse
@@ -12,7 +11,7 @@ import random
 from dataclasses import dataclass
 from typing import Any
 
-# Simulated per-client external latencies (seconds).
+# PR-04 latencies (seconds).
 CONNECT_BASE = 0.20
 CONNECT_JITTER = 0.03
 MEMBERSHIP_BASE = 0.12

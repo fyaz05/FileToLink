@@ -6,7 +6,7 @@ from pathlib import Path
 
 from Thunder.utils.config_values import clean_env_str, ensure_config_env
 
-# wzgram reads WZGRAM_MAX_READ_AHEAD when pyrogram.client is imported.
+# Load config before wzgram reads WZGRAM_MAX_READ_AHEAD.
 ensure_config_env()
 
 from pyrogram import Client  # noqa: E402

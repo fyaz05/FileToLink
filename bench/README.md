@@ -9,17 +9,11 @@ python bench/capacity.py --message-id <id from BIN_CHANNEL> --chunks 4 --warmup 
   --pairs "1:1,1:8,1:16,4:4,4:8,4:16,4:32,8:8,8:16,8:32,8:64"
 ```
 
-`capacity.py` drives the real aiohttp routes with real Telegram clients (primary plus `MULTI_TOKEN` secondaries) against one streamable message. Each request reads 4 x 1 MiB chunks at distributed offsets. It records peak RSS (psutil, 50 ms samples), peak in-flight `upload.GetFile` RPCs (`Session.invoke`), read-ahead slots and peak blocked waiters (`ReadAhead`, counted only when the slots are exhausted), setup queue depth (`ByteStreamer.stream_file` until first chunk), nearest-rank p50/p95/p99 TTFB and total latency, HTTP status counts, `Retry-After` headers, FloodWait errors/log waits, and leftover slots after each scenario. Sessions and logs stay in a temp directory; configured secrets are redacted from errors.
+`capacity.py` drives the real aiohttp routes and Telegram clients against one streamable message. It records RSS, `GetFile` RPCs, read-ahead slots/waiters, setup queue, p50/p95/p99 latency, statuses, `Retry-After`, FloodWait counts and leftover slots. Logs and sessions use a temp directory; secrets are redacted.
 
 ### Recorded table semantics
 
-The pre-cap and post-cap tables below were recorded with an earlier harness revision and are kept as measured. Current runs differ in these details:
-
-- **Read-ahead waiters:** the old harness counted every `ReadAhead.acquire()` call as a waiter, including acquires that got a free slot immediately. Rows below the 64-slot budget therefore show at least `1` waiter even without real queueing. The current harness counts a waiter only when `ReadAhead._budget.locked()` is true; recorded waiter counts are upper bounds on blocking waiters.
-- **2xx and errors:** the old harness counted a request as `2xx`/`ok` and included its latency whenever the HTTP status was 200 or 206, even if the body read raised. Both recorded sweeps had empty `errors`; current runs still count the status but exclude errored 2xx responses from `ok`, TTFB and total latency.
-- **FloodWait logs:** the old log handler listened only to the `pyrogram.client` logger (where `Client.get_file` logs), not `pyrogram.session.session`. FloodWait errors were counted on `Session.invoke` for `upload.GetFile`; both recorded sweeps saw zero errors and zero log waits. Current runs attach the handler to both loggers.
-- **Percentiles:** the old harness used `int(n * pct / 100 + 0.999999999)`; current runs use nearest-rank `math.ceil(n * pct / 100)`. The formulas differ only when `n * pct / 100` is exactly `1`, which none of the recorded row sizes hit; the tables remain single-run trend evidence.
-- **Warmup:** the old warmup sent one stream per warmup client (up to `warmup-clients`, bounded by available clients) without clamping to `MAX_CONCURRENT_STREAMS_TOTAL`; current runs clamp warmup streams to the cap when it is set. The recorded post-cap warmup used 8 streams under the cap of 16.
+The tables below were recorded with an earlier harness. Waiter counts are upper bounds (non-blocking acquires were counted too), errored 2xx responses were counted as `ok`, FloodWait logs missed the session logger, percentile rounding differed only at exact boundaries, and warmup was not capped. Current runs fix these; both sweeps had zero errors and zero FloodWaits.
 
 ### Pre-cap sweep
 
@@ -39,13 +33,13 @@ Recorded 2026-12-16 before adding any admission limit: Python 3.15.2, wzgram 3.1
 | 8 | 32 | 32 | 206:32 | 180.7 | 75.2 | 96 | 64 | 24 | 32 | 6.16 | 25.07 | 25.79 | 40.93 | 44.87 | 0 | 0 |
 | 8 | 64 | 50 | 0:14, 206:50 | 186.7 | 75.6 | 128 | 64 | 143 | 64 | 10.83 | 26.18 | 27.00 | 56.85 | 60.86 | 0 | 0 |
 
-- No FloodWait errors or log waits occurred, even at 128 peak in-flight `GetFile` RPCs.
-- At 16 concurrent streams read-ahead stays below its 64-slot budget (30-37 held, peak 1 waiter), GetFile peaks at 42-51, RSS rises 31-58 MB, TTFB p95 is 9.93-11.45 s and there are no timeouts.
-- At 32 streams read-ahead saturates at 64 with 24-48 waiters, GetFile peaks at 95-96, TTFB p95 rises to 21.11-25.07 s and total p95 to 24.98-40.93 s.
-- At 64 streams read-ahead waiters reach 143 and 14 requests time out before any response; RSS growth stops near +75 MB because read-ahead caps live chunks.
-- The sweep is a single live run; the 8-client low-stream totals show network variance (for example 8 x 8), while read-ahead saturation and the latency step at 32 streams appear with both 4 and 8 clients.
+- No FloodWait errors/log waits, even at 128 peak `GetFile` RPCs.
+- At 16 streams read-ahead stays below the 64-slot budget (30-37 held, 1 waiter), GetFile peaks at 42-51, RSS rises 31-58 MB, TTFB p95 is 9.93-11.45 s, no timeouts.
+- At 32 streams read-ahead saturates at 64 with 24-48 waiters, TTFB p95 is 21.11-25.07 s, total p95 is 24.98-40.93 s.
+- At 64 streams waiters reach 143 and 14 requests time out; RSS growth stops near +75 MB.
+- Single live run; low-stream totals vary with network (e.g. 8 x 8), while saturation at 32+ streams appears with both 4 and 8 clients.
 
-Decision: default `MAX_CONCURRENT_STREAMS_TOTAL=16`, the highest measured level with read-ahead below budget and no queueing waiters. Global overflow returns `429 + Retry-After: 2`; per-client saturation keeps `503 + Retry-After: 2`; `0` disables the global cap. The pre-cap table already shows per-client 503s at 1 x 16; `Retry-After` header capture was added to the harness for the post-cap verification.
+Decision: default `MAX_CONCURRENT_STREAMS_TOTAL=16`. Overflow returns `429 + Retry-After: 2`; per-client saturation returns `503 + Retry-After: 2`; `0` disables the cap.
 
 ### Post-cap verification sweep
 
@@ -65,13 +59,12 @@ Same command and versions on 2026-12-16 after enabling `MAX_CONCURRENT_STREAMS_T
 | 8 | 32 | 16 | 206:16, 429:16 | 429:2 | 157.8 | 55.1 | 64 | 49 | 1 | 16 | 3.22 | 4.53 | 4.53 | 7.94 | 7.94 | 0 | 0 |
 | 8 | 64 | 16 | 206:16, 429:48 | 429:2 | 156.1 | 54.9 | 64 | 49 | 1 | 16 | 3.88 | 5.94 | 5.94 | 13.31 | 13.31 | 0 | 0 |
 
-- Global overflow returns `429 + Retry-After: 2` (4 x 32, 8 x 32, 8 x 64); per-client saturation still returns `503 + Retry-After: 2` (1 x 16).
-- With 16 admitted streams, read-ahead stays below the 64-slot budget (49 held peak, 1 waiter), setup queue peaks at 16, GetFile RPCs peak at 64, and no request timed out (the 64-stream timeout run instead completes 16 streams and rejects 48 with 429).
-- TTFB p95 at 16 streams is 3.52-12.39 s across the post-cap rows; the single live sweep still shows network variance, but the 32/64-stream read-ahead saturation and 60 s timeouts from the pre-cap sweep no longer occur. No FloodWait errors/log waits and all slots were released.
+- Global overflow returns `429 + Retry-After: 2`; per-client saturation returns `503 + Retry-After: 2`.
+- With 16 admitted streams: read-ahead peaks at 49 (<64), setup at 16, GetFile RPCs at 64, no timeouts, all slots released, no FloodWait. TTFB p95 at 16 streams is 3.52-12.39 s (single-run network variance).
 
 ## Secondary startup simulation
 
-`startup.py` compares the pre-change all-at-once startup (all connects start together, verification and publication only after all starts finish) with a bounded connect pipeline (at most `limit` concurrent client constructions/starts; verification and publication start per client immediately after its connect). Simulated latencies match the PR-04 benchmark: connect 0.20 s +/-0.03 s, membership 0.12 s +/-0.02 s, history 0.11 s +/-0.02 s (membership and history serial per client), 200 trials, seed 20261216.
+`startup.py` compares all-at-once startup with a bounded connect pipeline (`limit` concurrent starts; verify/publish begin per client). Uses PR-04 latencies (connect 0.20 ±0.03 s, membership 0.12 ±0.02 s, history 0.11 ±0.02 s; membership/history serial), 200 trials, seed 20261216.
 
 `python bench/startup.py --tokens 7,16 --limits 1,2,3,4,7,0`
 
@@ -98,7 +91,7 @@ Same command and versions on 2026-12-16 after enabling `MAX_CONCURRENT_STREAMS_T
 | candidate limit=7 | 0.416 | 0.856 | 7 | 14 |
 | candidate limit=unbounded | 0.404 | 0.487 | 16 | 16 |
 
-Decision: default `MAX_CONCURRENT_CLIENT_STARTUPS=4`; the measured threshold is no regression in first-secondary-ready p95 versus the current 0.490 s / 0.494 s. Limit 4 improves it to 0.430 s / 0.427 s while capping concurrent starts at 4; limit 7 does not bound a 7-token deployment and unbounded allows 7/16 starts. All-clients-ready p95 rises to 0.680 s / 1.119 s, bounded by the connect pipeline. `0` disables the bound.
+Decision: default `MAX_CONCURRENT_CLIENT_STARTUPS=4`. First-secondary p95 improves from 0.490/0.494 s to 0.430/0.427 s; all-ready p95 rises to 0.680/1.119 s. `0` disables the bound.
 
 ## wzgram rate limits
 
@@ -108,11 +101,11 @@ The live sweep produced zero FloodWait errors and zero flood log waits, so there
 
 Two VPS runs with 8 real clients against message 83833 (104,281,184 bytes), Python 3.15.3 / 3.15.0rc3, wzgram 3.1.7, aiohttp 3.14.5.
 
-- **End-to-end PR vs main:** both served canonical/short downloads, Range, HEAD, ETag/304, preview, 404 and 416 identically. On a 20×4 MiB concurrent burst, PR returned `206:16, 429:4` with `Retry-After: 2` and main returned `206:20`; PR first-secondary-ready was 7.20 s vs 9.10 s, all-clients-ready 11.61 s vs 9.10 s.
-- **Single token:** 16 MiB stream took 0.48 s (~33 MiB/s burst), 32 MiB took 1.56 s (~20.5 MiB/s average; marginal 16→32 MiB ≈15 MiB/s), and 48 MiB hit a 2 s Telegram FloodWait. Sustained per-token ceiling is ~15 MiB/s with short burst headroom.
-- **Token scaling (16 MiB streams):** 4 tokens reached ~62.8 MiB/s (~15.7 MiB/s per token). With default RA 64, 6/8 tokens fell to ~60.9/53.2 MiB/s with 57/94 read-ahead waiters.
-- **Long-stream read-ahead:** each 16 MiB stream held ~15 slots (5 sessions × 3 workers); 8 long streams held ~121 slots. RA 64 → 97 waiters, RA 96 → 69 waiters, RA 128+ → 0 waiters. Default 64 fits ~4 long streams; short 4-chunk requests use ~3 slots/stream.
-- **Short-stream cap sweep (8 clients, 64 offered, 4 chunks, RA 64):** cap 16/20/24 gave ~65/65/70 MiB/s with 0 waiters; cap 32/48/0 gave ~70/66/59 MiB/s with 40/102/135 waiters. Cap 24 was the highest zero-waiter short-burst setting on the ~79 MiB/s test link.
-- **Sustained long-stream limits:** 16+ concurrent long streams on the WARP test path saw temporary FloodWait / `ClientPayloadError`; cap 8 stayed clean. This is not a Telegram per-IP limit. Tune long-stream concurrency near the active token count and raise read-ahead (`≈ 16 × concurrent long streams`) instead of only raising the stream cap.
+- **End-to-end PR vs main:** identical canonical/short downloads, Range, HEAD, ETag/304, preview, 404 and 416. 20×4 MiB burst: PR `206:16, 429:4` with `Retry-After: 2`, main `206:20`. First secondary ready 7.20 s vs 9.10 s; all clients 11.61 s vs 9.10 s.
+- **Single token:** 16 MiB in 0.48 s (~33 MiB/s burst), 32 MiB in 1.56 s (~20.5 MiB/s avg, marginal ≈15 MiB/s); 48 MiB hit a 2 s FloodWait. Sustained ceiling ≈15 MiB/s per token.
+- **Token scaling (16 MiB streams):** 4 tokens ~62.8 MiB/s (~15.7 MiB/s each). With RA 64, 6/8 tokens fell to ~60.9/53.2 MiB/s with 57/94 waiters.
+- **Read-ahead:** short 4-chunk requests use ~3 slots/stream; long streams ~15 (5 sessions × 3 workers). 8 long streams held ~121 slots: RA 64 → 97 waiters, RA 96 → 69, RA 128+ → 0.
+- **Cap sweep (8 clients, 64 offered, 4 chunks, RA 64):** cap 16/20/24 gave ~65/65/70 MiB/s with 0 waiters; cap 32/48/0 gave ~70/66/59 MiB/s with 40/102/135 waiters.
+- **Long streams:** 16+ concurrent long streams on the WARP test path saw temporary FloodWait/`ClientPayloadError`; cap 8 stayed clean (not a Telegram per-IP limit).
 
 Decision: defaults now auto-scale with configured token count `N`: `MAX_CONCURRENT_STREAMS_TOTAL=max(16, N)` and `WZGRAM_MAX_READ_AHEAD=max(64, 16 × N)`. This keeps the measured `16`/`64` floor for small deployments and uses all tokens above 16; numeric config values still override, and `MAX_CONCURRENT_STREAMS_TOTAL=0` disables the cap.

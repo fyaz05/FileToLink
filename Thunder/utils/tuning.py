@@ -1,4 +1,4 @@
-"""Auto-tuned capacity defaults derived from the configured bot token count."""
+"""Auto-tuned capacity defaults from configured token count."""
 
 import os
 import re
@@ -13,7 +13,7 @@ _auto_read_ahead: str | None = None
 
 
 def configured_token_count() -> int:
-    """Count distinct configured bot tokens, including the primary token."""
+    """Count distinct configured tokens, including primary."""
     tokens: set[str] = set()
     primary, _ = clean_bot_token(os.getenv("BOT_TOKEN"), "")
     if primary:
@@ -44,7 +44,7 @@ def auto_env_int(name: str, auto_value: int, *, minimum: int | None = None) -> i
 
 
 def apply_auto_read_ahead() -> None:
-    """Set WZGRAM_MAX_READ_AHEAD from token count unless explicitly configured."""
+    """Set WZGRAM_MAX_READ_AHEAD unless explicitly configured."""
     global _auto_read_ahead
     raw = os.getenv("WZGRAM_MAX_READ_AHEAD")
     cleaned = raw.strip() if raw is not None else ""

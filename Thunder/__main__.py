@@ -44,7 +44,7 @@ from Thunder.utils.config_values import (
     resolve_config_file,
 )
 
-# wzgram reads WZGRAM_MAX_READ_AHEAD when pyrogram.client is imported.
+# Load config before wzgram reads WZGRAM_MAX_READ_AHEAD.
 ensure_config_env()
 
 from aiohttp import web

@@ -141,8 +141,8 @@ base64-encoded `config.env` via `CONFIG_ENV_B64` (direct env vars still win).
 | `SLEEP_THRESHOLD` | Flood-wait threshold in seconds | `600` |
 | `OPERATION_SETUP_DEADLINE` | Wall-clock limit for peer resolution, metadata fetch and the first media chunk | `360` |
 | `STREAM_IDLE_TIMEOUT` | Abort a stream after this many seconds without progress; also caps a flood sleep, not the total download | `60` |
-| `MAX_CONCURRENT_STREAMS_TOTAL` | Process-wide active stream cap; overflow returns `429 + Retry-After`; unset or `auto` scales to configured token count (`max(16, tokens)`), numeric overrides, `0` disables it | `auto` (`16` minimum) |
-| `MAX_CONCURRENT_CLIENT_STARTUPS` | Maximum concurrent secondary client constructions/starts at startup; `0` disables the bound | `4` |
+| `MAX_CONCURRENT_STREAMS_TOTAL` | Process-wide active stream cap; `auto` scales to token count (min `16`), numeric overrides, `0` disables; overflow returns `429 + Retry-After` | `auto` (`16` min) |
+| `MAX_CONCURRENT_CLIENT_STARTUPS` | Concurrent secondary client starts at boot; `0` disables the bound | `4` |
 | `WORKERS` | Async workers | `8` |
 | `NAME` | Bot name; also the MongoDB database name (unsafe chars become `_`) | `ThunderF2L` |
 | `BIND_ADDRESS` | Bind address | `0.0.0.0` |
@@ -171,21 +171,21 @@ base64-encoded `config.env` via `CONFIG_ENV_B64` (direct env vars still win).
 
 ### Streaming Dependency Settings
 
-These values are read by wzgram from the process environment; changing any of them requires a restart. Use positive integers.
+Read by wzgram from the environment; restart after changes.
 
 | Variable | Default | Effect |
 | :--- | :--- | :--- |
-| `WZGRAM_DL_POOL_BOT` | `5` | Media sessions requested per active transfer per DC for a bot client; concurrent demand is summed per DC per client and capped at `16` (`MEDIA_POOL_CAP`). |
-| `WZGRAM_DL_WORKERS_BOT` | `3` | Concurrent `upload.GetFile` chunk workers per pooled media session (a transfer starts `pool × workers` workers, capped by chunks). |
-| `WZGRAM_DL_RATE_BOT` | `16` | Initial per-transfer `upload.GetFile` rate (requests/s) for `AdaptiveBucket(rate=WZGRAM_DL_RATE_BOT, ceiling=max(rate, 150), burst=WZGRAM_DL_BURST_BOT)`; rate climbs on success and backs off on flood waits. CDN downloads use a fixed `TokenBucket(rate=WZGRAM_DL_RATE_BOT, burst=WZGRAM_DL_BURST_BOT)`. |
-| `WZGRAM_DL_BURST_BOT` | `8` | Burst size for the adaptive bucket and CDN token bucket. |
-| `WZGRAM_MAX_READ_AHEAD` | `auto` (`max(64, 16 × tokens)`) | 1 MiB chunks of the event-loop read-ahead budget shared by all clients, streams and `save_file`; unset or `auto` scales to configured token count before wzgram import, numeric overrides; read at import, so restart required. The initial `upload.GetFile` fetch is outside this budget. |
+| `WZGRAM_DL_POOL_BOT` | `5` | Media sessions per active transfer per DC (capped at `16`). |
+| `WZGRAM_DL_WORKERS_BOT` | `3` | Chunk workers per pooled media session. |
+| `WZGRAM_DL_RATE_BOT` | `16` | Initial `GetFile` requests/s per transfer; adapts up to `max(rate, 150)`. CDN uses a fixed bucket. |
+| `WZGRAM_DL_BURST_BOT` | `8` | Burst size for the rate buckets. |
+| `WZGRAM_MAX_READ_AHEAD` | `auto` (`max(64, 16 × tokens)`) | 1 MiB read-ahead chunks shared by the event loop; auto scales with token count before wzgram import. |
 
-`save_file` acquires one read-ahead slot per 512 KiB part and uses `AdaptiveBucket(rate=rate_limit, ceiling=max(rate_limit, 300), burst=16, step=1.0)` with `WZGRAM_UPLOAD_RATE_BOT` (`32`), `WZGRAM_UPLOAD_RATE_USER` (`32`) and `WZGRAM_UPLOAD_RATE_PREMIUM` (`300`).
+`save_file` shares the read-ahead budget (1 slot per 512 KiB) and uses upload rates `32`/`32`/`300` for bot/user/premium.
 
-Thunder passes `max_concurrent_transmissions=1000` (wzgram default `16`), raising the per-client `save_file_semaphore` and `get_file_semaphore` limits rather than removing them, and leaves `rate_limits` unset, so wzgram's category rate limiter is disabled. Admission uses the 8-stream-per-client check (`503 + Retry-After`) and the process-wide `MAX_CONCURRENT_STREAMS_TOTAL` cap (`429 + Retry-After`); the global cap can be disabled with `0`. With the default minimum cap of `16` and the 8-stream-per-client limit, global `429` responses require at least three active clients; with one or two clients the per-client `503` check triggers first.
+Thunder uses `max_concurrent_transmissions=1000` and leaves wzgram `rate_limits` unset. Admission allows 8 streams per client (`503 + Retry-After`) and up to `MAX_CONCURRENT_STREAMS_TOTAL` process-wide (`429 + Retry-After`, `0` disables). With the 16-stream minimum cap, global `429` needs at least 3 active clients.
 
-**Tuning:** defaults auto-scale with the configured token count `N` (primary plus valid `MULTI_TOKEN` values): `MAX_CONCURRENT_STREAMS_TOTAL = max(16, N)` and `WZGRAM_MAX_READ_AHEAD = max(64, 16 × N)`; set either to `auto` or leave it unset for this behavior, or set a number to override. Each bot token sustains about `15 MiB/s`; size token count to the server link (`≈ link MiB/s / 15`) instead of adding tokens past it. Short 4-chunk requests use ~3 read-ahead slots each, so `64` fits ~20 streams; long streams can prefetch ~15 slots each (`5` sessions × `3` workers), so `64` fits only ~4 long streams. Auto read-ahead gives one long stream per token (`80` for 5, `160` for 10, `240` for 15, `400` for 25, `768` for 48).
+**Tuning:** defaults scale with configured token count `N` (primary plus valid `MULTI_TOKEN` values): stream cap `max(16, N)`, read-ahead `max(64, 16 × N)`. Set `auto` or leave unset for this; set a number to override. Each token sustains about `15 MiB/s`; size tokens to the link (`≈ link MiB/s / 15`). Short 4-chunk requests use ~3 read-ahead slots; long streams use ~15, so auto fits one long stream per token (`80`/`160`/`240`/`400`/`768` for 5/10/15/25/48 tokens).
 
 ## Usage and Commands
 

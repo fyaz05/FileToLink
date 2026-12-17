@@ -200,7 +200,7 @@ def _load_config_env_b64() -> bool:
 
 
 def ensure_config_env() -> bool:
-    """Load config sources once per process; call load_config_env() to reload explicitly."""
+    """Load config sources once per process; `load_config_env()` reloads."""
     global _CONFIG_LOADED
     if _CONFIG_LOADED:
         return False

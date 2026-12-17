@@ -1,8 +1,6 @@
 """Live streaming capacity benchmark.
 
-Drives the real aiohttp routes with real Telegram clients and records peak RSS,
-in-flight upload.GetFile RPCs, read-ahead occupancy, queue depth and latency.
-Run from the repository root with a configured config.env:
+Requires config.env. Run from the repo root:
 
     python bench/capacity.py --message-id <id from BIN_CHANNEL>
 """
