@@ -179,7 +179,7 @@ These values are read by wzgram from the process environment; changing any of th
 | `WZGRAM_DL_WORKERS_BOT` | `3` | Concurrent `upload.GetFile` chunk workers per media session. |
 | `WZGRAM_DL_RATE_BOT` | `16` | Initial per-transfer `upload.GetFile` rate (requests/s) for `AdaptiveBucket(rate=WZGRAM_DL_RATE_BOT, ceiling=max(rate, 150), burst=WZGRAM_DL_BURST_BOT)`; rate climbs on success and backs off on flood waits. CDN downloads use a fixed `TokenBucket(rate=WZGRAM_DL_RATE_BOT, burst=WZGRAM_DL_BURST_BOT)`. |
 | `WZGRAM_DL_BURST_BOT` | `8` | Burst size for the adaptive bucket and CDN token bucket. |
-| `WZGRAM_MAX_READ_AHEAD` | `64` | 1 MiB chunks of process-wide read-ahead budget shared by all clients, streams and `save_file`; read at import, so restart required. The initial `upload.GetFile` fetch is outside this budget. |
+| `WZGRAM_MAX_READ_AHEAD` | `64` | 1 MiB chunks of the event-loop read-ahead budget shared by all clients, streams and `save_file`; read at import, so restart required. The initial `upload.GetFile` fetch is outside this budget. |
 
 `save_file` acquires one read-ahead slot per 512 KiB part and uses `AdaptiveBucket(rate=rate_limit, ceiling=max(rate_limit, 300), burst=16, step=1.0)` with `WZGRAM_UPLOAD_RATE_BOT` (`32`), `WZGRAM_UPLOAD_RATE_USER` (`32`) and `WZGRAM_UPLOAD_RATE_PREMIUM` (`300`).
 
