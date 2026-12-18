@@ -72,6 +72,7 @@ from Thunder.utils.messages import (
     MSG_PREFLIGHT_URL_NON_JSON,
     MSG_PREFLIGHT_URL_UNREACHABLE,
 )
+from Thunder.utils.task_utils import cancel_and_join
 from Thunder.utils.timeouts import (
     DB_SAMPLE_TIMEOUT_SECONDS,
     DB_SAMPLE_WAIT_SECONDS,
@@ -221,27 +222,7 @@ async def _timed(coro, seconds: int = CHECK_TIMEOUT_SECONDS):
 
 async def _cancel_probes(*tasks: asyncio.Task | None) -> None:
     """Cancel and join probe tasks, consume outcomes, and re-raise outer cancellation."""
-    probes = [task for task in tasks if task is not None]
-    cancelled: asyncio.CancelledError | None = None
-    for task in probes:
-        if not task.done():
-            task.cancel()
-    while True:
-        pending = {task for task in probes if not task.done()}
-        if not pending:
-            break
-        try:
-            await asyncio.wait(pending)
-        except asyncio.CancelledError as exc:
-            if cancelled is None:
-                cancelled = exc
-            for task in pending:
-                task.cancel()
-    for task in probes:
-        if not task.cancelled():
-            task.exception()
-    if cancelled is not None:
-        raise cancelled
+    await cancel_and_join((task for task in tasks if task is not None), reraise_cancel=True)
 
 
 class Prewarm:

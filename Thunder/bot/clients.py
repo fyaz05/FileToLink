@@ -27,6 +27,7 @@ from Thunder.utils.preflight import (
     classify_auth_error,
     token_bot_id,
 )
+from Thunder.utils.task_utils import cancel_and_join
 from Thunder.vars import Var
 
 
@@ -173,20 +174,7 @@ class _StartupOutcome(NamedTuple):
 
 
 async def _cancel_and_join(tasks: list[asyncio.Task]) -> None:
-    pending = [task for task in tasks if not task.done()]
-    for task in pending:
-        task.cancel()
-    while pending:
-        try:
-            await asyncio.wait(pending)
-        except asyncio.CancelledError:
-            for task in pending:
-                if not task.done():
-                    task.cancel()
-        pending = [task for task in pending if not task.done()]
-    for task in tasks:
-        if not task.cancelled():
-            task.exception()
+    await cancel_and_join(tasks)
 
 
 def _publish_client(client_id: int, client: Client, key: str, token: str) -> None:
