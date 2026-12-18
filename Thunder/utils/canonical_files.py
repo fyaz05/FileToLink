@@ -26,6 +26,9 @@ from Thunder.vars import Var
 PUBLIC_HASH_LENGTH = 20
 _CACHE_TTL_SECONDS = 600
 _CACHE_MAX_ITEMS = 4096
+# Metadata records are cached per process. A replaced record can stay visible to
+# another process for at most _CACHE_TTL_SECONDS; single-process deployments
+# invalidate in-process on replacement.
 _INGEST_CLAIM_TTL_SECONDS = 60
 _INGEST_CLAIM_WAIT_SECONDS = 15
 _INGEST_CLAIM_POLL_SECONDS = 0.5
@@ -72,6 +75,7 @@ def build_file_record(
         "first_source_chat_id": source_chat_id,
         "first_source_message_id": source_message_id,
         "created_at": now,
+        "updated_at": now,
         "last_seen_at": now,
         "seen_count": 1,
         "reuse_count": 0
@@ -102,12 +106,38 @@ def _cache_get(
     return value
 
 
+_EPOCH = datetime.datetime.min.replace(tzinfo=datetime.UTC)
+
+
+def _record_updated_at(record: dict[str, Any]) -> datetime.datetime:
+    value = record.get("updated_at")
+    if not isinstance(value, datetime.datetime):
+        return _EPOCH
+    return value if value.tzinfo is not None else value.replace(tzinfo=datetime.UTC)
+
+
 def _remember(record: dict[str, Any]) -> dict[str, Any]:
     global _insert_counter
     now = asyncio.get_running_loop().time()
     file_unique_id = record.get("file_unique_id")
     public_hash = record.get("public_hash")
     canonical_message_id = record.get("canonical_message_id")
+
+    current = None
+    if file_unique_id:
+        cached = _cache_by_unique_id.get(file_unique_id)
+        if cached is not None:
+            current = cached[1]
+    if current is None and public_hash:
+        cached = _cache_by_hash.get(public_hash)
+        if cached is not None:
+            current = cached[1]
+    if current is not None and current is not record:
+        if _record_updated_at(current) > _record_updated_at(record):
+            return current
+        previous_message_id = current.get("canonical_message_id")
+        if previous_message_id is not None and previous_message_id != canonical_message_id:
+            _cache_by_message_id.pop(previous_message_id, None)
 
     _insert_counter += 1
     should_prune = (_insert_counter % _CACHE_PRUNE_INTERVAL == 0)
@@ -135,11 +165,21 @@ def _forget(record: dict[str, Any]) -> None:
     public_hash = record.get("public_hash")
     canonical_message_id = record.get("canonical_message_id")
 
-    if file_unique_id:
+    def matches(cache, key) -> bool:
+        cached = cache.get(key)
+        if cached is None:
+            return False
+        cached_record = cached[1]
+        return cached_record is record or (
+            canonical_message_id is not None
+            and cached_record.get("canonical_message_id") == canonical_message_id
+        )
+
+    if file_unique_id and matches(_cache_by_unique_id, file_unique_id):
         _cache_by_unique_id.pop(file_unique_id, None)
-    if public_hash:
+    if public_hash and matches(_cache_by_hash, public_hash):
         _cache_by_hash.pop(public_hash, None)
-    if canonical_message_id is not None:
+    if canonical_message_id is not None and matches(_cache_by_message_id, canonical_message_id):
         _cache_by_message_id.pop(canonical_message_id, None)
 
 
@@ -400,6 +440,7 @@ def _merge_replacement_record(
     refreshed: dict[str, Any]
 ) -> dict[str, Any]:
     refreshed["created_at"] = existing.get("created_at", refreshed["created_at"])
+    refreshed["updated_at"] = datetime.datetime.now(datetime.UTC)
     refreshed["seen_count"] = int(existing.get("seen_count", 0)) + 1
     refreshed["reuse_count"] = int(existing.get("reuse_count", 0))
     refreshed["first_source_chat_id"] = existing.get(
@@ -593,6 +634,7 @@ async def get_or_create_canonical_file(
                                 if recovered is not None:
                                     return recovered
                                 return None, stored_message, False
+                            _forget(stale_record)
                         else:
                             await db.create_file_record(record)
                         _remember(record)

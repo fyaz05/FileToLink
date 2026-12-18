@@ -280,6 +280,10 @@ inside the bot, not to media delivery. Download responses are long-lived
 origin (`Access-Control-Allow-Origin: *`); preview HTML is not cached. Treat
 every link as a secret and share it only with the intended recipients.
 
+Canonical file metadata is cached per process for up to 10 minutes (4096
+entries). Run one bot process per database: another process can keep serving a
+replaced canonical message ID for up to that cache window.
+
 ### URL Shortening
 
 Configure URL shortening for cleaner links:
