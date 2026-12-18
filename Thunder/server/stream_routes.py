@@ -370,14 +370,18 @@ async def _serve_media_response(
     )
 
     if request.method == 'HEAD':
-        await response.prepare(request)
-        request[HEADERS_SENT_KEY] = True
-        await response.write_eof()
+        try:
+            await response.prepare(request)
+            request[HEADERS_SENT_KEY] = True
+            await response.write_eof()
+        except ConnectionError:
+            response.force_close()
         return response
 
     bytes_sent = 0
     bytes_to_skip = start % CHUNK_SIZE
     idle_timeout = float(Var.STREAM_IDLE_TIMEOUT)
+    client_disconnected = False
 
     # Prepare only when the first payload bytes are ready so a throttled or
     # missing Telegram source still surfaces as 503/404 instead of an aborted 200.
@@ -422,12 +426,17 @@ async def _serve_media_response(
                 chunk = chunk[:remaining]
 
             if chunk:
-                async with asyncio.timeout(idle_timeout):
-                    if not request.get(HEADERS_SENT_KEY):
-                        await response.prepare(request)
-                        # After prepare(), an HTTPException wedges the connection instead of aborting it.
-                        request[HEADERS_SENT_KEY] = True
-                    await response.write(chunk)
+                try:
+                    async with asyncio.timeout(idle_timeout):
+                        if not request.get(HEADERS_SENT_KEY):
+                            await response.prepare(request)
+                            # After prepare(), an HTTPException wedges the connection instead of aborting it.
+                            request[HEADERS_SENT_KEY] = True
+                        await response.write(chunk)
+                except ConnectionError as e:
+                    logger.debug(f"Client disconnected: {type(e).__name__}")
+                    client_disconnected = True
+                    break
                 bytes_sent += len(chunk)
 
             if bytes_sent >= content_length:
@@ -438,6 +447,10 @@ async def _serve_media_response(
         except Exception as e:
             # Never mask the error that unwound the stream.
             logger.error(f"Media stream close failed: {type(e).__name__}", exc_info=True)
+
+    if client_disconnected:
+        response.force_close()
+        return response
 
     if bytes_sent < content_length:
         media_label = media_ref.id if isinstance(media_ref, Message) else media_ref
@@ -453,7 +466,10 @@ async def _serve_media_response(
         raise ConnectionResetError(
             f"stream ended after {bytes_sent} of {content_length} bytes")
 
-    await response.write_eof()
+    try:
+        await response.write_eof()
+    except ConnectionError:
+        response.force_close()
     return response
 
 

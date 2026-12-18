@@ -1193,6 +1193,9 @@ async def test_confirmed_stale_canonical_record_still_replaces_record(monkeypatc
     assert reused is False
     assert len(replaced) == 1
     assert released == [("uid-1", "token")]
+    assert canonical_files._cache_get(canonical_files._cache_by_message_id, 77) is None
+    assert canonical_files._cache_get(canonical_files._cache_by_message_id, 88) is record
+    assert canonical_files._cache_get(canonical_files._cache_by_hash, record["public_hash"]) is record
     canonical_files._cache_by_unique_id.clear()
     canonical_files._cache_by_hash.clear()
     canonical_files._cache_by_message_id.clear()

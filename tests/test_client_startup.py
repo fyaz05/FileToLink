@@ -671,6 +671,17 @@ def test_remove_routing_forgets_streamer_and_cursor():
     assert 1 not in sr._client_last_used
 
 
+def test_remove_routing_keeps_multi_client_flag_consistent(monkeypatch):
+    monkeypatch.setattr(clients_module.Var, "MULTI_CLIENT", True)
+    clients_module.multi_clients[0] = object()
+    clients_module.multi_clients[1] = object()
+    clients_module.work_loads[1] = 0
+
+    clients_module._remove_routing(1)
+
+    assert clients_module.Var.MULTI_CLIENT is False
+
+
 async def test_reportless_startup_skips_verification_and_publishes(monkeypatch):
     async def fail_check(*_args, **_kwargs):
         raise AssertionError("verification should be skipped without a report")
