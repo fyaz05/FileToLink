@@ -222,7 +222,7 @@ async def _timed(coro, seconds: int = CHECK_TIMEOUT_SECONDS):
 async def _cancel_probes(*tasks: asyncio.Task | None) -> None:
     """Cancel and join probe tasks, consume outcomes, and re-raise outer cancellation."""
     probes = [task for task in tasks if task is not None]
-    cancelled = False
+    cancelled: asyncio.CancelledError | None = None
     for task in probes:
         if not task.done():
             task.cancel()
@@ -232,15 +232,16 @@ async def _cancel_probes(*tasks: asyncio.Task | None) -> None:
             break
         try:
             await asyncio.wait(pending)
-        except asyncio.CancelledError:
-            cancelled = True
+        except asyncio.CancelledError as exc:
+            if cancelled is None:
+                cancelled = exc
             for task in pending:
                 task.cancel()
     for task in probes:
         if not task.cancelled():
             task.exception()
-    if cancelled:
-        raise asyncio.CancelledError
+    if cancelled is not None:
+        raise cancelled
 
 
 class Prewarm:
@@ -617,8 +618,9 @@ async def check_secondary_client(client, key: str, channel_id: int,
     member_task = asyncio.create_task(fetch_member())
     history_task: asyncio.Task | None = None
     try:
-        # Let a member check that resolves without network finish first so a
-        # definite failure never starts the history probe.
+        # Let a member check that resolves without suspending finish first, so
+        # synchronous failures skip the history probe. Real I/O failures may
+        # already have started it; the finally block cancels and discards it.
         await asyncio.wait({member_task}, timeout=0)
         if not member_task.done():
             history_task = asyncio.create_task(read_history())
