@@ -173,7 +173,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--limits", default="1,2,3,4,7,0",
                         help="comma-separated connect limits (0 means unbounded)")
     parser.add_argument("--verify", choices=("serial", "overlap", "both"), default="both",
-                        help="member/history verification model (default: both)")
+                        help="verify model (default: both)")
     parser.add_argument("--trials", type=int, default=200)
     parser.add_argument("--seed", type=int, default=20261216)
     parser.add_argument("--json", action="store_true")

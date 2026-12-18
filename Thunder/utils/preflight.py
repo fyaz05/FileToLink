@@ -221,7 +221,7 @@ async def _timed(coro, seconds: int = CHECK_TIMEOUT_SECONDS):
 
 
 async def _cancel_probes(*tasks: asyncio.Task | None) -> None:
-    """Cancel and join probe tasks, consume outcomes, and re-raise outer cancellation."""
+    """Cancel and join probes; re-raise outer cancellation."""
     await cancel_and_join((task for task in tasks if task is not None), reraise_cancel=True)
 
 
@@ -599,9 +599,8 @@ async def check_secondary_client(client, key: str, channel_id: int,
     member_task = asyncio.create_task(fetch_member())
     history_task: asyncio.Task | None = None
     try:
-        # Let a member check that resolves without suspending finish first, so
-        # synchronous failures skip the history probe. Real I/O failures may
-        # already have started it; the finally block cancels and discards it.
+        # Yield once so synchronous failures skip the history probe; I/O
+        # failures may have started it and are cancelled in finally.
         await asyncio.wait({member_task}, timeout=0)
         if not member_task.done():
             history_task = asyncio.create_task(read_history())

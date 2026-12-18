@@ -26,10 +26,8 @@ from Thunder.vars import Var
 PUBLIC_HASH_LENGTH = 20
 _CACHE_TTL_SECONDS = 600
 _CACHE_MAX_ITEMS = 4096
-# Metadata records are cached per process. A replaced record can stay visible to
-# another process for up to _CACHE_TTL_SECONDS without reuse; successful reuse
-# refreshes the entry's expiry. Single-process deployments invalidate in-process
-# on replacement.
+# Per-process metadata cache; other processes see a replaced record until expiry
+# (reuse refreshes it); single-process replacement invalidates in place.
 _INGEST_CLAIM_TTL_SECONDS = 60
 _INGEST_CLAIM_WAIT_SECONDS = 15
 _INGEST_CLAIM_POLL_SECONDS = 0.5
@@ -162,8 +160,7 @@ def _is_newer_record(current: dict[str, Any], incoming: dict[str, Any]) -> bool:
     incoming_ts = _record_updated_at(incoming)
     if current_ts != incoming_ts:
         return current_ts > incoming_ts
-    # Channel message IDs increase with every new message, so a replacement
-    # with an equal timestamp has the higher ID.
+    # Channel message IDs increase, so equal timestamps tie-break by higher ID.
     current_id = current.get("canonical_message_id")
     incoming_id = incoming.get("canonical_message_id")
     if isinstance(current_id, int) and isinstance(incoming_id, int) and current_id != incoming_id:

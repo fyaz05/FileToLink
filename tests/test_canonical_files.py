@@ -1,4 +1,4 @@
-"""Canonical metadata cache invalidation on record replacement."""
+"""Canonical metadata cache invalidation."""
 import asyncio
 import datetime
 from types import SimpleNamespace
@@ -183,7 +183,7 @@ async def test_expired_sibling_cache_entry_is_not_reused(monkeypatch):
     canonical_files._cache_by_hash[HASH] = (expired, record)
     canonical_files._cache_by_message_id[77] = (expired, record)
 
-    # MongoDB truncates datetimes to milliseconds and returns naive UTC.
+    # BSON truncates to milliseconds and returns naive UTC.
     db_record = bson.decode(bson.encode(record))
     calls = []
 
@@ -196,7 +196,7 @@ async def test_expired_sibling_cache_entry_is_not_reused(monkeypatch):
     first = await canonical_files.get_file_by_hash(HASH)
     second = await canonical_files.get_file_by_hash(HASH)
 
-    assert calls == [HASH], "the refreshed record must repopulate the hash cache"
+    assert calls == [HASH]
     assert first is db_record
     assert second is db_record
     assert canonical_files._cache_by_hash[HASH][1] is db_record

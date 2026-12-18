@@ -598,7 +598,7 @@ async def test_secondary_member_and_history_checks_overlap():
 
     client = OverlapClient()
     results = await preflight.check_secondary_client(client, "MULTI_TOKEN1", CHANNEL)
-    assert client.overlapped is True, "history must start while the member call is pending"
+    assert client.overlapped
     assert results[0][0] == preflight.OK
 
 
@@ -625,8 +625,7 @@ async def test_secondary_member_failure_makes_no_history_call(monkeypatch, error
     assert len(results) == 1
     assert results[0][0] == status
     assert any("fetch_member" in name for name in created)
-    assert not any("read_history" in name for name in created), (
-        "a decisive member result must not create the history probe")
+    assert not any("read_history" in name for name in created)
 
 
 async def test_secondary_member_failure_cancels_blocked_history():

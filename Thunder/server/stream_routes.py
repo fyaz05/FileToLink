@@ -434,7 +434,7 @@ async def _serve_media_response(
                             request[HEADERS_SENT_KEY] = True
                         await response.write(chunk)
                 except ConnectionError as e:
-                    logger.debug(f"Media client disconnected: {type(e).__name__}")
+                    logger.debug(f"Client disconnected: {type(e).__name__}")
                     client_disconnected = True
                     break
                 bytes_sent += len(chunk)

@@ -53,7 +53,7 @@ MAX_FILE_REF_RETRIES = 2
 FILE_REFERENCE_ERRORS = (FileReferenceExpired, FileReferenceEmpty, FileReferenceInvalid)
 # Telegram-side failures that say "try again", not "this file does not exist".
 TRANSIENT_STREAM_ERRORS = (TimeoutError, OSError, InternalServerError, ServiceUnavailable)
-# Short TTL bounds edited-message staleness; cap bounds per-client memory.
+# Bounds edited-message staleness and per-client memory.
 MESSAGE_CACHE_TTL_SECONDS = 60
 MESSAGE_CACHE_MAX_ITEMS = 128
 _MESSAGE_CACHE_INVALID_ERRORS = (MessageIdInvalid, ChannelInvalid)

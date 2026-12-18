@@ -280,10 +280,9 @@ inside the bot, not to media delivery. Download responses are long-lived
 origin (`Access-Control-Allow-Origin: *`); preview HTML is not cached. Treat
 every link as a secret and share it only with the intended recipients.
 
-Canonical file metadata is cached per process for 10 minutes without refresh
-(4096 entries); successful reuse refreshes the entry's expiry. Run one bot
-process per database: another process can keep serving a replaced canonical
-message ID until its cache entry expires or is refreshed.
+Canonical metadata is cached per process for 10 minutes without refresh (4096
+entries); reuse refreshes expiry. Run one bot process per database; another
+process can serve a replaced message ID until its entry expires or refreshes.
 
 ### URL Shortening
 

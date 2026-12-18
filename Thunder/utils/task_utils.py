@@ -1,4 +1,4 @@
-"""Cancel and join background tasks without leaking exceptions."""
+"""Cancel and join background tasks."""
 
 import asyncio
 from collections.abc import Iterable
@@ -9,7 +9,7 @@ async def cancel_and_join(
     *,
     reraise_cancel: bool = False,
 ) -> None:
-    """Cancel pending tasks, wait for them, consume outcomes, optionally re-raise cancellation."""
+    """Cancel tasks, consume outcomes, and optionally re-raise cancellation."""
     probes = list(tasks)
     cancelled: asyncio.CancelledError | None = None
     for task in probes:
