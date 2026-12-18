@@ -719,6 +719,24 @@ async def test_client_disconnect_releases_slot(server):
     assert work_loads[0] == 0
 
 
+async def test_write_disconnect_does_not_log_a_server_error(server, monkeypatch, caplog):
+    base, _ = server
+
+    async def resetting_write(self, data, *, drain=True):
+        raise ConnectionResetError("Cannot write to closing transport")
+
+    monkeypatch.setattr(web.StreamResponse, "write", resetting_write)
+    caplog.set_level("ERROR")
+    async with aiohttp.ClientSession() as session:
+        with pytest.raises(aiohttp.ClientError):
+            async with session.get(base) as response:
+                await response.read()
+    await wait_for_release()
+    assert work_loads[0] == 0
+    assert not [record for record in caplog.records
+                if record.levelno >= 40 and "Error handling request" in record.getMessage()]
+
+
 async def test_short_transfer_aborts_and_releases_slot(server):
     """Content-Length is already promised, so ending early must abort rather
     than leave the client waiting for bytes that never arrive."""
