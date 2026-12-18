@@ -620,6 +620,45 @@ async def test_swapped_media_refresh_is_evicted(sleeps):
     assert 42 not in streamer._message_cache
 
 
+async def test_pending_fetch_does_not_overwrite_a_newer_cache_entry(sleeps):
+    class ConcurrentClient:
+        me = None
+        is_bot = True
+        message_cache = {}
+
+        def __init__(self):
+            self.calls = 0
+            self.first_started = asyncio.Event()
+            self.release_first = asyncio.Event()
+
+        async def resolve_peer(self, chat_id):
+            return raw.types.InputPeerChannel(channel_id=1963752582, access_hash=1)
+
+        async def invoke(self, rpc, sleep_threshold=None):
+            self.calls += 1
+            call = self.calls
+            msg_id = rpc.id[0].id
+            if call == 1:
+                self.first_started.set()
+                await self.release_first.wait()
+                return make_raw_channel_messages(msg_id, file_ref=b"ref-1")
+            return make_raw_channel_messages(msg_id, file_ref=b"ref-2")
+
+    client = ConcurrentClient()
+    streamer = streamer_for(client)
+    pending = asyncio.create_task(streamer.get_message(42))
+    await asyncio.wait_for(client.first_started.wait(), timeout=1)
+    streamer._evict_message(42)
+    fresh = await streamer.get_message(42)
+    client.release_first.set()
+    stale = await pending
+
+    assert FileId.decode(stale.document.file_id).file_reference == b"ref-1"
+    assert FileId.decode(fresh.document.file_id).file_reference == b"ref-2"
+    cached = streamer._message_cache[42][1]
+    assert FileId.decode(cached.document.file_id).file_reference == b"ref-2"
+
+
 async def test_exhausted_file_reference_refresh_evicts_the_cached_message(sleeps):
     client = FloodingClient(4, stream_errors=[(0, FileReferenceExpired()) for _ in range(3)])
     streamer = streamer_for(client)

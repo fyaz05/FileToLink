@@ -27,8 +27,9 @@ PUBLIC_HASH_LENGTH = 20
 _CACHE_TTL_SECONDS = 600
 _CACHE_MAX_ITEMS = 4096
 # Metadata records are cached per process. A replaced record can stay visible to
-# another process for at most _CACHE_TTL_SECONDS; single-process deployments
-# invalidate in-process on replacement.
+# another process for up to _CACHE_TTL_SECONDS without reuse; successful reuse
+# refreshes the entry's expiry. Single-process deployments invalidate in-process
+# on replacement.
 _INGEST_CLAIM_TTL_SECONDS = 60
 _INGEST_CLAIM_WAIT_SECONDS = 15
 _INGEST_CLAIM_POLL_SECONDS = 0.5
@@ -132,11 +133,11 @@ def _next_updated_at(previous: Any) -> datetime.datetime:
     return candidate
 
 
-def _live_cached_record(
+def _live_cached_entry(
     cache: OrderedDict[Any, tuple[float, dict[str, Any]]],
     key: Any,
     now: float,
-) -> dict[str, Any] | None:
+) -> tuple[float, dict[str, Any]] | None:
     cached = cache.get(key)
     if cached is None:
         return None
@@ -144,7 +145,16 @@ def _live_cached_record(
     if now - ts > _CACHE_TTL_SECONDS:
         cache.pop(key, None)
         return None
-    return record
+    return cached
+
+
+def _live_cached_record(
+    cache: OrderedDict[Any, tuple[float, dict[str, Any]]],
+    key: Any,
+    now: float,
+) -> dict[str, Any] | None:
+    entry = _live_cached_entry(cache, key, now)
+    return entry[1] if entry is not None else None
 
 
 def _is_newer_record(current: dict[str, Any], incoming: dict[str, Any]) -> bool:
@@ -161,6 +171,24 @@ def _is_newer_record(current: dict[str, Any], incoming: dict[str, Any]) -> bool:
     return False
 
 
+def _repopulate_siblings(record: dict[str, Any], ts: float, now: float) -> None:
+    for cache, key in (
+        (_cache_by_unique_id, record.get("file_unique_id")),
+        (_cache_by_hash, record.get("public_hash")),
+        (_cache_by_message_id, record.get("canonical_message_id")),
+    ):
+        if key is None:
+            continue
+        cached = cache.get(key)
+        if cached is not None:
+            existing_ts, existing = cached
+            if now - existing_ts <= _CACHE_TTL_SECONDS and (
+                existing is record or _is_newer_record(existing, record)
+            ):
+                continue
+        cache[key] = (ts, record)
+
+
 def _remember(record: dict[str, Any]) -> dict[str, Any]:
     global _insert_counter
     now = asyncio.get_running_loop().time()
@@ -168,13 +196,22 @@ def _remember(record: dict[str, Any]) -> dict[str, Any]:
     public_hash = record.get("public_hash")
     canonical_message_id = record.get("canonical_message_id")
 
-    current = None
-    if file_unique_id:
-        current = _live_cached_record(_cache_by_unique_id, file_unique_id, now)
-    if current is None and public_hash:
-        current = _live_cached_record(_cache_by_hash, public_hash, now)
-    if current is not None and current is not record:
+    current_entry = None
+    for cache, key in (
+        (_cache_by_unique_id, file_unique_id),
+        (_cache_by_hash, public_hash),
+    ):
+        if key is None:
+            continue
+        entry = _live_cached_entry(cache, key, now)
+        if entry is not None and (
+            current_entry is None or _is_newer_record(entry[1], current_entry[1])
+        ):
+            current_entry = entry
+    if current_entry is not None and current_entry[1] is not record:
+        current_ts, current = current_entry
         if _is_newer_record(current, record):
+            _repopulate_siblings(current, current_ts, now)
             return current
         previous_message_id = current.get("canonical_message_id")
         if previous_message_id is not None and previous_message_id != canonical_message_id:

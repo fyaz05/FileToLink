@@ -231,3 +231,27 @@ async def test_equal_timestamp_same_record_repopulates_evicted_sibling_cache(mon
 
     assert calls == [HASH]
     assert HASH in canonical_files._cache_by_hash
+
+
+async def test_older_incoming_record_repopulates_missing_hash_cache(monkeypatch):
+    old = make_record(message_id=77)
+    new = make_record(message_id=88, updated_at=datetime.datetime(2026, 1, 2, tzinfo=datetime.UTC))
+    canonical_files._remember(new)
+    original_ts = canonical_files._cache_by_unique_id[UID][0]
+    canonical_files._cache_by_hash.pop(HASH, None)
+    calls = []
+
+    async def fake_get_by_hash(public_hash):
+        calls.append(public_hash)
+        return old
+
+    monkeypatch.setattr(canonical_files.db, "get_file_by_hash", fake_get_by_hash)
+
+    first = await canonical_files.get_file_by_hash(HASH)
+    second = await canonical_files.get_file_by_hash(HASH)
+
+    assert calls == [HASH]
+    assert first is new
+    assert second is new
+    assert canonical_files._cache_by_hash[HASH] == (original_ts, new)
+    assert canonical_files._cache_by_message_id.get(77) is None

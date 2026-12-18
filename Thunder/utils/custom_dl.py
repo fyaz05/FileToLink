@@ -157,12 +157,13 @@ async def _wait_for_flood(
 
 
 class ByteStreamer:
-    __slots__ = ('chat_id', 'client', '_message_cache')
+    __slots__ = ('chat_id', 'client', '_message_cache', '_cache_generation')
 
     def __init__(self, client: Client) -> None:
         self.client = client
         self.chat_id = int(Var.BIN_CHANNEL)
         self._message_cache: OrderedDict[int, tuple[float, Message]] = OrderedDict()
+        self._cache_generation = 0
 
     def _cached_message(self, message_id: int) -> Message | None:
         cached = self._message_cache.get(message_id)
@@ -183,6 +184,7 @@ class ByteStreamer:
 
     def _evict_message(self, message_id: int | None) -> None:
         if message_id is not None:
+            self._cache_generation += 1
             self._message_cache.pop(message_id, None)
 
     async def get_message(
@@ -196,6 +198,7 @@ class ByteStreamer:
         cached = self._cached_message(message_id)
         if cached is not None:
             return cached
+        generation = self._cache_generation
         budget = budget or FloodBudget()
         while True:
             try:
@@ -222,7 +225,8 @@ class ByteStreamer:
         if not message or not message.media:
             self._evict_message(message_id)
             raise FileNotFound(f"Message {message_id} not found")
-        self._remember_message(message_id, message)
+        if generation == self._cache_generation:
+            self._remember_message(message_id, message)
         return message
 
     async def stream_file(

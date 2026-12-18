@@ -607,15 +607,26 @@ async def test_secondary_member_and_history_checks_overlap():
     [(UserNotParticipant(), preflight.FAIL), (OSError("timeout"), preflight.WARN)],
     ids=["not-participant", "transient"],
 )
-async def test_secondary_member_failure_makes_no_history_call(error, status):
+async def test_secondary_member_failure_makes_no_history_call(monkeypatch, error, status):
     class NoHistoryClient(FakeClient):
         async def invoke(self, rpc, sleep_threshold=None):
             raise AssertionError("a decisive member result must not call history")
 
+    created = []
+    real_create_task = asyncio.create_task
+
+    def recording_create_task(coro, *args, **kwargs):
+        created.append(getattr(coro, "__qualname__", ""))
+        return real_create_task(coro, *args, **kwargs)
+
+    monkeypatch.setattr(preflight.asyncio, "create_task", recording_create_task)
     client = NoHistoryClient(member_error=error)
     results = await preflight.check_secondary_client(client, "MULTI_TOKEN1", CHANNEL)
     assert len(results) == 1
     assert results[0][0] == status
+    assert any("fetch_member" in name for name in created)
+    assert not any("read_history" in name for name in created), (
+        "a decisive member result must not create the history probe")
 
 
 async def test_secondary_member_failure_cancels_blocked_history():
