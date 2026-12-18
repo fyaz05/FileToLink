@@ -629,6 +629,143 @@ async def test_if_none_match_handles_quoted_asterisk_strictly(server, header_val
     await wait_for_release()
 
 
+@pytest.mark.parametrize(
+    ("asset_name", "expected_type"),
+    [
+        ("player.js", "application/javascript; charset=utf-8"),
+        ("player.css", "text/css; charset=utf-8"),
+    ],
+)
+async def test_player_asset_negotiation_and_conditional_requests(server, asset_name, expected_type):
+    base, _ = server
+    root = base.rsplit("/", 1)[0]
+    asset_url = f"{root}/assets/{asset_name}"
+    async with aiohttp.ClientSession(auto_decompress=False) as session:
+        async with session.get(asset_url, headers={"Accept-Encoding": "identity"}) as id_resp:
+            assert id_resp.status == 200
+            identity_body = await id_resp.read()
+            id_etag = id_resp.headers["ETag"]
+            assert id_resp.headers["Content-Type"] == expected_type
+            assert "Content-Encoding" not in id_resp.headers
+            assert id_resp.headers["Cache-Control"] == sr.ASSET_CACHE_CONTROL
+            assert id_resp.headers["Vary"] == "Accept-Encoding"
+            assert id_resp.headers["X-Content-Type-Options"] == "nosniff"
+            assert identity_body
+
+        async with session.get(asset_url, headers={"Accept-Encoding": "gzip"}) as gz_resp:
+            assert gz_resp.status == 200
+            assert gz_resp.headers["Content-Type"] == expected_type
+            assert gz_resp.headers["Content-Encoding"] == "gzip"
+            gz_etag = gz_resp.headers["ETag"]
+            assert gz_etag != id_etag
+            assert gz_resp.headers["Vary"] == "Accept-Encoding"
+            assert gz_resp.headers["X-Content-Type-Options"] == "nosniff"
+            assert gzip.decompress(await gz_resp.read()) == identity_body
+
+        for encoding in ("gzip;q=0", "gzip; q=0.000", "gzip;q=0, *;q=1", "*;q=0", "notgzip", "br"):
+            async with session.get(asset_url, headers={"Accept-Encoding": encoding}) as resp:
+                assert resp.status == 200
+                assert "Content-Encoding" not in resp.headers
+                assert resp.headers["ETag"] == id_etag
+                assert await resp.read() == identity_body
+
+        for encoding in ("x-gzip", "gzip;q=0.5, br;q=1", "*", "*;q=0.5", "gzip;q=0.5, *;q=0"):
+            async with session.get(asset_url, headers={"Accept-Encoding": encoding}) as resp:
+                assert resp.status == 200
+                assert resp.headers["Content-Encoding"] == "gzip"
+                assert resp.headers["ETag"] == gz_etag
+                assert gzip.decompress(await resp.read()) == identity_body
+
+        async with session.get(
+            asset_url,
+            headers=[("Accept-Encoding", "deflate"), ("Accept-Encoding", "gzip;q=0")],
+        ) as resp:
+            assert resp.status == 200
+            assert "Content-Encoding" not in resp.headers
+            assert resp.headers["ETag"] == id_etag
+            await resp.read()
+
+        async with session.get(
+            asset_url,
+            headers=[("Accept-Encoding", "deflate"), ("Accept-Encoding", "gzip")],
+        ) as resp:
+            assert resp.status == 200
+            assert resp.headers["Content-Encoding"] == "gzip"
+            assert resp.headers["ETag"] == gz_etag
+            await resp.read()
+
+        async with session.head(asset_url, headers={"Accept-Encoding": "identity"}) as head_resp:
+            assert head_resp.status == 200
+            assert head_resp.headers["Content-Type"] == expected_type
+            assert head_resp.headers["ETag"] == id_etag
+            assert head_resp.headers["Cache-Control"] == sr.ASSET_CACHE_CONTROL
+            assert head_resp.headers["Vary"] == "Accept-Encoding"
+            assert head_resp.headers["X-Content-Type-Options"] == "nosniff"
+            assert head_resp.headers["Content-Length"] == str(len(identity_body))
+            assert await head_resp.read() == b""
+
+        sr._asset_cache.clear()
+        for cond_headers in (
+            [("If-None-Match", gz_etag)],
+            [("If-None-Match", f'"other", , {gz_etag}')],
+            [("If-None-Match", f' , {gz_etag}')],
+            [("If-None-Match", "*")],
+            [("If-None-Match", f"W/{gz_etag}")],
+            [("If-None-Match", '"other"'), ("If-None-Match", gz_etag)],
+        ):
+            async with session.get(
+                asset_url,
+                headers=[*cond_headers, ("Accept-Encoding", "gzip")],
+            ) as resp:
+                assert resp.status == 304
+                assert resp.headers["ETag"] == gz_etag
+                assert resp.headers["Cache-Control"] == sr.ASSET_CACHE_CONTROL
+                assert resp.headers["Vary"] == "Accept-Encoding"
+                assert resp.headers["X-Content-Type-Options"] == "nosniff"
+                assert "Content-Length" not in resp.headers
+                assert await resp.read() == b""
+        assert sr._asset_cache == {}
+
+        # Validators are encoding-specific: gzip ETag must not revalidate identity and vice versa.
+        async with session.get(
+            asset_url,
+            headers={"If-None-Match": id_etag, "Accept-Encoding": "gzip"},
+        ) as mismatch_gz:
+            assert mismatch_gz.status == 200
+            assert mismatch_gz.headers["ETag"] == gz_etag
+            await mismatch_gz.read()
+
+        async with session.get(
+            asset_url,
+            headers={"If-None-Match": gz_etag, "Accept-Encoding": "identity"},
+        ) as mismatch_id:
+            assert mismatch_id.status == 200
+            assert mismatch_id.headers["ETag"] == id_etag
+            await mismatch_id.read()
+
+        async with session.head(
+            asset_url,
+            headers={"If-None-Match": id_etag, "Accept-Encoding": "identity"},
+        ) as head_304:
+            assert head_304.status == 304
+            assert head_304.headers["ETag"] == id_etag
+            assert head_304.headers["Cache-Control"] == sr.ASSET_CACHE_CONTROL
+            assert head_304.headers["Vary"] == "Accept-Encoding"
+            assert head_304.headers["X-Content-Type-Options"] == "nosniff"
+            assert "Content-Length" not in head_304.headers
+            assert await head_304.read() == b""
+
+        for cond in ('"other"', '"*"', 'W/"*"', f"{id_etag}garbage", f"garbage{id_etag}garbage"):
+            async with session.get(asset_url, headers={"If-None-Match": cond}) as miss_resp:
+                assert miss_resp.status == 200
+                await miss_resp.read()
+
+        for blocked in ("missing.js", "req.html"):
+            async with session.get(f"{root}/assets/{blocked}") as missing_resp:
+                assert missing_resp.status == 404
+                await missing_resp.read()
+
+
 async def test_unsatisfiable_range_returns_416(server):
     base, _ = server
     async with aiohttp.ClientSession() as session:

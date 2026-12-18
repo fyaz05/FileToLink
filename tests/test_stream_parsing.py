@@ -237,7 +237,37 @@ class TestInlineMimePolicy:
         assert resolve_media_disposition(query, "video/mp4") == "attachment"
 
 
-class TestIfNoneMatchParsing:
+class TestConditionalAndEncodingParsing:
+    @pytest.mark.parametrize(
+        ("headers", "expected"),
+        [
+            ([], False),
+            (["gzip"], True),
+            (["x-gzip"], True),
+            (["deflate, gzip;q=0.5"], True),
+            (["gzip;q=1.000"], True),
+            (["gzip;q=0"], False),
+            (["gzip; q=0.000"], False),
+            (["gzip;q=0, *;q=1"], False),
+            (["gzip;q=0.5, *;q=0"], True),
+            (["*"], True),
+            (["*;q=0.5"], True),
+            (["*;q=0"], False),
+            (["*, *;q=0"], False),
+            (["*;q=invalid"], False),
+            (["gzip;q=0, gzip;q=1"], False),
+            (["gzip;q=1, gzip;q=0"], False),
+            (["gzip;q=1.5"], False),
+            (["gzip;q=0.0001"], False),
+            (["notgzip"], False),
+            (["br, deflate"], False),
+            (["deflate", "gzip;q=0"], False),
+            (["deflate", "gzip"], True),
+        ],
+    )
+    def test_accepts_gzip(self, headers, expected):
+        assert sr._accepts_gzip(headers) is expected
+
     @pytest.mark.parametrize(
         ("pairs", "expected"),
         [

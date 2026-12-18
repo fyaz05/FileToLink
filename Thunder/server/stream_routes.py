@@ -5,7 +5,7 @@ import gzip
 import hashlib
 import re
 import secrets
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import quote, unquote
@@ -304,6 +304,7 @@ def _media_etag(unique_id: str, disposition: str) -> tuple[str, str]:
 
 
 _ENTITY_TAG_RE = re.compile(r'(?:W/)?"([!\x23-\x7E\x80-\xff]*)"')
+_QVALUE_RE = re.compile(r"^(?:0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?)$")
 
 
 def _if_none_match_matches(request: web.Request, etag_value: str) -> bool:
@@ -339,6 +340,43 @@ def _if_none_match_matches(request: web.Request, etag_value: str) -> bool:
         if candidate == etag_value:
             matched = True
     return matched
+
+
+def _accepts_gzip(header_values: Sequence[str]) -> bool:
+    """Return True when Accept-Encoding allows gzip, x-gzip, or * with a non-zero qvalue."""
+    gzip_q: float | None = None
+    wildcard_q: float | None = None
+    for raw in header_values:
+        for item in raw.split(","):
+            parts = item.split(";")
+            coding = parts[0].strip(" \t").lower()
+            if coding not in ("gzip", "x-gzip", "*"):
+                continue
+            q = 1.0
+            valid = True
+            for param in parts[1:]:
+                key, sep, val = param.partition("=")
+                if not sep or key.strip(" \t").lower() != "q":
+                    continue
+                q_str = val.strip(" \t")
+                if not _QVALUE_RE.fullmatch(q_str):
+                    valid = False
+                    break
+                q = float(q_str)
+            if not valid:
+                continue
+            if coding == "*":
+                wildcard_q = 0.0 if (wildcard_q == 0.0 or q == 0.0) else q
+            else:
+                gzip_q = 0.0 if (gzip_q == 0.0 or q == 0.0) else q
+    if gzip_q is not None:
+        return gzip_q > 0.0
+    return wildcard_q is not None and wildcard_q > 0.0
+
+
+def _read_and_compress_asset(path: Path) -> tuple[bytes, bytes]:
+    raw = path.read_bytes()
+    return raw, gzip.compress(raw, 6)
 
 
 def _not_modified_response(etag: str, *, csp: str | None = None) -> web.Response:
@@ -562,28 +600,16 @@ async def player_asset(request: web.Request):
 
     path = PLAYER_ASSET_DIR / file_name
     try:
-        stat = path.stat()
+        stat = await asyncio.to_thread(path.stat)
     except OSError as e:
         logger.error(f"Player asset missing: {file_name} - {e}")
         raise web.HTTPNotFound(text="Asset not found") from e
 
-    # mtime+size is enough to revalidate a build-time asset.
-    etag = f'"{stat.st_mtime_ns:x}-{stat.st_size:x}"'
-    if etag in request.headers.get("If-None-Match", ""):
-        return web.Response(status=304, headers={"ETag": etag, "Cache-Control": ASSET_CACHE_CONTROL})
-
-    # Cache raw/gzipped bytes per ETag; assets are small and bounded.
-    cached = _asset_cache.get(file_name)
-    if cached is None or cached[0] != etag:
-        try:
-            raw = path.read_bytes()
-        except OSError as e:
-            logger.error(f"Player asset missing: {file_name} - {e}")
-            raise web.HTTPNotFound(text="Asset not found") from e
-        cached = (etag, raw, gzip.compress(raw, 6))
-        _asset_cache[file_name] = cached
-    _, body, compressed = cached
-
+    use_gzip = _accepts_gzip(request.headers.getall("Accept-Encoding", ()))
+    # Distinct strong ETags per encoding (RFC 9110 §8.8.3.3); cache stays keyed by source version.
+    base_etag = f"{stat.st_mtime_ns:x}-{stat.st_size:x}"
+    etag_value = f"{base_etag}-gz" if use_gzip else base_etag
+    etag = f'"{etag_value}"'
     common = {
         "Cache-Control": ASSET_CACHE_CONTROL,
         "ETag": etag,
@@ -591,22 +617,29 @@ async def player_asset(request: web.Request):
         # Gzip is negotiated per response, so the caches must not mix the two.
         "Vary": "Accept-Encoding",
     }
-    if "gzip" in request.headers.get("Accept-Encoding", "").lower():
-        response = web.Response(
-            body=compressed,
-            # charset= is passed separately, so the media type must not carry it.
-            content_type=content_type.split(";", 1)[0],
-            charset="utf-8",
-            headers={**common, "Content-Encoding": "gzip"},
-        )
-    else:
-        response = web.Response(
-            body=body,
-            content_type=content_type.split(";", 1)[0],
-            charset="utf-8",
-            headers=common,
-        )
-    return response
+    if _if_none_match_matches(request, etag_value):
+        return web.Response(status=304, headers=common)
+
+    # Cache raw/gzipped bytes per source ETag; assets are small and bounded.
+    cached = _asset_cache.get(file_name)
+    if cached is None or cached[0] != base_etag:
+        try:
+            raw, compressed = await asyncio.to_thread(_read_and_compress_asset, path)
+        except OSError as e:
+            logger.error(f"Player asset missing: {file_name} - {e}")
+            raise web.HTTPNotFound(text="Asset not found") from e
+        cached = (base_etag, raw, compressed)
+        _asset_cache[file_name] = cached
+    _, body, compressed = cached
+
+    headers = {**common, "Content-Encoding": "gzip"} if use_gzip else common
+    return web.Response(
+        body=compressed if use_gzip else body,
+        # charset= is passed separately, so the media type must not carry it.
+        content_type=content_type.split(";", 1)[0],
+        charset="utf-8",
+        headers=headers,
+    )
 
 
 @routes.get("/", allow_head=True)
