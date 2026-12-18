@@ -50,7 +50,7 @@ Current default `MAX_CONCURRENT_CLIENT_STARTUPS=4` (`0` disables the bound):
 | 16 | serial | 0.428 | 1.115 | 4 | 8 |
 | 16 | overlap | 0.322 | 0.994 | 4 | 4 |
 
-Overlapping the secondary member and history checks (PR-06 P1) cuts first-secondary-ready p95 by ~25% in this model and lowers peak concurrent verifications to the startup bound.
+Overlapping the secondary member and history checks cuts first-secondary-ready p95 by ~25% in this model and lowers peak concurrent verifications to the startup bound.
 
 ## Tuning measurements
 
