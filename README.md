@@ -616,6 +616,9 @@ Your reverse proxy now streams files securely behind Cloudflare!
 
 > **Caching note:** media URLs share a path and differ only by the
 > `?disposition=inline|attachment` query, which changes `Content-Disposition`.
+> Only well-formed `video/*`, `audio/*`, and `image/*` types (excluding SVG and
+> other `+xml` types) honor `inline`; unsafe, unknown, and missing types stay
+> `attachment` even with `?disposition=inline`.
 > Any CDN or proxy cache in front of the bot must key on the full URL including
 > the query string (Cloudflare does by default). If yours ignores query strings,
 > disable caching for media paths or configure the cache key.

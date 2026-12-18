@@ -1,6 +1,8 @@
 """Request parsing, hash validation and range arithmetic."""
 import pytest
 from aiohttp import web
+from aiohttp.test_utils import make_mocked_request
+from multidict import CIMultiDict
 
 from Thunder.bot import work_loads
 from Thunder.server import stream_routes as sr
@@ -9,8 +11,10 @@ from Thunder.server.stream_routes import (
     MAX_CONCURRENT_PER_CLIENT,
     build_content_disposition,
     get_content_disposition,
+    normalize_mime_type,
     parse_media_request,
     parse_range_header,
+    resolve_media_disposition,
     select_optimal_client,
     validate_public_hash,
 )
@@ -162,6 +166,108 @@ class TestContentDisposition:
 
     def test_rejects_unknown_value(self):
         assert get_content_disposition({"disposition": "evil"}) == "attachment"
+
+
+class TestInlineMimePolicy:
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            (None, "application/octet-stream"),
+            ("", "application/octet-stream"),
+            ("   ", "application/octet-stream"),
+            ("; charset=utf-8", "application/octet-stream"),
+            ("VIDEO/MP4 ; codecs=avc1", "video/mp4"),
+            ("Image/SVG+XML; charset=utf-8", "image/svg+xml"),
+            ("text/html; charset=utf-8", "text/html"),
+        ],
+    )
+    def test_normalize_mime_type(self, raw, expected):
+        assert normalize_mime_type(raw) == expected
+
+    @pytest.mark.parametrize(
+        "mime_type",
+        [
+            "video/mp4",
+            "audio/mpeg",
+            "image/png",
+            "VIDEO/MP4; codecs=avc1",
+            "video/mp4 ; codecs=avc1",
+            "image/jpeg",
+            "audio/ogg",
+            "video/x-matroska",
+        ],
+    )
+    def test_allows_safe_inline_media(self, mime_type):
+        assert resolve_media_disposition({"disposition": "inline"}, mime_type) == "inline"
+
+    @pytest.mark.parametrize(
+        "mime_type",
+        [
+            "image/svg+xml",
+            "IMAGE/SVG+XML; charset=utf-8",
+            "image/x-svg+xml",
+            "video/foo+xml",
+            "audio/foo+xml",
+            "text/html",
+            "application/xhtml+xml",
+            "text/xml",
+            "application/javascript",
+            "application/pdf",
+            "application/octet-stream",
+            None,
+            "",
+            "   ",
+            "video/",
+            "video/*",
+            "image/*",
+            "video/mp4/extra",
+            "video/mp4 evil",
+            "video/mp4\n",
+            "notamime",
+        ],
+    )
+    def test_forces_unsafe_and_malformed_types_to_attachment(self, mime_type):
+        assert resolve_media_disposition({"disposition": "inline"}, mime_type) == "attachment"
+
+    @pytest.mark.parametrize(
+        "query",
+        [{}, {"disposition": "attachment"}, {"disposition": "evil"}],
+    )
+    def test_respects_non_inline_requests(self, query):
+        assert resolve_media_disposition(query, "video/mp4") == "attachment"
+
+
+class TestIfNoneMatchParsing:
+    @pytest.mark.parametrize(
+        ("pairs", "expected"),
+        [
+            ([("If-None-Match", "*")], True),
+            ([("If-None-Match", " \t*\t ")], True),
+            ([("If-None-Match", '"abc"')], True),
+            ([("If-None-Match", 'W/"abc"')], True),
+            ([("If-None-Match", '"other", , "abc"')], True),
+            ([("If-None-Match", ' , "abc"')], True),
+            ([("If-None-Match", '"", "abc"')], True),
+            ([("If-None-Match", '"other"'), ("If-None-Match", '"abc"')], True),
+            ([("If-None-Match", "*"), ("If-None-Match", '"abc"')], False),
+            ([("If-None-Match", '"*"')], False),
+            ([("If-None-Match", 'W/"*"')], False),
+            ([("If-None-Match", '"a", "*"')], False),
+            ([("If-None-Match", '"abc"garbage')], False),
+            ([("If-None-Match", '"abc", garbage')], False),
+            ([("If-None-Match", 'garbage, "abc"')], False),
+            ([("If-None-Match", '"other" "abc"')], False),
+            ([("If-None-Match", '"a,b"')], False),
+            ([("If-None-Match", ", ,")], False),
+        ],
+    )
+    def test_if_none_match_matches(self, pairs, expected):
+        req = make_mocked_request("GET", "/", headers=CIMultiDict(pairs))
+        assert sr._if_none_match_matches(req, "abc") is expected
+
+    def test_if_none_match_preserves_comma_inside_opaque_tag(self):
+        req = make_mocked_request("GET", "/", headers=CIMultiDict([("If-None-Match", '"a,b", "c"')]))
+        assert sr._if_none_match_matches(req, "a,b") is True
 
 
 class TestSelectOptimalClient:

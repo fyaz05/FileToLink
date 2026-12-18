@@ -48,6 +48,10 @@ PATTERN_HASH_FIRST = re.compile(
 VALID_HASH_REGEX = re.compile(r'^[a-zA-Z0-9_-]+$')
 VALID_PUBLIC_HASH_REGEX = re.compile(rf'^[0-9a-f]{{{PUBLIC_HASH_LENGTH}}}$')
 VALID_DISPOSITIONS = {"inline", "attachment"}
+# Passive media token grammar without '*'; +xml subtypes are rejected in resolve_media_disposition().
+_SAFE_INLINE_MEDIA_TYPE_RE = re.compile(r"^(?:video|audio|image)/[!#$%&'+\-.^_`|~0-9a-z]+$")
+# Use sandbox alone: default-src 'none' blocks native Chromium MediaDocument playback.
+INLINE_MEDIA_CSP = "sandbox"
 
 MEDIA_CACHE_CONTROL = "public, max-age=31536000"
 MEDIA_ALLOW_HEADERS = "Range, Content-Type, If-None-Match, If-Range"
@@ -194,6 +198,27 @@ def get_content_disposition(query: Mapping[str, str]) -> str:
     return disposition if disposition in VALID_DISPOSITIONS else "attachment"
 
 
+def normalize_mime_type(mime_type: str | None) -> str:
+    """Return lowercased type/subtype without parameters, defaulting to octet-stream."""
+    if not isinstance(mime_type, str):
+        return "application/octet-stream"
+    return mime_type.split(";", 1)[0].strip(" \t").lower() or "application/octet-stream"
+
+
+def _is_safe_inline_mime(normalized: str) -> bool:
+    return bool(
+        _SAFE_INLINE_MEDIA_TYPE_RE.fullmatch(normalized)
+        and not normalized.endswith("+xml")
+    )
+
+
+def resolve_media_disposition(query: Mapping[str, str], mime_type: str | None) -> str:
+    """Honor inline only for safe passive media types; force everything else to attachment."""
+    if get_content_disposition(query) != "inline":
+        return "attachment"
+    return "inline" if _is_safe_inline_mime(normalize_mime_type(mime_type)) else "attachment"
+
+
 class RangeSelection(NamedTuple):
     """Resolved byte range; partial is True only when a Range was honored (206)."""
 
@@ -278,26 +303,56 @@ def _media_etag(unique_id: str, disposition: str) -> tuple[str, str]:
     return value, f'"{value}"'
 
 
+_ENTITY_TAG_RE = re.compile(r'(?:W/)?"([!\x23-\x7E\x80-\xff]*)"')
+
+
 def _if_none_match_matches(request: web.Request, etag_value: str) -> bool:
-    """Weak comparison, as RFC 9110 §13.1.2 requires for If-None-Match."""
-    etags = request.if_none_match
-    if not etags:
+    """Weak comparison across all If-None-Match lines per RFC 9110 §13.1.2."""
+    raw_headers = request.headers.getall("If-None-Match", ())
+    if not raw_headers:
         return False
-    return any(tag.value == "*" or tag.value == etag_value for tag in etags)
+    combined = ", ".join(raw_headers).strip(" \t")
+    if not combined:
+        return False
+    if combined == "*":
+        return True
+
+    length = len(combined)
+    pos = 0
+    matched = False
+    while pos < length:
+        while pos < length and combined[pos] in " \t,":
+            pos += 1
+        if pos >= length:
+            break
+        match = _ENTITY_TAG_RE.match(combined, pos)
+        if match is None:
+            return False
+        candidate = match.group(1)
+        pos = match.end()
+        while pos < length and combined[pos] in " \t":
+            pos += 1
+        if pos < length:
+            if combined[pos] != ",":
+                return False
+            pos += 1
+        if candidate == etag_value:
+            matched = True
+    return matched
 
 
-def _not_modified_response(etag: str) -> web.Response:
+def _not_modified_response(etag: str, *, csp: str | None = None) -> web.Response:
     # No body and no representation headers: aiohttp keeps whatever is set
     # explicitly on a 304, so do not reuse the media header dict.
-    return web.Response(
-        status=304,
-        headers={
-            "ETag": etag,
-            "Cache-Control": MEDIA_CACHE_CONTROL,
-            "Access-Control-Allow-Origin": "*",
-            "Access-Control-Expose-Headers": MEDIA_EXPOSE_HEADERS,
-        },
-    )
+    headers = {
+        "ETag": etag,
+        "Cache-Control": MEDIA_CACHE_CONTROL,
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Expose-Headers": MEDIA_EXPOSE_HEADERS,
+    }
+    if csp:
+        headers["Content-Security-Policy"] = csp
+    return web.Response(status=304, headers=headers)
 
 
 def build_content_disposition(disposition: str, filename: str) -> str:
@@ -325,16 +380,27 @@ async def _serve_media_response(
     if file_size <= 0:
         raise FileNotFound("File size is reported as zero or unavailable.")
 
-    disposition = get_content_disposition(request.query)
+    raw_mime = file_info.get("mime_type")
+    if isinstance(raw_mime, str) and raw_mime.split(";", 1)[0].strip():
+        mime_type = raw_mime
+        normalized_mime = normalize_mime_type(raw_mime)
+    else:
+        mime_type = normalized_mime = "application/octet-stream"
+    disposition = (
+        "inline"
+        if get_content_disposition(request.query) == "inline"
+        and _is_safe_inline_mime(normalized_mime)
+        else "attachment"
+    )
     etag_value, etag = _media_etag(unique_id, disposition)
+    csp = INLINE_MEDIA_CSP if disposition == "inline" else None
 
     # If-None-Match is evaluated before Range (RFC 9110 §13.2.2), so a
     # matching validator wins even over a malformed or unsatisfiable Range.
     if _if_none_match_matches(request, etag_value):
-        return _not_modified_response(etag)
+        return _not_modified_response(etag, csp=csp)
 
-    mime_type = file_info.get('mime_type') or 'application/octet-stream'
-    filename = _resolve_filename(file_info, mime_type, unique_id)
+    filename = _resolve_filename(file_info, normalized_mime, unique_id)
     # Range handling is GET-only (RFC 9110 §14.2): HEAD always describes the
     # full representation and never carries Content-Range.
     range_header = "" if request.method == "HEAD" else request.headers.get("Range", "")
@@ -361,6 +427,8 @@ async def _serve_media_response(
         "X-Content-Type-Options": "nosniff"
     }
 
+    if csp:
+        headers["Content-Security-Policy"] = csp
     if selection.partial:
         headers["Content-Range"] = f"bytes {start}-{end}/{file_size}"
 
