@@ -171,21 +171,21 @@ base64-encoded `config.env` via `CONFIG_ENV_B64` (direct env vars still win).
 
 ### Streaming Dependency Settings
 
-Read by wzgram from the environment; use positive integers; restart after changes.
+Read by wzgram from the environment; restart after changes. `WZGRAM_MAX_READ_AHEAD` accepts `auto` (resolved before wzgram import) or a positive integer; the other variables should be positive integers. Thunder validates `WZGRAM_MAX_READ_AHEAD` at startup; invalid `WZGRAM_DL_*` or `WZGRAM_UPLOAD_*` values fail inside wzgram when a transfer starts.
 
 | Variable | Default | Effect |
 | :--- | :--- | :--- |
-| `WZGRAM_DL_POOL_BOT` | `5` | Media sessions per active transfer per DC (capped at `16`). |
-| `WZGRAM_DL_WORKERS_BOT` | `3` | Chunk workers per pooled media session. |
-| `WZGRAM_DL_RATE_BOT` | `16` | Initial `GetFile` requests/s per transfer; adapts up to `max(rate, 150)`. CDN uses a fixed bucket. |
-| `WZGRAM_DL_BURST_BOT` | `8` | Burst size for the rate buckets. |
-| `WZGRAM_MAX_READ_AHEAD` | `auto` (`max(64, 16 × tokens)`) | 1 MiB read-ahead chunks shared by the event loop; auto scales with token count before wzgram import. |
+| `WZGRAM_DL_POOL_BOT` | `5` | Media sessions requested per transfer and DC; each client/DC shares one pool across its active transfers, capped at `16` sessions. |
+| `WZGRAM_DL_WORKERS_BOT` | `3` | Chunk workers per transfer, up to `WZGRAM_DL_POOL_BOT × WZGRAM_DL_WORKERS_BOT` and bounded by remaining chunks, assigned round-robin across the pool. |
+| `WZGRAM_DL_RATE_BOT` | `16` | Initial `GetFile` requests/s per transfer; adapts up to `max(rate, 150)`. CDN redirects use a fixed bucket. |
+| `WZGRAM_DL_BURST_BOT` | `8` | Burst size for the download buckets (adaptive `GetFile` and fixed CDN). |
+| `WZGRAM_MAX_READ_AHEAD` | `auto` (`max(64, 16 × tokens)`) | 1 MiB read-ahead chunks shared process-wide by all clients; auto scales with token count before wzgram import. |
 
-`save_file` shares the read-ahead budget (1 slot per 512 KiB) and uses upload rates `32`/`32`/`300` for bot/user/premium.
+`save_file` shares the read-ahead budget (1 slot per 512 KiB), uses a fixed burst of `16`, and paces bot uploads with `WZGRAM_UPLOAD_RATE_BOT` and non-premium user uploads with `WZGRAM_UPLOAD_RATE_USER` (both default `32`; adapt up to `max(rate, 300)`); premium user sessions skip pacing.
 
 Thunder uses `max_concurrent_transmissions=1000` and leaves wzgram `rate_limits` unset. Admission allows 8 streams per client (`503 + Retry-After`) and up to `MAX_CONCURRENT_STREAMS_TOTAL` process-wide (`429 + Retry-After`, `0` disables). With the 16-stream minimum cap, global `429` needs at least 3 active clients.
 
-**Tuning:** defaults scale with configured token count `N` (primary plus valid `MULTI_TOKEN` values): stream cap `max(16, N)`, read-ahead `max(64, 16 × N)`. Set `auto` or leave unset for this; set a number to override. Each token sustains about `15 MiB/s`; size tokens to the link (`≈ link MiB/s / 15`). Short 4-chunk requests use ~3 read-ahead slots; long streams use ~15, so auto fits one long stream per token (`80`/`160`/`240`/`400`/`768` for 5/10/15/25/48 tokens).
+**Tuning:** defaults scale with configured token count `N` (primary plus valid `MULTI_TOKEN` slots): stream cap `max(16, N)`, read-ahead `max(64, 16 × N)`. Set `auto` or leave unset for this; set a number to override. Each token sustains about `15 MiB/s`; size tokens to the link (`≈ link MiB/s / 15`). Short 4-chunk requests use ~3 read-ahead slots; long streams use ~15, so auto fits one long stream per token (`80`/`160`/`240`/`400`/`768` for 5/10/15/25/48 tokens).
 
 ## Usage and Commands
 
@@ -643,7 +643,7 @@ Unambiguous values are corrected and reported.
 `/status` exposes cached startup counts only: `server.status` is `ready` or `degraded`,
 and `configuration` has `passed`, `warnings`, `failures`, `indexes_ok`, `ready`, and
 `degraded`. Any warning (including the optional shortener) or failed index build
-degrades readiness; this replaces the old `server.status: "operational"` shape.
+degrades readiness.
 
 **Q: What do I use for the `FQDN` variable?**
 A: It's the public URL or IP address of your bot.

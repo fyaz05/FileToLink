@@ -37,21 +37,16 @@ asyncio.set_event_loop(LOOP)
 DEFAULT_EXECUTOR = ThreadPoolExecutor(thread_name_prefix="thunder")
 LOOP.set_default_executor(DEFAULT_EXECUTOR)
 
-from Thunder.utils.config_values import (
-    ConfigError,
-    ensure_config_env,
-    render_config_error,
-    resolve_config_file,
-)
-
-# Load config before wzgram reads WZGRAM_MAX_READ_AHEAD.
-ensure_config_env()
-
 from aiohttp import web
 from pyrogram import idle
 from pyrogram.errors import MessageNotModified
 
 from Thunder import __version__
+from Thunder.utils.config_values import (
+    ConfigError,
+    render_config_error,
+    resolve_config_file,
+)
 
 try:
     from Thunder.bot import StreamBot, multi_clients, work_loads
@@ -419,7 +414,9 @@ async def start_secondary_clients(base_report: preflight.Report, summary: dict) 
     secondary_report = preflight.Report()
     try:
         await initialize_clients(secondary_report)
-    except Exception as e:
+    except (asyncio.CancelledError, KeyboardInterrupt, GeneratorExit):
+        raise
+    except BaseException as e:
         # A broken secondary must not take the already-serving bot down.
         logger.error(f"   ✖ Secondary client initialization failed: {e}", exc_info=True)
         secondary_report.add("fail", "✖ Secondary client initialization could not finish; see the log.")
@@ -457,7 +454,9 @@ async def check_configuration_only():
                 if not report.failures:
                     try:
                         await initialize_clients(report)
-                    except Exception as e:
+                    except (asyncio.CancelledError, KeyboardInterrupt, GeneratorExit):
+                        raise
+                    except BaseException as e:
                         logger.error(f"Secondary client initialization aborted: {e}", exc_info=True)
                         report.add("fail", "✖ Secondary client initialization could not finish; see the log.")
     finally:

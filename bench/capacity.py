@@ -260,9 +260,8 @@ def remove_instrumentation(rt: SimpleNamespace, active: _Instrumentation) -> Non
 
 
 def _load_runtime() -> SimpleNamespace:
-    from Thunder.utils.config_values import load_config_env
-
-    load_config_env()
+    # Importing Thunder loads config and applies auto tuning before wzgram imports.
+    importlib.import_module("Thunder")
 
     import aiohttp
     import psutil

@@ -220,6 +220,7 @@ def test_configured_token_count_matches_client_slots(monkeypatch):
 def test_explicit_read_ahead_is_not_overwritten_by_previous_auto(monkeypatch):
     from Thunder.utils import tuning
 
+    monkeypatch.setattr(tuning, "_AUTO_READ_AHEAD", None)
     for key in list(os.environ):
         if key.startswith("MULTI_TOKEN"):
             monkeypatch.delenv(key, raising=False)
@@ -227,12 +228,47 @@ def test_explicit_read_ahead_is_not_overwritten_by_previous_auto(monkeypatch):
     monkeypatch.setenv("BOT_TOKEN", "123456:AA" + "x" * 30)
     tuning.apply_auto_read_ahead()
     assert os.environ["WZGRAM_MAX_READ_AHEAD"] == "64"
-    monkeypatch.setenv("WZGRAM_MAX_READ_AHEAD", "64")
+    monkeypatch.setenv("WZGRAM_MAX_READ_AHEAD", "128")
     for index in range(1, 6):
         monkeypatch.setenv(
             f"MULTI_TOKEN{index}", f"{1000 + index}:BB" + "y" * 30)
     tuning.apply_auto_read_ahead()
+    assert os.environ["WZGRAM_MAX_READ_AHEAD"] == "128"
+    tuning.apply_auto_read_ahead()
+    assert os.environ["WZGRAM_MAX_READ_AHEAD"] == "128"
+
+
+def test_auto_read_ahead_recomputes_after_token_count_change(monkeypatch):
+    from Thunder.utils import tuning
+
+    monkeypatch.setattr(tuning, "_AUTO_READ_AHEAD", None)
+    for key in list(os.environ):
+        if key.startswith("MULTI_TOKEN"):
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.delenv("WZGRAM_MAX_READ_AHEAD", raising=False)
+    monkeypatch.setenv("BOT_TOKEN", "123456:AA" + "x" * 30)
+    tuning.apply_auto_read_ahead()
     assert os.environ["WZGRAM_MAX_READ_AHEAD"] == "64"
+    for index in range(1, 6):
+        monkeypatch.setenv(
+            f"MULTI_TOKEN{index}", f"{1000 + index}:BB" + "y" * 30)
+    tuning.apply_auto_read_ahead()
+    assert os.environ["WZGRAM_MAX_READ_AHEAD"] == "96"
+
+
+def test_load_config_env_recomputes_auto_read_ahead_after_token_change():
+    probe = (
+        "import os\n"
+        "from Thunder.utils import config_values as cv\n"
+        "assert os.environ['WZGRAM_MAX_READ_AHEAD'] == '64'\n"
+        "for i in range(1, 6):\n"
+        "    os.environ[f'MULTI_TOKEN{i}'] = f'{1000 + i}:BB' + 'y' * 30\n"
+        "cv.load_config_env()\n"
+        "print('VALUE', os.environ['WZGRAM_MAX_READ_AHEAD'])\n"
+    )
+    result = run({"WZGRAM_MAX_READ_AHEAD": None}, probe)
+    assert result.returncode == 0, result.stderr[-800:]
+    assert "VALUE 96" in result.stdout
 
 
 @pytest.mark.parametrize(("total_tokens", "expected"), [

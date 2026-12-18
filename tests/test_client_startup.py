@@ -657,6 +657,20 @@ async def test_check_report_entries_follow_token_order(monkeypatch):
     ]
 
 
+def test_remove_routing_forgets_streamer_and_cursor():
+    from Thunder.server import stream_routes as sr
+
+    clients_module.multi_clients[1] = object()
+    clients_module.work_loads[1] = 0
+    sr.get_streamer(1)
+    sr._client_last_used[1] = 1
+    clients_module._remove_routing(1)
+    assert 1 not in clients_module.multi_clients
+    assert 1 not in clients_module.work_loads
+    assert 1 not in sr.streamers
+    assert 1 not in sr._client_last_used
+
+
 async def test_reportless_startup_skips_verification_and_publishes(monkeypatch):
     async def fail_check(*_args, **_kwargs):
         raise AssertionError("verification should be skipped without a report")

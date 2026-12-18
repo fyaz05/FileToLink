@@ -1070,6 +1070,47 @@ print("CLEANUP_OK")
 ''')
 
 
+def test_check_mode_reports_secondary_fatal_base_exception():
+    run_probe(r'''
+from types import SimpleNamespace
+import Thunder.__main__ as entry
+
+logs = []
+
+class Bot:
+    async def start(self):
+        return None
+
+    async def get_me(self):
+        return SimpleNamespace(username="bot")
+
+async def verify(report, **_kwargs):
+    return None
+
+async def fatal_secondaries(report):
+    raise SystemExit(0)
+
+entry.StreamBot = Bot()
+entry.preflight.verify_configuration = verify
+entry.initialize_clients = fatal_secondaries
+entry.logger.info = lambda text: logs.append(text)
+entry.logger.error = lambda *args, **kwargs: None
+entry.start_prewarm = lambda: Prewarm()
+try:
+    entry.LOOP.run_until_complete(entry.check_configuration_only())
+except SystemExit as exc:
+    assert exc.code == 1, exc.code
+else:
+    raise AssertionError("check mode should fail")
+text = "\n".join(logs)
+assert "Secondary client initialization" in text
+from Thunder.utils.logger import listener
+listener.stop()
+entry.LOOP.close()
+print("CLEANUP_OK")
+''')
+
+
 def test_check_mode_classifies_primary_token_and_api_rejections():
     run_probe(r'''
 from pyrogram.errors import AccessTokenExpired, AccessTokenInvalid, ApiIdInvalid, Unauthorized
@@ -1815,6 +1856,79 @@ assert "did not start" not in text, text
 assert "Fix them, then restart to apply" in text, text
 assert summary["ready"] is False, summary
 assert summary["degraded"] is True, summary
+from Thunder.utils.logger import listener
+listener.stop()
+entry.LOOP.close()
+print("CLEANUP_OK")
+''')
+
+
+def test_secondary_fatal_base_exception_is_reported_without_crashing_background_task():
+    run_probe(r'''
+import Thunder.__main__ as entry
+from Thunder.utils import preflight
+
+logs = []
+
+async def fatal_secondaries(report):
+    raise SystemExit(0)
+
+entry.initialize_clients = fatal_secondaries
+entry.logger.info = lambda text: logs.append(text)
+entry.logger.error = lambda *args, **kwargs: None
+
+base_report = preflight.Report()
+base_report.add(preflight.OK, "BOT_TOKEN verified")
+summary = {
+    "ready": True,
+    "degraded": False,
+    "passed": 1,
+    "warnings": 0,
+    "failures": 0,
+    "indexes_ok": None,
+}
+entry.LOOP.run_until_complete(entry.start_secondary_clients(base_report, summary))
+text = "\n".join(logs)
+assert "Secondary client initialization could not finish" in text, text
+assert summary["failures"] == 1, summary
+assert summary["ready"] is False, summary
+assert summary["degraded"] is True, summary
+from Thunder.utils.logger import listener
+listener.stop()
+entry.LOOP.close()
+print("CLEANUP_OK")
+''')
+
+
+def test_secondary_keyboard_interrupt_propagates():
+    run_probe(r'''
+import Thunder.__main__ as entry
+from Thunder.utils import preflight
+
+async def interrupted_secondaries(report):
+    raise KeyboardInterrupt
+
+entry.initialize_clients = interrupted_secondaries
+base_report = preflight.Report()
+base_report.add(preflight.OK, "BOT_TOKEN verified")
+summary = {
+    "ready": True,
+    "degraded": False,
+    "passed": 1,
+    "warnings": 0,
+    "failures": 0,
+    "indexes_ok": None,
+}
+task = entry.LOOP.create_task(entry.start_secondary_clients(base_report, summary))
+try:
+    entry.LOOP.run_until_complete(task)
+except KeyboardInterrupt:
+    print("KI_PROPAGATED")
+else:
+    raise AssertionError("KeyboardInterrupt should propagate")
+assert task.done()
+assert isinstance(task.exception(), KeyboardInterrupt)
+assert summary["failures"] == 0, summary
 from Thunder.utils.logger import listener
 listener.stop()
 entry.LOOP.close()

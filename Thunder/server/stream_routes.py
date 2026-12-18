@@ -74,6 +74,12 @@ def reset_selection_state() -> None:
     _selection_sequence = 0
 
 
+def forget_client(client_id: int) -> None:
+    """Drop cached streamer and tie-break state for a removed client."""
+    streamers.pop(client_id, None)
+    _client_last_used.pop(client_id, None)
+
+
 def get_streamer(client_id: int) -> ByteStreamer:
     client = multi_clients[client_id]
     streamer = streamers.get(client_id)
@@ -180,9 +186,6 @@ def select_optimal_client() -> tuple[int, ByteStreamer]:
     streamer = get_streamer(client_id)
     _selection_sequence += 1
     _client_last_used[client_id] = _selection_sequence
-    if len(_client_last_used) > len(work_loads):
-        for stale_id in [cid for cid in _client_last_used if cid not in work_loads]:
-            del _client_last_used[stale_id]
     return client_id, streamer
 
 
