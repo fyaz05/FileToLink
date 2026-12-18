@@ -243,9 +243,12 @@ class TestSelectOptimalClient:
         monkeypatch.setattr(sr, "get_streamer", lambda cid: object())
         assert select_optimal_client()[0] == 0
         work_loads.pop(0)
+        sr.forget_client(0)
         work_loads[2] = 0
         assert select_optimal_client()[0] == 1
+        assert sr._client_last_used == {1: 2}
         assert select_optimal_client()[0] == 2
+        assert sr._client_last_used == {1: 2, 2: 3}
 
     def test_selection_never_changes_primary_load_or_rejected_state(self, monkeypatch):
         work_loads.clear()
@@ -355,3 +358,16 @@ class TestGetStreamer:
         assert replacement is not streamer
         assert replacement.client is second
         assert sr.streamers[1] is replacement
+
+    def test_forget_client_drops_streamer_and_selection_state(self):
+        from Thunder.bot import multi_clients
+
+        client = object()
+        multi_clients[1] = client
+        streamer = sr.get_streamer(1)
+        sr._client_last_used[1] = 7
+        sr.forget_client(1)
+        assert 1 not in sr.streamers
+        assert 1 not in sr._client_last_used
+        assert sr.get_streamer(1) is not streamer
+        assert sr.get_streamer(1).client is client

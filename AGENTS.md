@@ -35,7 +35,7 @@ Plugins: `admin.py`, `common.py`, `stream.py`, `callbacks.py`.
 2. `utils/preflight.py` checks Telegram bot token, channel rights, DB connection/writes, owner, force channel, and shortener (definite failures stop startup; transient failures warn). `$PORT` binds before secondary clients start in a background task, then checks the public URL.
 3. `utils/channel_watch.py` reports access transitions every `CHANNEL_WATCH_INTERVAL` seconds (`0` disables).
 
-`utils/public_host.py` resolves `FQDN` or platform variables and flags missing-host/port drift. Independent checks run concurrently (`gather(..., return_exceptions=True)`); only the channel check waits for a stored message ID. `/doctor` reruns stage 2, public URL, and secondary checks; `--check` skips public URL. Any preflight WARN or failed index build degrades `/status` (`ready: false`) even while serving; this replaces the old `server.status: "operational"` shape.
+`utils/public_host.py` resolves `FQDN` or platform variables and flags missing-host/port drift. Independent checks run concurrently (`gather(..., return_exceptions=True)`); only the channel check waits for a stored message ID. `/doctor` reruns stage 2, public URL, and secondary checks; `--check` skips public URL. Any preflight WARN or failed index build degrades `/status` (`ready: false`) even while serving.
 
 ## Gotchas
 

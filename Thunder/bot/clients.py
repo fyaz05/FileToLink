@@ -2,6 +2,7 @@
 
 import asyncio
 import inspect
+import sys
 from functools import partial
 from typing import NamedTuple
 
@@ -52,6 +53,10 @@ def _remove_routing(client_id: int) -> None:
     work_loads.pop(client_id, None)
     client_keys.pop(client_id, None)
     client_bot_ids.pop(client_id, None)
+    # Lazy lookup avoids importing the server stack for bot-only runs.
+    stream_routes = sys.modules.get("Thunder.server.stream_routes")
+    if stream_routes is not None:
+        stream_routes.forget_client(client_id)
 
 
 def _retain_for_cleanup(client_id: int, client) -> None:
@@ -61,15 +66,24 @@ def _retain_for_cleanup(client_id: int, client) -> None:
         cleanup_registry.pop(client_id, None)
 
 
+def _abandon_client(client_id: int, client) -> None:
+    _remove_routing(client_id)
+    if client is not None:
+        _retain_for_cleanup(client_id, client)
+
+
 def _cancellation_requested() -> bool:
     task = asyncio.current_task()
     return task is not None and task.cancelling() > 0
 
 
+def _log_unexpected_cancellation(client_id: int, stage: str, exc: asyncio.CancelledError) -> None:
+    logger.error(f"Client {client_id} {stage} was cancelled unexpectedly", exc_info=exc)
+
+
 def _unexpected_cancellation(client_id: int, stage: str, exc: asyncio.CancelledError) -> RuntimeError:
-    message = f"Client {client_id} {stage} was cancelled unexpectedly"
-    logger.error(message, exc_info=True)
-    error = RuntimeError(message)
+    _log_unexpected_cancellation(client_id, stage, exc)
+    error = RuntimeError(f"Client {client_id} {stage} was cancelled unexpectedly")
     error.__cause__ = exc
     return error
 
@@ -82,7 +96,7 @@ async def _stop_client_storage(client_id: int, client) -> None:
     except asyncio.CancelledError as exc:
         if _cancellation_requested():
             raise
-        _unexpected_cancellation(client_id, "storage cleanup", exc)
+        _log_unexpected_cancellation(client_id, "storage cleanup", exc)
     except Exception as e:
         logger.error(f"Error closing storage for client {client_id}: {e}", exc_info=True)
 
@@ -102,12 +116,11 @@ async def _close_failed_client(client_id: int, client) -> None:
             except asyncio.CancelledError as exc:
                 if _cancellation_requested():
                     raise
-                _unexpected_cancellation(client_id, stage, exc)
+                _log_unexpected_cancellation(client_id, stage, exc)
             except Exception as exc:
                 logger.error(f"Error {label} failed client {client_id}: {exc}", exc_info=True)
     finally:
-        _remove_routing(client_id)
-        _retain_for_cleanup(client_id, client)
+        _abandon_client(client_id, client)
 
 
 async def cleanup_clients():
@@ -138,8 +151,16 @@ async def cleanup_clients():
                     logger.error(f"Client {client_id} remained active after stop retries")
         await _stop_client_storage(client_id, client)
         if not _client_active(client):
-            _remove_routing(client_id)
-            _retain_for_cleanup(client_id, client)
+            _abandon_client(client_id, client)
+
+
+async def cleanup_abandoned_clients() -> None:
+    """Close retained failed clients without stopping published ones."""
+    for client_id, client in list(cleanup_registry.items()):
+        if multi_clients.get(client_id) is client:
+            cleanup_registry.pop(client_id, None)
+            continue
+        await _close_failed_client(client_id, client)
 
 
 class _StartupOutcome(NamedTuple):
@@ -264,9 +285,7 @@ async def initialize_clients(report=None):
                     semaphore.release()
         except asyncio.CancelledError as exc:
             if _cancellation_requested():
-                if client is not None:
-                    _remove_routing(client_id)
-                    _retain_for_cleanup(client_id, client)
+                _abandon_client(client_id, client)
                 raise
             normalized = _unexpected_cancellation(client_id, "start", exc)
             if client is None:
@@ -280,9 +299,7 @@ async def initialize_clients(report=None):
                 return _StartupOutcome(None, e, None, None)
             return await fail_start(client_id, client, e)
         except BaseException as exc:
-            if client is not None:
-                _remove_routing(client_id)
-                _retain_for_cleanup(client_id, client)
+            _abandon_client(client_id, client)
             return _StartupOutcome(client, None, None, None, exc)
         print(f"   ◎ Client ID {client_id} started")
 
@@ -295,16 +312,14 @@ async def initialize_clients(report=None):
                 client, key, Var.BIN_CHANNEL, token_bot_id(token), reuse_me=True)
         except asyncio.CancelledError as exc:
             if _cancellation_requested():
-                _remove_routing(client_id)
-                _retain_for_cleanup(client_id, client)
+                _abandon_client(client_id, client)
                 raise
             normalized = _unexpected_cancellation(client_id, "check", exc)
             return _StartupOutcome(client, None, None, normalized)
         except Exception as exc:
             return _StartupOutcome(client, None, None, exc)
         except BaseException as exc:
-            _remove_routing(client_id)
-            _retain_for_cleanup(client_id, client)
+            _abandon_client(client_id, client)
             return _StartupOutcome(client, None, None, None, exc)
 
         if not any(status == FAIL for status, _text in check_results):
@@ -319,8 +334,7 @@ async def initialize_clients(report=None):
         except BaseException as exc:
             client = cleanup_registry.get(client_id)
             if client is not None:
-                _remove_routing(client_id)
-                _retain_for_cleanup(client_id, client)
+                _abandon_client(client_id, client)
             return _StartupOutcome(client, None, None, None, exc)
 
     tasks = [
@@ -359,9 +373,7 @@ async def initialize_clients(report=None):
         if outcome.start_error is not None:
             _record_start_error(key, outcome.start_error)
         if outcome.fatal_error is not None:
-            _remove_routing(client_id)
-            if outcome.client is not None:
-                _retain_for_cleanup(client_id, outcome.client)
+            _abandon_client(client_id, outcome.client)
             if fatal_error is None:
                 fatal_error = outcome.fatal_error
             continue
@@ -370,8 +382,7 @@ async def initialize_clients(report=None):
         client = outcome.client
 
         if outcome.check_error is not None:
-            _remove_routing(client_id)
-            _retain_for_cleanup(client_id, client)
+            _abandon_client(client_id, client)
             if first_error is None:
                 first_error = outcome.check_error
             else:

@@ -74,6 +74,12 @@ def reset_selection_state() -> None:
     _selection_sequence = 0
 
 
+def forget_client(client_id: int) -> None:
+    """Drop cached streamer and tie-break state for a removed client."""
+    streamers.pop(client_id, None)
+    _client_last_used.pop(client_id, None)
+
+
 def get_streamer(client_id: int) -> ByteStreamer:
     client = multi_clients[client_id]
     streamer = streamers.get(client_id)

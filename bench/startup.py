@@ -37,7 +37,7 @@ def make_trial(rng: random.Random, tokens: int) -> Trial:
     return Trial(connect, verify)
 
 
-def simulate_current(trial: Trial) -> dict[str, Any]:
+def simulate_unbounded(trial: Trial) -> dict[str, Any]:
     """All starts overlap; verification and publication happen after all starts finish."""
     all_started = max(trial.connect)
     publish = all_started + max(trial.verify)
@@ -108,9 +108,9 @@ def run_tokens(tokens: int, limits: list[int], trials: int, seed: int) -> list[d
     samples = [make_trial(rng, tokens) for _ in range(trials)]
 
     rows: list[dict[str, Any]] = []
-    current = [simulate_current(sample) for sample in samples]
+    current = [simulate_unbounded(sample) for sample in samples]
     rows.append({
-        "label": "main (current)",
+        "label": "unbounded",
         "limit": None,
         "first_ready_p95": percentile([r["first_ready"] for r in current], 95),
         "all_ready_p95": percentile([r["all_ready"] for r in current], 95),
@@ -124,7 +124,7 @@ def run_tokens(tokens: int, limits: list[int], trials: int, seed: int) -> list[d
         bounded = [simulate_bounded(sample, limit) for sample in samples]
         label = "unbounded" if limit <= 0 else str(limit)
         rows.append({
-            "label": f"candidate limit={label}",
+            "label": f"limit={label}",
             "limit": limit,
             "first_ready_p95": percentile([r["first_ready"] for r in bounded], 95),
             "all_ready_p95": percentile([r["all_ready"] for r in bounded], 95),

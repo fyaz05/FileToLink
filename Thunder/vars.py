@@ -6,7 +6,6 @@ from Thunder.utils.config_values import (
     PROBLEMS,
     ConfigError,
     bool_env,
-    ensure_config_env,
     int_env,
     int_set_env,
     is_valid_host,
@@ -22,8 +21,6 @@ from Thunder.utils.public_host import (
     resolve_public_host,
 )
 from Thunder.utils.tuning import auto_env_int, auto_stream_cap
-
-ensure_config_env()
 
 
 class Var:

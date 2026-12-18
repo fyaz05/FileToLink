@@ -260,9 +260,8 @@ def remove_instrumentation(rt: SimpleNamespace, active: _Instrumentation) -> Non
 
 
 def _load_runtime() -> SimpleNamespace:
-    from Thunder.utils.config_values import load_config_env
-
-    load_config_env()
+    # Importing Thunder loads config and applies auto tuning before wzgram imports.
+    importlib.import_module("Thunder")
 
     import aiohttp
     import psutil
@@ -621,21 +620,24 @@ async def _cleanup_benchmark(
     runner: Any,
     active: _Instrumentation,
 ) -> None:
-    async def step(action: Callable[[], Awaitable[Any]]) -> None:
+    async def step(label: str, action: Callable[[], Awaitable[Any]]) -> None:
         try:
             await action()
-        except Exception:
-            pass
+        except Exception as exc:
+            print(
+                f"cleanup {label} failed: {type(exc).__name__}: {safe_text(str(exc))}",
+                file=sys.stderr,
+            )
 
     if runner is not None:
-        await step(runner.cleanup)
-    await step(rt.cleanup_clients)
+        await step("runner", runner.cleanup)
+    await step("clients", rt.cleanup_clients)
     if getattr(rt.StreamBot, "is_initialized", False) or getattr(rt.StreamBot, "is_connected", False):
-        await step(lambda: rt.with_flood_retry(lambda: rt.StreamBot.stop()))
-    await step(lambda: rt.close_client_storage(rt.StreamBot))
-    await step(rt.drain_background_touch_tasks)
-    await step(rt.db.close)
-    await step(rt.close_shortener)
+        await step("bot stop", lambda: rt.with_flood_retry(lambda: rt.StreamBot.stop()))
+    await step("client storage", lambda: rt.close_client_storage(rt.StreamBot))
+    await step("background touches", rt.drain_background_touch_tasks)
+    await step("database", rt.db.close)
+    await step("shortener", rt.close_shortener)
     remove_instrumentation(rt, active)
 
 
@@ -732,8 +734,7 @@ async def amain(rt: SimpleNamespace, args: argparse.Namespace) -> int:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--message-id", type=int,
-                        default=int(os.getenv("BENCH_MESSAGE_ID", "0") or 0),
+    parser.add_argument("--message-id", type=int, default=None,
                         help="streamable media message ID in BIN_CHANNEL")
     parser.add_argument("--clients", default="1,4,8", help="comma-separated client counts")
     parser.add_argument("--streams", default="1,8,16,32",
@@ -746,7 +747,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="run one throwaway round before measuring")
     parser.add_argument("--warmup-clients", type=int, default=8)
     parser.add_argument("--json", action="store_true", help="emit JSON instead of Markdown")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.message_id is None:
+        raw_message_id = os.getenv("BENCH_MESSAGE_ID", "0").strip() or "0"
+        try:
+            args.message_id = int(raw_message_id)
+        except ValueError:
+            parser.error(f"BENCH_MESSAGE_ID must be an integer, not {raw_message_id!r}")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:

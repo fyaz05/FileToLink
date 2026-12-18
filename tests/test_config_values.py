@@ -178,7 +178,26 @@ def test_read_ahead_rejects_invalid_values(value):
     assert "positive" in text
 
 
-def test_configured_token_count_deduplicates_and_skips_invalid(monkeypatch):
+def test_read_ahead_rejects_oversized_values():
+    text = problems({"WZGRAM_MAX_READ_AHEAD": "9" * 5000})
+    assert "WZGRAM_MAX_READ_AHEAD" in text
+    assert "too large" in text
+
+
+def test_oversized_read_ahead_falls_back_to_auto():
+    result = run(
+        {"WZGRAM_MAX_READ_AHEAD": "9" * 5000},
+        "import os; from Thunder.utils import config_values as cv, tuning; "
+        "tuning.apply_auto_read_ahead(); "
+        "print('VALUE', os.environ.get('WZGRAM_MAX_READ_AHEAD')); "
+        "print('PROBLEMS', cv.PROBLEMS)",
+    )
+    assert result.returncode == 0, result.stderr[-800:]
+    assert "VALUE 64" in result.stdout
+    assert "WZGRAM_MAX_READ_AHEAD is too large" in result.stdout
+
+
+def test_configured_token_count_matches_client_slots(monkeypatch):
     from Thunder.utils import tuning
 
     for key in list(os.environ):
@@ -186,15 +205,70 @@ def test_configured_token_count_deduplicates_and_skips_invalid(monkeypatch):
             monkeypatch.delenv(key, raising=False)
     primary = "123456:AA" + "x" * 30
     monkeypatch.setenv("BOT_TOKEN", primary)
-    monkeypatch.setenv("MULTI_TOKEN1", primary)
-    monkeypatch.setenv("MULTI_TOKEN2", "654321:BB" + "y" * 30)
-    monkeypatch.setenv("MULTI_TOKEN3", "")
+    for index in range(1, 5):
+        monkeypatch.setenv(f"MULTI_TOKEN{index}", primary)
+    monkeypatch.setenv("MULTI_TOKEN5", "654321:BB" + "y" * 30)
+    monkeypatch.setenv("MULTI_TOKEN6", "")
     monkeypatch.setenv("MULTI_TOKENBAD", "789012:CC" + "z" * 30)
-    assert tuning.configured_token_count() == 2
+    assert tuning.configured_token_count() == 6
     assert tuning.auto_stream_cap() == 16
-    assert tuning.auto_read_ahead() == 64
+    assert tuning.auto_read_ahead() == 96
     assert tuning.auto_stream_cap(25) == 25
     assert tuning.auto_read_ahead(25) == 400
+
+
+def test_explicit_read_ahead_is_not_overwritten_by_previous_auto(monkeypatch):
+    from Thunder.utils import tuning
+
+    monkeypatch.setattr(tuning, "_AUTO_READ_AHEAD", None)
+    for key in list(os.environ):
+        if key.startswith("MULTI_TOKEN"):
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.delenv("WZGRAM_MAX_READ_AHEAD", raising=False)
+    monkeypatch.setenv("BOT_TOKEN", "123456:AA" + "x" * 30)
+    tuning.apply_auto_read_ahead()
+    assert os.environ["WZGRAM_MAX_READ_AHEAD"] == "64"
+    monkeypatch.setenv("WZGRAM_MAX_READ_AHEAD", "128")
+    for index in range(1, 6):
+        monkeypatch.setenv(
+            f"MULTI_TOKEN{index}", f"{1000 + index}:BB" + "y" * 30)
+    tuning.apply_auto_read_ahead()
+    assert os.environ["WZGRAM_MAX_READ_AHEAD"] == "128"
+    tuning.apply_auto_read_ahead()
+    assert os.environ["WZGRAM_MAX_READ_AHEAD"] == "128"
+
+
+def test_auto_read_ahead_recomputes_after_token_count_change(monkeypatch):
+    from Thunder.utils import tuning
+
+    monkeypatch.setattr(tuning, "_AUTO_READ_AHEAD", None)
+    for key in list(os.environ):
+        if key.startswith("MULTI_TOKEN"):
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.delenv("WZGRAM_MAX_READ_AHEAD", raising=False)
+    monkeypatch.setenv("BOT_TOKEN", "123456:AA" + "x" * 30)
+    tuning.apply_auto_read_ahead()
+    assert os.environ["WZGRAM_MAX_READ_AHEAD"] == "64"
+    for index in range(1, 6):
+        monkeypatch.setenv(
+            f"MULTI_TOKEN{index}", f"{1000 + index}:BB" + "y" * 30)
+    tuning.apply_auto_read_ahead()
+    assert os.environ["WZGRAM_MAX_READ_AHEAD"] == "96"
+
+
+def test_load_config_env_recomputes_auto_read_ahead_after_token_change():
+    probe = (
+        "import os\n"
+        "from Thunder.utils import config_values as cv\n"
+        "assert os.environ['WZGRAM_MAX_READ_AHEAD'] == '64'\n"
+        "for i in range(1, 6):\n"
+        "    os.environ[f'MULTI_TOKEN{i}'] = f'{1000 + i}:BB' + 'y' * 30\n"
+        "cv.load_config_env()\n"
+        "print('VALUE', os.environ['WZGRAM_MAX_READ_AHEAD'])\n"
+    )
+    result = run({"WZGRAM_MAX_READ_AHEAD": None}, probe)
+    assert result.returncode == 0, result.stderr[-800:]
+    assert "VALUE 96" in result.stdout
 
 
 @pytest.mark.parametrize(("total_tokens", "expected"), [
@@ -231,6 +305,26 @@ def test_read_ahead_accepts_auto_keyword(tmp_path, module):
     probe = (
         "import importlib; "
         f"importlib.import_module({module!r}); "
+        "from pyrogram.client import Client; "
+        "print('VALUE', Client.MAX_READ_AHEAD_CHUNKS); "
+        "from Thunder.utils import logger as thunder_logger; "
+        "thunder_logger.listener.stop(); "
+        "getattr(thunder_logger.file_handler, 'close', lambda: None)()"
+    )
+    result = run(overrides, probe)
+    assert result.returncode == 0, result.stderr[-800:]
+    assert "VALUE 80" in result.stdout
+
+
+def test_direct_module_import_normalizes_read_ahead_before_wzgram(tmp_path):
+    overrides = {
+        "WZGRAM_MAX_READ_AHEAD": "auto",
+        "LOG_DIR": str(tmp_path / "logs"),
+        "SESSION_DIR": str(tmp_path / "sessions"),
+        **_multi_token_overrides(5),
+    }
+    probe = (
+        "from Thunder.utils.custom_dl import ByteStreamer; "
         "from pyrogram.client import Client; "
         "print('VALUE', Client.MAX_READ_AHEAD_CHUNKS); "
         "from Thunder.utils import logger as thunder_logger; "
