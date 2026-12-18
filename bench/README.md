@@ -35,7 +35,7 @@ With 16 admitted streams: read-ahead peaks at 49 (<64), setup at 16, GetFile RPC
 
 ## Secondary startup simulation
 
-`startup.py` simulates unbounded all-at-once startup vs bounded connect pipelines (`limit` concurrent starts; verify/publish begin per client). Latencies: connect 0.20 ±0.03 s, membership 0.12 ±0.02 s, history 0.11 ±0.02 s (membership/history serial per client), 200 trials, seed 20261216.
+`startup.py` simulates unbounded all-at-once startup vs bounded connect pipelines (`limit` concurrent starts; verify/publish begin per client). Latencies: connect 0.20 ±0.03 s, membership 0.12 ±0.02 s, history 0.11 ±0.02 s, 200 trials, seed 20261216. `--verify serial|overlap|both` (default `both`) models member and history as serial (`member + history`) or overlapped (`max(member, history)`).
 
 ```bash
 python bench/startup.py --tokens 7,16 --limits 4
@@ -43,10 +43,14 @@ python bench/startup.py --tokens 7,16 --limits 4
 
 Current default `MAX_CONCURRENT_CLIENT_STARTUPS=4` (`0` disables the bound):
 
-| tokens | first secondary ready p95 s | all clients ready p95 s | peak concurrent starts | peak concurrent verifications |
-| ---: | ---: | ---: | ---: | ---: |
-| 7 | 0.430 | 0.680 | 4 | 7 |
-| 16 | 0.427 | 1.119 | 4 | 8 |
+| tokens | verify | first secondary ready p95 s | all clients ready p95 s | peak concurrent starts | peak concurrent verifications |
+| ---: | :--- | ---: | ---: | ---: | ---: |
+| 7 | serial | 0.430 | 0.687 | 4 | 7 |
+| 7 | overlap | 0.323 | 0.572 | 4 | 4 |
+| 16 | serial | 0.428 | 1.115 | 4 | 8 |
+| 16 | overlap | 0.322 | 0.994 | 4 | 4 |
+
+Overlapping the secondary member and history checks (PR-06 P1) cuts first-secondary-ready p95 by ~25% in this model and lowers peak concurrent verifications to the startup bound.
 
 ## Tuning measurements
 

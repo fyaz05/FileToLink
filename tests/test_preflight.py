@@ -576,6 +576,116 @@ async def test_secondary_reuse_me_falls_back_to_live_call_for_fakes():
     assert results[0][0] == preflight.OK
 
 
+async def test_secondary_member_and_history_checks_overlap():
+    history_started = asyncio.Event()
+
+    class OverlapClient(FakeClient):
+        def __init__(self):
+            super().__init__(member_result=chat_member(ChatMemberStatus.ADMINISTRATOR))
+            self.overlapped = False
+
+        async def get_chat_member(self, chat_id, user_id):
+            try:
+                await asyncio.wait_for(history_started.wait(), timeout=0.5)
+                self.overlapped = True
+            except TimeoutError:
+                pass
+            return await super().get_chat_member(chat_id, user_id)
+
+        async def invoke(self, rpc, sleep_threshold=None):
+            history_started.set()
+            return await super().invoke(rpc, sleep_threshold)
+
+    client = OverlapClient()
+    results = await preflight.check_secondary_client(client, "MULTI_TOKEN1", CHANNEL)
+    assert client.overlapped is True, "history must start while the member call is pending"
+    assert results[0][0] == preflight.OK
+
+
+@pytest.mark.parametrize(
+    ("error", "status"),
+    [(UserNotParticipant(), preflight.FAIL), (OSError("timeout"), preflight.WARN)],
+    ids=["not-participant", "transient"],
+)
+async def test_secondary_member_failure_makes_no_history_call(error, status):
+    class NoHistoryClient(FakeClient):
+        async def invoke(self, rpc, sleep_threshold=None):
+            raise AssertionError("a decisive member result must not call history")
+
+    client = NoHistoryClient(member_error=error)
+    results = await preflight.check_secondary_client(client, "MULTI_TOKEN1", CHANNEL)
+    assert len(results) == 1
+    assert results[0][0] == status
+
+
+async def test_secondary_member_failure_cancels_blocked_history():
+    history_started = asyncio.Event()
+
+    class BlockedHistoryClient(FakeClient):
+        async def get_chat_member(self, chat_id, user_id):
+            await asyncio.wait_for(history_started.wait(), timeout=0.5)
+            return chat_member(ChatMemberStatus.MEMBER)
+
+        async def invoke(self, rpc, sleep_threshold=None):
+            history_started.set()
+            await asyncio.Event().wait()
+
+    results = await asyncio.wait_for(
+        preflight.check_secondary_client(BlockedHistoryClient(), "MULTI_TOKEN1", CHANNEL),
+        timeout=2,
+    )
+    assert results[0][0] == preflight.FAIL
+    assert "not an administrator" in results[0][1]
+
+
+@pytest.mark.parametrize(
+    ("error", "status", "fragment"),
+    [
+        (ChatAdminRequired(), preflight.FAIL, "cannot read BIN_CHANNEL"),
+        (OSError("timeout"), preflight.WARN, "history read could not be checked"),
+        (TypeError("bad call"), preflight.WARN, "check itself failed"),
+    ],
+    ids=["definite", "transient", "misuse"],
+)
+async def test_secondary_history_failures_keep_their_classification(error, status, fragment):
+    class HistoryErrorClient(FakeClient):
+        async def invoke(self, rpc, sleep_threshold=None):
+            raise error
+
+    client = HistoryErrorClient(member_result=chat_member(ChatMemberStatus.ADMINISTRATOR))
+    results = await preflight.check_secondary_client(client, "MULTI_TOKEN1", CHANNEL)
+    assert len(results) == 1
+    assert results[0][0] == status
+    assert fragment in results[0][1]
+
+
+async def test_secondary_check_outer_cancellation_propagates():
+    started = asyncio.Event()
+
+    class BlockingHistoryClient(FakeClient):
+        async def invoke(self, rpc, sleep_threshold=None):
+            started.set()
+            await asyncio.Event().wait()
+
+    client = BlockingHistoryClient(member_result=chat_member(ChatMemberStatus.ADMINISTRATOR))
+    task = asyncio.create_task(
+        preflight.check_secondary_client(client, "MULTI_TOKEN1", CHANNEL))
+    await asyncio.wait_for(started.wait(), timeout=1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=1)
+
+
+async def test_secondary_history_cancelled_error_propagates():
+    class CancellingHistoryClient(FakeClient):
+        async def invoke(self, rpc, sleep_threshold=None):
+            raise asyncio.CancelledError
+
+    client = CancellingHistoryClient(member_result=chat_member(ChatMemberStatus.ADMINISTRATOR))
+    with pytest.raises(asyncio.CancelledError):
+        await preflight.check_secondary_client(client, "MULTI_TOKEN1", CHANNEL)
+
+
 @pytest.mark.parametrize(
     "error_cls",
     [Unauthorized, AccessTokenInvalid, AccessTokenExpired],

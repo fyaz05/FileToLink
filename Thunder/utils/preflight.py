@@ -219,6 +219,30 @@ async def _timed(coro, seconds: int = CHECK_TIMEOUT_SECONDS):
     return await asyncio.wait_for(coro, timeout=seconds)
 
 
+async def _cancel_probes(*tasks: asyncio.Task | None) -> None:
+    """Cancel and join probe tasks, consume outcomes, and re-raise outer cancellation."""
+    probes = [task for task in tasks if task is not None]
+    cancelled = False
+    for task in probes:
+        if not task.done():
+            task.cancel()
+    while True:
+        pending = {task for task in probes if not task.done()}
+        if not pending:
+            break
+        try:
+            await asyncio.wait(pending)
+        except asyncio.CancelledError:
+            cancelled = True
+            for task in pending:
+                task.cancel()
+    for task in probes:
+        if not task.cancelled():
+            task.exception()
+    if cancelled:
+        raise asyncio.CancelledError
+
+
 class Prewarm:
     """Cold probes started before verification consumes them."""
 
@@ -584,41 +608,63 @@ async def check_secondary_client(client, key: str, channel_id: int,
 
     name = f"@{me.username}" if getattr(me, "username", None) else f"id {me.id}"
 
-    try:
-        member = await _timed(client.get_chat_member(channel_id, "me"))
-    except UserNotParticipant:
-        return [(FAIL, MSG_PREFLIGHT_SECONDARY_NOT_IN_CHANNEL.format(
-            key=key, name=name, channel_id=channel_id))]
-    except Exception as e:
-        if is_transient(e):
-            return [(WARN, f"⚠ {key} {name}: channel access could not be checked "
-                           f"({_describe(e, 'Telegram')}).")]
-        return [(FAIL, MSG_PREFLIGHT_SECONDARY_CHANNEL_DENIED.format(
-            key=key, name=name, channel_id=channel_id))]
+    async def fetch_member():
+        return await _timed(client.get_chat_member(channel_id, "me"))
 
-    privileges = getattr(member, "privileges", None)
-    if getattr(member, "status", None) not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER):
-        return [(FAIL, MSG_PREFLIGHT_SECONDARY_NOT_ADMIN.format(key=key, name=name))]
-    if getattr(privileges, "can_post_messages", None) is False:
-        try:
-            if await _timed(_is_broadcast_target(client, member, channel_id)):
-                return [(FAIL, MSG_PREFLIGHT_SECONDARY_POST_DISABLED.format(key=key, name=name))]
-        except Exception as e:
-            return [(WARN, f"⚠ {key} {name}: posting right could not be checked "
-                           f"({_describe(e, 'Telegram')}).")]
-
-    try:
+    async def read_history():
         await _timed(_can_read_history(client, channel_id))
-    except Exception as e:
-        if isinstance(e, (TypeError, AttributeError)):
-            logger.error(f"Preflight read check misused the client: {e}", exc_info=True)
-            return [(WARN, f"⚠ {key} {name}: history could not be checked "
-                           "(the check itself failed; see the log).")]
-        if not is_transient(e):
-            return [(FAIL, MSG_PREFLIGHT_SECONDARY_UNREADABLE.format(key=key, name=name))]
-        return [(WARN, f"⚠ {key} {name}: history read could not be checked "
-                       f"({_describe(e, 'Telegram')}).")]
-    return [(OK, f"{key} {name}: administrator, can post, can read")]
+
+    member_task = asyncio.create_task(fetch_member())
+    history_task: asyncio.Task | None = None
+    try:
+        # Let a member check that resolves without network finish first so a
+        # definite failure never starts the history probe.
+        await asyncio.wait({member_task}, timeout=0)
+        if not member_task.done():
+            history_task = asyncio.create_task(read_history())
+
+        try:
+            member = await member_task
+        except UserNotParticipant:
+            return [(FAIL, MSG_PREFLIGHT_SECONDARY_NOT_IN_CHANNEL.format(
+                key=key, name=name, channel_id=channel_id))]
+        except Exception as e:
+            if is_transient(e):
+                return [(WARN, f"⚠ {key} {name}: channel access could not be checked "
+                               f"({_describe(e, 'Telegram')}).")]
+            return [(FAIL, MSG_PREFLIGHT_SECONDARY_CHANNEL_DENIED.format(
+                key=key, name=name, channel_id=channel_id))]
+
+        privileges = getattr(member, "privileges", None)
+        if getattr(member, "status", None) not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER):
+            return [(FAIL, MSG_PREFLIGHT_SECONDARY_NOT_ADMIN.format(key=key, name=name))]
+        if getattr(privileges, "can_post_messages", None) is False:
+            try:
+                if await _timed(_is_broadcast_target(client, member, channel_id)):
+                    return [(FAIL, MSG_PREFLIGHT_SECONDARY_POST_DISABLED.format(key=key, name=name))]
+            except Exception as e:
+                return [(WARN, f"⚠ {key} {name}: posting right could not be checked "
+                               f"({_describe(e, 'Telegram')}).")]
+
+        try:
+            if history_task is None:
+                await _timed(_can_read_history(client, channel_id))
+            else:
+                await history_task
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            if isinstance(e, (TypeError, AttributeError)):
+                logger.error(f"Preflight read check misused the client: {e}", exc_info=True)
+                return [(WARN, f"⚠ {key} {name}: history could not be checked "
+                               "(the check itself failed; see the log).")]
+            if not is_transient(e):
+                return [(FAIL, MSG_PREFLIGHT_SECONDARY_UNREADABLE.format(key=key, name=name))]
+            return [(WARN, f"⚠ {key} {name}: history read could not be checked "
+                           f"({_describe(e, 'Telegram')}).")]
+        return [(OK, f"{key} {name}: administrator, can post, can read")]
+    finally:
+        await _cancel_probes(history_task, member_task)
 
 
 # -- database -------------------------------------------------------------------
