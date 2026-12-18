@@ -53,6 +53,7 @@ def _remove_routing(client_id: int) -> None:
     work_loads.pop(client_id, None)
     client_keys.pop(client_id, None)
     client_bot_ids.pop(client_id, None)
+    Var.MULTI_CLIENT = len(multi_clients) > 1
     # Lazy lookup avoids importing the server stack for bot-only runs.
     stream_routes = sys.modules.get("Thunder.server.stream_routes")
     if stream_routes is not None:
