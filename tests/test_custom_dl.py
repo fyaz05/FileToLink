@@ -509,6 +509,17 @@ async def test_closing_the_stream_early_closes_the_inner_one(sleeps):
     assert client.closed is True
 
 
+async def test_repeated_stream_file_uses_the_cached_message(sleeps):
+    client = FloodingClient(4)
+    streamer = streamer_for(client)
+
+    first = [chunk async for chunk in streamer.stream_file(42)]
+    second = [chunk async for chunk in streamer.stream_file(42)]
+
+    assert first == second == ["chunk-0", "chunk-1", "chunk-2", "chunk-3"]
+    assert len(client.invoke_calls) == 1
+
+
 async def test_repeated_get_message_hits_the_cache(sleeps):
     client = FloodingClient(4)
     streamer = streamer_for(client)
