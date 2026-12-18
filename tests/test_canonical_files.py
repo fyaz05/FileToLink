@@ -1,7 +1,12 @@
 """Canonical metadata cache invalidation on record replacement."""
+import asyncio
 import datetime
+from types import SimpleNamespace
+from typing import cast
 
+import bson
 import pytest
+from pyrogram.types import Message
 
 from Thunder.utils import canonical_files
 
@@ -126,3 +131,72 @@ async def test_replacement_merge_advances_updated_at():
     merged = canonical_files._merge_replacement_record(existing, refreshed)
 
     assert merged["updated_at"] > existing["updated_at"]
+    assert merged["updated_at"].microsecond % 1000 == 0
+
+
+async def test_replacement_merge_advances_past_a_future_existing_timestamp():
+    future = datetime.datetime(2030, 1, 1, tzinfo=datetime.UTC)
+    existing = make_record(message_id=77, updated_at=future)
+    refreshed = make_record(message_id=88, updated_at=future)
+
+    merged = canonical_files._merge_replacement_record(existing, refreshed)
+
+    assert merged["updated_at"] > future
+    assert merged["updated_at"].microsecond % 1000 == 0
+
+
+async def test_build_file_record_truncates_updated_at_to_milliseconds():
+    msg = SimpleNamespace(
+        id=1,
+        document=SimpleNamespace(
+            file_unique_id=UID, file_size=1234, file_name="video.mp4", mime_type="video/mp4"),
+        audio=None, photo=None, sticker=None, animation=None, video=None, voice=None, video_note=None,
+    )
+
+    record = canonical_files.build_file_record(cast(Message, msg))
+
+    assert record is not None
+    assert record["updated_at"].microsecond % 1000 == 0
+
+
+async def test_same_millisecond_replacement_cannot_be_rolled_back():
+    stamp = datetime.datetime(2026, 1, 1, 0, 0, 0, 123000, tzinfo=datetime.UTC)
+    existing = make_record(message_id=77, updated_at=stamp)
+    refreshed = make_record(message_id=88, updated_at=stamp)
+    merged = canonical_files._merge_replacement_record(existing, refreshed)
+
+    canonical_files._remember(existing)
+    canonical_files._remember(merged)
+
+    assert canonical_files._remember(existing) is merged
+    assert canonical_files._cache_by_hash[HASH][1] is merged
+    assert canonical_files._cache_by_message_id.get(77) is None
+
+
+async def test_expired_sibling_cache_entry_is_not_reused(monkeypatch):
+    record = make_record(
+        updated_at=datetime.datetime(2026, 1, 1, 0, 0, 0, 500999, tzinfo=datetime.UTC))
+    canonical_files._remember(record)
+    loop = asyncio.get_running_loop()
+    expired = loop.time() - canonical_files._CACHE_TTL_SECONDS - 1
+    canonical_files._cache_by_unique_id[UID] = (expired, record)
+    canonical_files._cache_by_hash[HASH] = (expired, record)
+    canonical_files._cache_by_message_id[77] = (expired, record)
+
+    # MongoDB truncates datetimes to milliseconds and returns naive UTC.
+    db_record = bson.decode(bson.encode(record))
+    calls = []
+
+    async def fake_get_by_hash(public_hash):
+        calls.append(public_hash)
+        return db_record
+
+    monkeypatch.setattr(canonical_files.db, "get_file_by_hash", fake_get_by_hash)
+
+    first = await canonical_files.get_file_by_hash(HASH)
+    second = await canonical_files.get_file_by_hash(HASH)
+
+    assert calls == [HASH], "the refreshed record must repopulate the hash cache"
+    assert first is db_record
+    assert second is db_record
+    assert canonical_files._cache_by_hash[HASH][1] is db_record

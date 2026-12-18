@@ -75,7 +75,7 @@ def build_file_record(
         "first_source_chat_id": source_chat_id,
         "first_source_message_id": source_message_id,
         "created_at": now,
-        "updated_at": now,
+        "updated_at": _utc_now_ms(),
         "last_seen_at": now,
         "seen_count": 1,
         "reuse_count": 0
@@ -109,11 +109,42 @@ def _cache_get(
 _EPOCH = datetime.datetime.min.replace(tzinfo=datetime.UTC)
 
 
-def _record_updated_at(record: dict[str, Any]) -> datetime.datetime:
-    value = record.get("updated_at")
+def _normalize_updated_at(value: Any) -> datetime.datetime:
     if not isinstance(value, datetime.datetime):
         return _EPOCH
     return value if value.tzinfo is not None else value.replace(tzinfo=datetime.UTC)
+
+
+def _record_updated_at(record: dict[str, Any]) -> datetime.datetime:
+    return _normalize_updated_at(record.get("updated_at"))
+
+
+def _utc_now_ms() -> datetime.datetime:
+    now = datetime.datetime.now(datetime.UTC)
+    return now.replace(microsecond=(now.microsecond // 1000) * 1000)
+
+
+def _next_updated_at(previous: Any) -> datetime.datetime:
+    candidate = _utc_now_ms()
+    previous_at = _normalize_updated_at(previous)
+    if candidate <= previous_at:
+        candidate = previous_at + datetime.timedelta(milliseconds=1)
+    return candidate
+
+
+def _live_cached_record(
+    cache: OrderedDict[Any, tuple[float, dict[str, Any]]],
+    key: Any,
+    now: float,
+) -> dict[str, Any] | None:
+    cached = cache.get(key)
+    if cached is None:
+        return None
+    ts, record = cached
+    if now - ts > _CACHE_TTL_SECONDS:
+        cache.pop(key, None)
+        return None
+    return record
 
 
 def _remember(record: dict[str, Any]) -> dict[str, Any]:
@@ -125,13 +156,9 @@ def _remember(record: dict[str, Any]) -> dict[str, Any]:
 
     current = None
     if file_unique_id:
-        cached = _cache_by_unique_id.get(file_unique_id)
-        if cached is not None:
-            current = cached[1]
+        current = _live_cached_record(_cache_by_unique_id, file_unique_id, now)
     if current is None and public_hash:
-        cached = _cache_by_hash.get(public_hash)
-        if cached is not None:
-            current = cached[1]
+        current = _live_cached_record(_cache_by_hash, public_hash, now)
     if current is not None and current is not record:
         if _record_updated_at(current) > _record_updated_at(record):
             return current
@@ -440,7 +467,7 @@ def _merge_replacement_record(
     refreshed: dict[str, Any]
 ) -> dict[str, Any]:
     refreshed["created_at"] = existing.get("created_at", refreshed["created_at"])
-    refreshed["updated_at"] = datetime.datetime.now(datetime.UTC)
+    refreshed["updated_at"] = _next_updated_at(existing.get("updated_at"))
     refreshed["seen_count"] = int(existing.get("seen_count", 0)) + 1
     refreshed["reuse_count"] = int(existing.get("reuse_count", 0))
     refreshed["first_source_chat_id"] = existing.get(
