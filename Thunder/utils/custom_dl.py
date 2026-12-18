@@ -303,11 +303,12 @@ class ByteStreamer:
                 chunk_offset, chunk_limit, done = _advance_window(
                     chunk_offset, chunk_limit, yielded_chunks
                 )
+                if refresh_id is not None:
+                    self._evict_message(refresh_id)
                 if done:
                     return
                 if refresh_id is not None and file_ref_retries < MAX_FILE_REF_RETRIES:
                     file_ref_retries += 1
-                    self._evict_message(refresh_id)
                     logger.debug(f"{type(e).__name__}: refreshing message {refresh_id}")
                     refreshed = await self.get_message(
                         refresh_id, budget, max_flood_wait=max_flood_wait,

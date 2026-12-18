@@ -618,3 +618,18 @@ async def test_swapped_media_refresh_is_evicted(sleeps):
             pass
 
     assert 42 not in streamer._message_cache
+
+
+async def test_exhausted_file_reference_refresh_evicts_the_cached_message(sleeps):
+    client = FloodingClient(4, stream_errors=[(0, FileReferenceExpired()) for _ in range(3)])
+    streamer = streamer_for(client)
+
+    with pytest.raises(StreamRetryable):
+        async for _ in streamer.stream_file(42):
+            pass
+
+    assert 42 not in streamer._message_cache
+    got = [chunk async for chunk in streamer.stream_file(42)]
+    assert got == ["chunk-0", "chunk-1", "chunk-2", "chunk-3"]
+    assert len(client.invoke_calls) == 4
+    assert FileId.decode(client.stream_targets[-1].document.file_id).file_reference == b"ref-4"
