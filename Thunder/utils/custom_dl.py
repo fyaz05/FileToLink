@@ -7,6 +7,8 @@ offset and every attempt shares one FloodBudget across the fetches it triggers.
 import logging
 import math
 import re
+import time
+from collections import OrderedDict
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
 from contextvars import ContextVar
@@ -14,12 +16,14 @@ from typing import Any
 
 from pyrogram import Client
 from pyrogram.errors import (
+    ChannelInvalid,
     FileReferenceEmpty,
     FileReferenceExpired,
     FileReferenceInvalid,
     FloodPremiumWait,
     FloodWait,
     InternalServerError,
+    MessageIdInvalid,
     ServiceUnavailable,
 )
 from pyrogram.types import Message
@@ -49,6 +53,10 @@ MAX_FILE_REF_RETRIES = 2
 FILE_REFERENCE_ERRORS = (FileReferenceExpired, FileReferenceEmpty, FileReferenceInvalid)
 # Telegram-side failures that say "try again", not "this file does not exist".
 TRANSIENT_STREAM_ERRORS = (TimeoutError, OSError, InternalServerError, ServiceUnavailable)
+# Short TTL bounds edited-message staleness; cap bounds per-client memory.
+MESSAGE_CACHE_TTL_SECONDS = 60
+MESSAGE_CACHE_MAX_ITEMS = 128
+_MESSAGE_CACHE_INVALID_ERRORS = (MessageIdInvalid, ChannelInvalid)
 _WZGRAM_FLOOD_WAIT_LOG = (
     '[%s] Waiting for %s seconds before continuing (required by "upload.GetFile")'
 )
@@ -149,11 +157,33 @@ async def _wait_for_flood(
 
 
 class ByteStreamer:
-    __slots__ = ('chat_id', 'client')
+    __slots__ = ('chat_id', 'client', '_message_cache')
 
     def __init__(self, client: Client) -> None:
         self.client = client
         self.chat_id = int(Var.BIN_CHANNEL)
+        self._message_cache: OrderedDict[int, tuple[float, Message]] = OrderedDict()
+
+    def _cached_message(self, message_id: int) -> Message | None:
+        cached = self._message_cache.get(message_id)
+        if cached is None:
+            return None
+        expires_at, message = cached
+        if time.monotonic() >= expires_at:
+            self._message_cache.pop(message_id, None)
+            return None
+        self._message_cache.move_to_end(message_id)
+        return message
+
+    def _remember_message(self, message_id: int, message: Message) -> None:
+        self._message_cache[message_id] = (time.monotonic() + MESSAGE_CACHE_TTL_SECONDS, message)
+        self._message_cache.move_to_end(message_id)
+        while len(self._message_cache) > MESSAGE_CACHE_MAX_ITEMS:
+            self._message_cache.popitem(last=False)
+
+    def _evict_message(self, message_id: int | None) -> None:
+        if message_id is not None:
+            self._message_cache.pop(message_id, None)
 
     async def get_message(
         self,
@@ -163,6 +193,9 @@ class ByteStreamer:
         max_flood_wait: float | None = None,
         deadline: Deadline | None = None,
     ) -> Message:
+        cached = self._cached_message(message_id)
+        if cached is not None:
+            return cached
         budget = budget or FloodBudget()
         while True:
             try:
@@ -179,13 +212,17 @@ class ByteStreamer:
                     # for the route's 503 Retry-After response.
                     raise StreamThrottled(flood_wait_seconds(e)) from e
             except Exception as e:
+                if isinstance(e, _MESSAGE_CACHE_INVALID_ERRORS):
+                    self._evict_message(message_id)
                 if isinstance(e, TRANSIENT_STREAM_ERRORS):
                     raise StreamRetryable(2, f"Telegram did not answer ({type(e).__name__})") from e
                 logger.debug(f"Error fetching message {message_id}: {e}", exc_info=True)
                 raise FileNotFound(f"Message {message_id} not found") from e
 
         if not message or not message.media:
+            self._evict_message(message_id)
             raise FileNotFound(f"Message {message_id} not found")
+        self._remember_message(message_id, message)
         return message
 
     async def stream_file(
@@ -270,11 +307,13 @@ class ByteStreamer:
                     return
                 if refresh_id is not None and file_ref_retries < MAX_FILE_REF_RETRIES:
                     file_ref_retries += 1
+                    self._evict_message(refresh_id)
                     logger.debug(f"{type(e).__name__}: refreshing message {refresh_id}")
                     refreshed = await self.get_message(
                         refresh_id, budget, max_flood_wait=max_flood_wait,
                         deadline=None if policy.started_stream else deadline)
                     if get_uniqid(refreshed) != expected_unique_id:
+                        self._evict_message(refresh_id)
                         raise FileNotFound(
                             f"Media changed during stream for message {refresh_id}"
                         ) from e
@@ -286,6 +325,8 @@ class ByteStreamer:
             except Exception as e:
                 last_error = e
                 logger.debug(f"Error streaming media: {e}", exc_info=True)
+                if isinstance(e, _MESSAGE_CACHE_INVALID_ERRORS):
+                    self._evict_message(refresh_id)
                 if policy.started_stream:
                     raise
                 if isinstance(e, TRANSIENT_STREAM_ERRORS):

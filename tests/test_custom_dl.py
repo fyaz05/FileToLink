@@ -12,6 +12,7 @@ from pyrogram.errors import (
     FileReferenceInvalid,
     FloodPremiumWait,
     FloodWait,
+    MessageIdInvalid,
 )
 from pyrogram.file_id import FileId
 from pyrogram.types import Message
@@ -506,3 +507,103 @@ async def test_closing_the_stream_early_closes_the_inner_one(sleeps):
     await stream.aclose()
 
     assert client.closed is True
+
+
+async def test_repeated_get_message_hits_the_cache(sleeps):
+    client = FloodingClient(4)
+    streamer = streamer_for(client)
+
+    first = await streamer.get_message(42)
+    second = await streamer.get_message(42)
+
+    assert second is first
+    assert len(client.invoke_calls) == 1
+
+
+async def test_cached_message_expires_after_the_ttl(monkeypatch, sleeps):
+    class Clock:
+        now = 100.0
+
+        def monotonic(self):
+            return self.now
+
+    clock = Clock()
+    monkeypatch.setattr(custom_dl, "time", clock)
+    client = FloodingClient(4, fetch_doc_ids=[100, 200])
+    streamer = streamer_for(client)
+
+    first = await streamer.get_message(42)
+    clock.now += custom_dl.MESSAGE_CACHE_TTL_SECONDS - 0.001
+    assert await streamer.get_message(42) is first
+    clock.now += 0.001
+    second = await streamer.get_message(42)
+
+    assert second is not first
+    assert second.document.file_id != first.document.file_id
+    assert len(client.invoke_calls) == 2
+
+
+async def test_message_cache_evicts_the_least_recently_used_entry(monkeypatch, sleeps):
+    monkeypatch.setattr(custom_dl, "MESSAGE_CACHE_MAX_ITEMS", 2)
+    client = FloodingClient(4)
+    streamer = streamer_for(client)
+
+    await streamer.get_message(1)
+    await streamer.get_message(2)
+    await streamer.get_message(1)
+    await streamer.get_message(3)
+
+    assert set(streamer._message_cache) == {1, 3}
+
+
+async def test_stream_refresh_evicts_the_cached_message_before_fetching(sleeps):
+    client = FloodingClient(4, stream_errors=[(2, FileReferenceExpired())])
+    streamer = streamer_for(client)
+    cached = await streamer.get_message(42)
+    assert len(client.invoke_calls) == 1
+
+    got = [chunk async for chunk in streamer.stream_file(42)]
+
+    assert got == ["chunk-0", "chunk-1", "chunk-2", "chunk-3"]
+    assert len(client.invoke_calls) == 2
+    assert FileId.decode(cached.document.file_id).file_reference == b"ref-1"
+    assert FileId.decode(client.stream_targets[1].document.file_id).file_reference == b"ref-2"
+
+
+async def test_invalid_message_evicts_a_re_cached_entry(sleeps):
+    class ReCachingInvalidClient(FloodingClient):
+        def __init__(self):
+            super().__init__(4, stream_errors=[(0, FileReferenceExpired())])
+            self.streamer = None
+            self.stale = None
+            self.fail = False
+
+        async def invoke(self, rpc, sleep_threshold=None):
+            if self.fail:
+                assert self.streamer is not None
+                self.streamer._remember_message(42, self.stale)
+                raise MessageIdInvalid()
+            return await super().invoke(rpc, sleep_threshold)
+
+    client = ReCachingInvalidClient()
+    streamer = streamer_for(client)
+    client.streamer = streamer
+    client.stale = await streamer.get_message(42)
+    client.fail = True
+
+    with pytest.raises(FileNotFound):
+        async for _ in streamer.stream_file(42):
+            pass
+
+    assert 42 not in streamer._message_cache
+
+
+async def test_swapped_media_refresh_is_evicted(sleeps):
+    client = FloodingClient(4, fetch_doc_ids=[100, 200], stream_errors=[(0, FileReferenceExpired())])
+    streamer = streamer_for(client)
+
+    with pytest.raises(FileNotFound):
+        async for _ in streamer.stream_file(42):
+            pass
+
+    assert 42 not in streamer._message_cache
