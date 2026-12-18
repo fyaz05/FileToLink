@@ -154,6 +154,15 @@ async def cleanup_clients():
             _abandon_client(client_id, client)
 
 
+async def cleanup_abandoned_clients() -> None:
+    """Close retained failed clients without stopping published ones."""
+    for client_id, client in list(cleanup_registry.items()):
+        if multi_clients.get(client_id) is client:
+            cleanup_registry.pop(client_id, None)
+            continue
+        await _close_failed_client(client_id, client)
+
+
 class _StartupOutcome(NamedTuple):
     client: Client | None
     start_error: Exception | None

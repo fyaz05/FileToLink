@@ -50,7 +50,12 @@ from Thunder.utils.config_values import (
 
 try:
     from Thunder.bot import StreamBot, multi_clients, work_loads
-    from Thunder.bot.clients import cleanup_clients, close_client_storage, initialize_clients
+    from Thunder.bot.clients import (
+        cleanup_abandoned_clients,
+        cleanup_clients,
+        close_client_storage,
+        initialize_clients,
+    )
     from Thunder.server import web_server
     from Thunder.server.stream_routes import (
         CONFIGURATION_STATUS_KEY,
@@ -420,6 +425,7 @@ async def start_secondary_clients(base_report: preflight.Report, summary: dict) 
         # A broken secondary must not take the already-serving bot down.
         logger.error(f"   ✖ Secondary client initialization failed: {e}", exc_info=True)
         secondary_report.add("fail", "✖ Secondary client initialization could not finish; see the log.")
+        await cleanup_abandoned_clients()
     if secondary_report.results:
         base_report.extend(secondary_report.results)
         refresh_configuration_summary(summary, base_report)

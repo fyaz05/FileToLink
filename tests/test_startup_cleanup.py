@@ -1936,6 +1936,69 @@ print("CLEANUP_OK")
 ''')
 
 
+def test_secondary_fatal_base_exception_closes_abandoned_clients():
+    run_probe(r'''
+import Thunder.__main__ as entry
+from Thunder.bot import cleanup_registry, multi_clients
+from Thunder.utils import preflight
+
+closed = []
+
+class Storage:
+    def __init__(self, name):
+        self.name = name
+        self.conn = object()
+
+    def close(self):
+        closed.append(f"storage:{self.name}")
+        self.conn = None
+
+class Client:
+    is_initialized = True
+    is_connected = True
+
+    def __init__(self, name):
+        self.name = name
+        self.storage = Storage(name)
+
+    async def stop(self, block=True):
+        closed.append(f"stop:{self.name}")
+        self.is_initialized = False
+        self.is_connected = False
+
+async def fatal_secondaries(report):
+    raise SystemExit(0)
+
+healthy = Client("healthy")
+failed = Client("failed")
+multi_clients[0] = healthy
+cleanup_registry[1] = failed
+entry.initialize_clients = fatal_secondaries
+entry.logger.info = lambda text: None
+entry.logger.error = lambda *args, **kwargs: None
+
+base_report = preflight.Report()
+base_report.add(preflight.OK, "BOT_TOKEN verified")
+summary = {
+    "ready": True,
+    "degraded": False,
+    "passed": 1,
+    "warnings": 0,
+    "failures": 0,
+    "indexes_ok": None,
+}
+entry.LOOP.run_until_complete(entry.start_secondary_clients(base_report, summary))
+assert closed == ["stop:failed", "storage:failed"], closed
+assert 1 not in cleanup_registry
+assert multi_clients[0] is healthy
+assert summary["failures"] == 1, summary
+from Thunder.utils.logger import listener
+listener.stop()
+entry.LOOP.close()
+print("CLEANUP_OK")
+''')
+
+
 def test_empty_secondary_startup_does_not_log_duplicate_report():
     run_probe(r'''
 import Thunder.__main__ as entry
