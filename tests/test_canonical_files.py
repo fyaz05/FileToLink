@@ -200,3 +200,34 @@ async def test_expired_sibling_cache_entry_is_not_reused(monkeypatch):
     assert first is db_record
     assert second is db_record
     assert canonical_files._cache_by_hash[HASH][1] is db_record
+
+
+async def test_equal_timestamp_replacement_cannot_be_rolled_back():
+    stamp = datetime.datetime(2026, 1, 1, 0, 0, 0, 123000, tzinfo=datetime.UTC)
+    old = make_record(message_id=77, updated_at=stamp)
+    new = make_record(message_id=88, updated_at=stamp)
+    canonical_files._remember(old)
+    canonical_files._remember(new)
+
+    assert canonical_files._remember(old) is new
+    assert canonical_files._cache_by_hash[HASH][1] is new
+    assert canonical_files._cache_by_message_id.get(77) is None
+
+
+async def test_equal_timestamp_same_record_repopulates_evicted_sibling_cache(monkeypatch):
+    record = make_record(updated_at=datetime.datetime(2026, 1, 1, 0, 0, 0, 123000, tzinfo=datetime.UTC))
+    canonical_files._remember(record)
+    canonical_files._cache_by_hash.pop(HASH, None)
+    calls = []
+
+    async def fake_get_by_hash(public_hash):
+        calls.append(public_hash)
+        return bson.decode(bson.encode(record))
+
+    monkeypatch.setattr(canonical_files.db, "get_file_by_hash", fake_get_by_hash)
+
+    await canonical_files.get_file_by_hash(HASH)
+    await canonical_files.get_file_by_hash(HASH)
+
+    assert calls == [HASH]
+    assert HASH in canonical_files._cache_by_hash

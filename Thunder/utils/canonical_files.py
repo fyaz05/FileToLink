@@ -147,6 +147,20 @@ def _live_cached_record(
     return record
 
 
+def _is_newer_record(current: dict[str, Any], incoming: dict[str, Any]) -> bool:
+    current_ts = _record_updated_at(current)
+    incoming_ts = _record_updated_at(incoming)
+    if current_ts != incoming_ts:
+        return current_ts > incoming_ts
+    # Channel message IDs increase with every new message, so a replacement
+    # with an equal timestamp has the higher ID.
+    current_id = current.get("canonical_message_id")
+    incoming_id = incoming.get("canonical_message_id")
+    if isinstance(current_id, int) and isinstance(incoming_id, int) and current_id != incoming_id:
+        return current_id > incoming_id
+    return False
+
+
 def _remember(record: dict[str, Any]) -> dict[str, Any]:
     global _insert_counter
     now = asyncio.get_running_loop().time()
@@ -160,7 +174,7 @@ def _remember(record: dict[str, Any]) -> dict[str, Any]:
     if current is None and public_hash:
         current = _live_cached_record(_cache_by_hash, public_hash, now)
     if current is not None and current is not record:
-        if _record_updated_at(current) > _record_updated_at(record):
+        if _is_newer_record(current, record):
             return current
         previous_message_id = current.get("canonical_message_id")
         if previous_message_id is not None and previous_message_id != canonical_message_id:
