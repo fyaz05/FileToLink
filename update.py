@@ -18,7 +18,7 @@ from sys import executable, exit
 from tempfile import TemporaryDirectory, mkstemp
 from urllib.parse import unquote_plus, urlsplit, urlunsplit
 
-from Thunder.utils.config_values import clean_env_str, parse_bool_env
+from Thunder.utils.config_values import clean_env_str, load_config_env, parse_bool_env
 from Thunder.utils.logger import logger
 
 # Rollback state lives beside the tree, so replacing the tree cannot overwrite it.
@@ -86,13 +86,20 @@ def _redact_query_pairs(raw: str) -> str:
     return "".join(parts) if changed else raw
 
 
+def _redact_fragment(raw: str) -> str:
+    head, sep, query = raw.partition("?")
+    if not sep:
+        return _redact_query_pairs(raw)
+    return f"{_redact_query_pairs(head)}{sep}{_redact_query_pairs(query)}"
+
+
 def _redact_url(target: str) -> str:
     """Mask embedded credentials and sensitive query/fragment parameters before logging."""
     head, frag_sep, fragment = target.partition("#")
     base, query_sep, query = head.partition("?")
     if "://" not in base:
         redacted_query = _redact_query_pairs(query) if query_sep else query
-        redacted_fragment = _redact_query_pairs(fragment) if frag_sep else fragment
+        redacted_fragment = _redact_fragment(fragment) if frag_sep else fragment
         scp_match = _SCP_CREDENTIAL_RE.match(base)
         if scp_match:
             base = f"***@{scp_match.group(1)}"
@@ -112,7 +119,7 @@ def _redact_url(target: str) -> str:
         _auth, host = netloc.rsplit("@", 1)
         netloc = f"***@{host}"
     query = _redact_query_pairs(parsed.query)
-    fragment = _redact_query_pairs(parsed.fragment)
+    fragment = _redact_fragment(parsed.fragment)
     if netloc == parsed.netloc and query == parsed.query and fragment == parsed.fragment:
         return target
     return urlunsplit((parsed.scheme, netloc, parsed.path, query, fragment))
@@ -169,6 +176,17 @@ def _move_file(src: str, dst: str) -> None:
                 pass
             raise
         remove(src)
+        if os.name != "nt":
+            try:
+                dir_fd = os.open(dst_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            except OSError:
+                return
+            try:
+                os.fsync(dir_fd)
+            except OSError:
+                pass
+            finally:
+                os.close(dir_fd)
 
 
 def _recover_config_env() -> None:
@@ -882,7 +900,13 @@ def _run_update(repo: str, branch: str) -> bool | str | None:
     # is untracked in a user's checkout. The name is fixed, not per-process, so a
     # leftover from a killed run can be recovered later.
     if path.exists(_CONFIG_BACKUP) and not path.islink(_CONFIG_BACKUP):
-        remove(_CONFIG_BACKUP)
+        try:
+            remove(_CONFIG_BACKUP)
+        except OSError as e:
+            logger.error(f"Could not clear stale config backup {_CONFIG_BACKUP} ({e}).")
+            if bootstrapped:
+                rollback_bootstrap()
+            return False
     if path.islink("config.env"):
         logger.error("config.env is a symlink; refusing to replace it with a backup.")
         if bootstrapped:
@@ -923,7 +947,13 @@ def _run_update(repo: str, branch: str) -> bool | str | None:
                 # The except below owns the only rollback, so this cannot run twice.
                 raise DependencyUpdateError("validation failed after dependency changes")
             if mutated:
-                restore()
+                try:
+                    restore()
+                except OSError as e:
+                    logger.error(
+                        f"Rollback failed after update error; backup kept at {_CONFIG_BACKUP}: {e}",
+                        exc_info=True,
+                    )
             return False
 
         if bootstrapped and not _clear_bootstrap_marker():
@@ -992,8 +1022,6 @@ def main() -> int:
     if lock is None:
         return 1
     try:
-        from Thunder.utils.config_values import load_config_env
-
         _recover_config_env()
         load_config_env()
         repo, _ = clean_env_str(environ.get("UPSTREAM_REPO"), UPSTREAM_REPO)

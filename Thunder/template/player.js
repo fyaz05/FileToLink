@@ -269,15 +269,19 @@
   };
 
   const streamUrlParts = () => {
-    const absolute = absoluteStreamUrl();
-    const { scheme, noScheme } = splitUrl(absolute);
-    return {
-      absolute,
-      encoded: encodeURIComponent(absolute),
-      noFragment: absolute.replace(/#/g, "%23"),
-      scheme,
-      noScheme,
-    };
+    try {
+      const absolute = absoluteStreamUrl();
+      const { scheme, noScheme } = splitUrl(absolute);
+      return {
+        absolute,
+        encoded: encodeURIComponent(absolute),
+        noFragment: absolute.replace(/#/g, "%23"),
+        scheme,
+        noScheme,
+      };
+    } catch {
+      return null;
+    }
   };
 
   const buildAndroidIntent = (parts, { packageName, title = fileName, fallbackURL }) => {
@@ -315,6 +319,7 @@
   const buildPlayerHref = (playerKey, cachedParts = null) => {
     if (!streamUrl) return "";
     const parts = cachedParts || streamUrlParts();
+    if (!parts) return "";
 
     if (playerKey === "android-chooser") return buildAndroidIntent(parts, { packageName: "", title: fileName });
 
@@ -334,7 +339,7 @@
   const wirePlayerLinks = () => {
     const parts = streamUrl ? streamUrlParts() : null;
     document.querySelectorAll(".player-link[data-player]").forEach((link) => {
-      const href = buildPlayerHref(link.dataset.player, parts);
+      const href = parts ? buildPlayerHref(link.dataset.player, parts) : "";
       if (!href) {
         link.setAttribute("aria-disabled", "true");
         link.setAttribute("tabindex", "-1");

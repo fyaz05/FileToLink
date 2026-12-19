@@ -154,7 +154,7 @@ async def render_page(message_id: int, secure_hash: str) -> str:
             file_name,
             f"{src}?disposition=inline",
             mime_type=mime_from_media(media),
-            file_size=getattr(media, "file_size", 0) if media else get_fsize(message),
+            file_size=get_fsize(message),
         )
     except (InvalidHash, FloodWait, FloodPremiumWait, TimeoutError, MessageIdInvalid):
         # Expected outcomes: the route logs once and maps them to 404/503.

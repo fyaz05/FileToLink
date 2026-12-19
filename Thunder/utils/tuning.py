@@ -5,6 +5,7 @@ import os
 from Thunder.utils import config_values
 from Thunder.utils.config_values import (
     MULTI_TOKEN_KEY_RE,
+    IntTooLargeError,
     clean_bot_token,
     parse_int,
     strip_matching_quotes,
@@ -45,11 +46,12 @@ def auto_env_int(name: str, auto_value: int, *, minimum: int | None = None) -> i
         return auto_value
     try:
         return parse_int(raw, minimum=minimum)
+    except IntTooLargeError:
+        config_values.PROBLEMS.append(f"{name} is too large to parse as a whole number")
+        return auto_value
     except ValueError as exc:
         msg = str(exc)
-        if "exceeds the limit" in msg.lower():
-            problem = f"{name} is too large to parse as a whole number"
-        elif "not an ASCII whole number" in msg:
+        if msg == "not an ASCII whole number":
             problem = f"{name} must be a whole number, not {raw!r}"
         else:
             problem = f"{name} {msg}, not {raw}"
@@ -65,11 +67,12 @@ def apply_auto_read_ahead() -> None:
     if cleaned and cleaned.lower() != "auto" and raw != _AUTO_READ_AHEAD:
         try:
             parsed = parse_int(cleaned, minimum=1)
-        except ValueError as exc:
-            if "exceeds the limit" in str(exc).lower():
-                problem = "WZGRAM_MAX_READ_AHEAD is too large to parse as a whole number"
-            else:
-                problem = f"WZGRAM_MAX_READ_AHEAD must be a positive whole number, not {cleaned!r}"
+        except IntTooLargeError:
+            problem = "WZGRAM_MAX_READ_AHEAD is too large to parse as a whole number"
+            if problem not in config_values.PROBLEMS:
+                config_values.PROBLEMS.append(problem)
+        except ValueError:
+            problem = f"WZGRAM_MAX_READ_AHEAD must be a positive whole number, not {cleaned!r}"
             if problem not in config_values.PROBLEMS:
                 config_values.PROBLEMS.append(problem)
         else:

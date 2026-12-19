@@ -334,11 +334,8 @@ class RateLimiter:
         if notification_msg is None:
             return
         try:
-            await with_flood_retry(
-                lambda: notification_msg.edit_text(
-                    "Request could not be processed due to Telegram rate limits. Please try again later."
-                ),
-                attempts=1,
+            await notification_msg.edit_text(
+                "Request could not be processed due to Telegram rate limits. Please try again later."
             )
         except Exception as notify_err:
             logger.debug(
@@ -551,11 +548,14 @@ async def _send_notification(
 
             text = template.format(wait_estimate=wait_estimate, s="s" if wait_estimate > 1 else "", **format_kwargs)
 
-            return await with_flood_retry(lambda: bot.send_message(
-                chat_id=chat_id,
-                text=text,
-                reply_to_message_id=message.id
-            ))
+            return await with_flood_retry(
+                lambda: bot.send_message(
+                    chat_id=chat_id,
+                    text=text,
+                    reply_to_message_id=message.id
+                ),
+                max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
+            )
         else:
             logger.debug("Skipping notification for channel message (no from_user)")
             return None

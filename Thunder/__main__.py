@@ -403,7 +403,9 @@ async def _cleanup_services(resources: dict) -> None:
             logger.warning("Shortener close task did not finish before cleanup deadline")
     for task in (shortener_task, close_task):
         if task is not None and task.done() and not task.cancelled():
-            task.exception()
+            exc = task.exception()
+            if exc is not None:
+                logger.debug(f"Shortener close task ended with error during shutdown: {exc}")
 
     if interrupted:
         raise KeyboardInterrupt
@@ -448,7 +450,10 @@ def start_prewarm() -> preflight.Prewarm:
 
 async def _connect_primary():
     """Connect the primary client, retrying one Telegram rate limit per call."""
-    await with_flood_retry(lambda: StreamBot.start())
+    await with_flood_retry(
+        lambda: StreamBot.start(),
+        max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
+    )
 
     bot_info = getattr(StreamBot, "me", None)
     if bot_info is None:
@@ -804,6 +809,7 @@ def _close_loop(
     if loop.is_closed():
         return
     if executor is None:
+        # Fallback for non-LOOP event loops created in tests or embeds.
         executor = DEFAULT_EXECUTOR if loop is LOOP else getattr(loop, "_default_executor", None)
     steps: tuple[tuple[str, Any], ...] = (
         (

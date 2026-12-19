@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from Thunder.utils import config_values as cv
-from Thunder.utils.public_host import resolve_host
+from Thunder.utils.public_host import resolve_public_host_source
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -647,14 +647,15 @@ def test_platform_hosts_are_normalised_like_any_other_value():
         ("HEROKU_APP_NAME", "thunder"): "thunder.herokuapp.com",
     }
     for (variable, supplied), expected in cases.items():
-        resolved = resolve_host("", "0.0.0.0", {variable: supplied})
+        resolved = resolve_public_host_source("", None, "0.0.0.0", {variable: supplied})[0]
         assert resolved == expected, f"{variable}={supplied} -> {resolved}"
         assert "://" not in resolved, "a scheme must never reach the URL builder"
 
 
 def test_a_configured_fqdn_beats_the_platform_value():
-    resolved = resolve_host("bot.example.com", "0.0.0.0",
-                            {"KOYEB_PUBLIC_DOMAIN": "other.koyeb.app"})
+    resolved = resolve_public_host_source(
+        "bot.example.com", None, "0.0.0.0", {"KOYEB_PUBLIC_DOMAIN": "other.koyeb.app"}
+    )[0]
     assert resolved == "bot.example.com"
 
 
@@ -1168,7 +1169,7 @@ def test_public_host_avoids_double_suffix_and_detects_ipv4_mapped_bind(monkeypat
     assert public_host.platform_host_source() == ("HEROKU_APP_NAME", "my-app.herokuapp.com")
     monkeypatch.setenv("HEROKU_APP_NAME", "my-app.herokuapp.com/")
     assert public_host.platform_host_source() == ("HEROKU_APP_NAME", "my-app.herokuapp.com/")
-    assert public_host.resolve_host("", "0.0.0.0") == "my-app.herokuapp.com"
+    assert public_host.resolve_public_host_source("", None, "0.0.0.0")[0] == "my-app.herokuapp.com"
     monkeypatch.setenv("HEROKU_APP_NAME", "my-app.herokuapp.com.")
     assert public_host.platform_host_source() == ("HEROKU_APP_NAME", "my-app.herokuapp.com.")
     monkeypatch.delenv("HEROKU_APP_NAME")
@@ -1176,10 +1177,32 @@ def test_public_host_avoids_double_suffix_and_detects_ipv4_mapped_bind(monkeypat
     assert public_host.platform_host_source() == ("FLY_APP_NAME", "my-fly.fly.dev")
     monkeypatch.setenv("FLY_APP_NAME", "my-fly.fly.dev/")
     assert public_host.platform_host_source() == ("FLY_APP_NAME", "my-fly.fly.dev/")
-    assert public_host.resolve_host("", "0.0.0.0") == "my-fly.fly.dev"
+    assert public_host.resolve_public_host_source("", None, "0.0.0.0")[0] == "my-fly.fly.dev"
     monkeypatch.setenv("FLY_APP_NAME", "my-fly.fly.dev.")
     assert public_host.platform_host_source() == ("FLY_APP_NAME", "my-fly.fly.dev.")
 
     assert public_host.is_bind_address("::ffff:127.0.0.1") is True
     assert public_host.is_bind_address("::ffff:0.0.0.0") is True
     assert public_host.is_bind_address("LOCALHOST.") is True
+
+
+def test_int_helpers_report_over_limit_integers_distinctly(monkeypatch):
+    from Thunder.utils import tuning
+
+    huge = "9" * (sys.get_int_max_str_digits() + 10)
+    monkeypatch.setattr(cv, "PROBLEMS", [])
+    monkeypatch.setenv("TEST_INT_SET", f"1, {huge}, abc")
+    monkeypatch.setenv("TEST_INT_ENV", huge)
+    monkeypatch.setenv("TEST_AUTO_INT", huge)
+    monkeypatch.setenv("WZGRAM_MAX_READ_AHEAD", huge)
+
+    assert cv.int_set_env("TEST_INT_SET") == {1}
+    assert cv.int_env("TEST_INT_ENV", 7) == 7
+    assert tuning.auto_env_int("TEST_AUTO_INT", 5, minimum=1) == 5
+    tuning.apply_auto_read_ahead()
+
+    assert "TEST_INT_SET has entries that are not numbers: abc" in cv.PROBLEMS
+    assert "TEST_INT_SET has 1 entry too large to parse as whole numbers" in cv.PROBLEMS
+    assert "TEST_INT_ENV is too large to parse as a whole number" in cv.PROBLEMS
+    assert "TEST_AUTO_INT is too large to parse as a whole number" in cv.PROBLEMS
+    assert "WZGRAM_MAX_READ_AHEAD is too large to parse as a whole number" in cv.PROBLEMS

@@ -792,3 +792,26 @@ async def test_executor_drops_request_when_flood_wait_exceeds_cap(limiter, monke
     assert slept == []
     assert len(edits) == 1
     assert limiter.user_queue_counts == {}
+
+
+async def test_send_notification_caps_flood_wait(monkeypatch):
+    from Thunder.utils import rate_limiter as rl
+    from Thunder.utils.flood_wait import DEFAULT_MAX_FLOOD_WAIT_SECONDS
+
+    class Bot:
+        async def send_message(self, **_kwargs):
+            raise FloodPremiumWait(value=int(DEFAULT_MAX_FLOOD_WAIT_SECONDS) + 10)
+
+    class Msg:
+        id = 42
+        from_user = type("User", (), {"id": Var.OWNER_ID})()
+        chat = type("Chat", (), {"id": Var.OWNER_ID})()
+
+    async def no_sleep(_delay):
+        pytest.fail("flood wait exceeding cap must not sleep")
+
+    monkeypatch.setattr("Thunder.utils.flood_wait.asyncio.sleep", no_sleep)
+    result = await rl._send_notification(
+        cast(Client, Bot()), cast(Message, Msg()), "{wait_estimate}{s}", None
+    )
+    assert result is None

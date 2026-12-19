@@ -963,6 +963,18 @@ def test_redact_url_masks_credentials_queries_and_invalid_urls():
     assert module._redact_url(
         "git@github.com:org/repo.git?token=t1#secret=s1"
     ) == "git@github.com:org/repo.git?token=%2A%2A%2A#secret=%2A%2A%2A"
+    assert module._redact_url(
+        "https://example.com/r#?access_token=s1"
+    ) == "https://example.com/r#?access_token=%2A%2A%2A"
+    assert module._redact_url(
+        "https://example.com/r#foo?token=s1&keep=2"
+    ) == "https://example.com/r#foo?token=%2A%2A%2A&keep=2"
+    assert module._redact_url(
+        "https://example.com/r#?token=abc?def"
+    ) == "https://example.com/r#?token=%2A%2A%2A"
+    assert module._redact_url(
+        "https://example.com/r?token=abc?def"
+    ) == "https://example.com/r?token=%2A%2A%2A"
 
 
 def test_local_state_collision_detects_generated_ancestor(tmp_path, monkeypatch):
@@ -1119,3 +1131,60 @@ def test_stale_sessions_requires_exact_sqlite_header(tmp_path):
     )
     assert result.returncode == 0, result.stderr[-500:]
 
+
+
+def test_run_update_handles_stale_config_backup_remove_oserror(tmp_path, monkeypatch):
+    app = tmp_path / "app"
+    app.mkdir()
+    backup = tmp_path / ".config.env.thunder.tmp"
+    backup.write_text("STALE=1\n", encoding="utf-8")
+    monkeypatch.chdir(app)
+    module = load_update()
+    errors = []
+    monkeypatch.setattr(module.logger, "error", errors.append)
+
+    class Head:
+        returncode = 0
+        stdout = b"a" * 40 + b"\n"
+        stderr = b""
+
+    monkeypatch.setattr(module, "_preflight", lambda _repo, _branch: True)
+    monkeypatch.setattr(module, "_take_snapshot", lambda: True)
+    monkeypatch.setattr(module, "_git", lambda *args, **kwargs: Head())
+
+    def fail_remove(_target):
+        raise OSError("busy")
+
+    monkeypatch.setattr(module, "remove", fail_remove)
+
+    assert module._run_update("https://example.invalid/repo.git", "main") is False
+    assert any("stale config backup" in msg for msg in errors)
+
+
+def test_run_update_handles_rollback_oserror_before_install(tmp_path, monkeypatch):
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "config.env").write_text("KEEP=1\n", encoding="utf-8")
+    monkeypatch.chdir(app)
+    module = load_update()
+    errors = []
+    monkeypatch.setattr(module.logger, "error", lambda msg, **_kwargs: errors.append(msg))
+
+    class Head:
+        returncode = 0
+        stdout = b"a" * 40 + b"\n"
+        stderr = b""
+
+    monkeypatch.setattr(module, "_preflight", lambda _repo, _branch: True)
+    monkeypatch.setattr(module, "_take_snapshot", lambda: True)
+    monkeypatch.setattr(module, "_git", lambda *args, **kwargs: Head())
+    monkeypatch.setattr(module, "_apply_upstream", lambda _repo, _branch, protected=None: (False, True))
+
+    def fail_rollback(_head):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(module, "_rollback", fail_rollback)
+
+    assert module._run_update("https://example.invalid/repo.git", "main") is False
+    assert any("Rollback failed" in msg for msg in errors)
+    assert (app / "config.env").read_text(encoding="utf-8") == "KEEP=1\n"

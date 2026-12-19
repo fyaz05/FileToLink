@@ -36,11 +36,6 @@ def platform_host_source(environ=None) -> tuple[str | None, str | None]:
     return None, None
 
 
-def platform_host(environ=None) -> str | None:
-    """Return the platform host or URL for normalization."""
-    return platform_host_source(environ)[1]
-
-
 def resolve_public_host_source(
     configured: str,
     configured_port: int | None,
@@ -62,19 +57,6 @@ def resolve_public_host_source(
     # Nothing usable: keep the configured value so the warning can quote it and
     # the startup checks can report it.
     return configured or bind_address, configured_port, platform_name, detected, False
-
-
-def resolve_public_host(configured: str, configured_port: int | None,
-                        bind_address: str, environ=None) -> tuple[str, int | None]:
-    """Resolve host and port together; discard ports from overridden bind addresses."""
-    host, port, _name, _raw, _used = resolve_public_host_source(
-        configured, configured_port, bind_address, environ
-    )
-    return host, port
-
-
-def resolve_host(configured: str, bind_address: str, environ=None) -> str:
-    return resolve_public_host(configured, None, bind_address, environ)[0]
 
 
 def is_bind_address(host: str) -> bool:

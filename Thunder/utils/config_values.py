@@ -6,6 +6,7 @@ import ipaddress
 import logging
 import os
 import re
+import sys
 from collections.abc import Sequence
 
 from dotenv import load_dotenv
@@ -242,12 +243,19 @@ def load_config_env() -> bool:
     return loaded_b64 or loaded_file
 
 
+class IntTooLargeError(ValueError):
+    """Raised when an integer string exceeds Python's digit conversion limit."""
+
+
 def parse_int(raw: str, *, minimum: int | None = None,
               maximum: int | None = None) -> int:
     """Parse a strict ASCII integer and enforce optional bounds."""
     text = raw.strip()
     if not _ASCII_INT_RE.fullmatch(text):
         raise ValueError("not an ASCII whole number")
+    max_digits = sys.get_int_max_str_digits()
+    if max_digits and len(text.lstrip("+-")) > max_digits:
+        raise IntTooLargeError("too large to parse as a whole number")
     value = int(text)
     if minimum is not None and value < minimum:
         raise ValueError(f"must be at least {minimum}")
@@ -266,16 +274,17 @@ def int_env(name: str, default: int, *, required: bool = False,
         if required:
             PROBLEMS.append(f"{name} is not set")
         return default
-    if not _ASCII_INT_RE.fullmatch(text):
-        PROBLEMS.append(f"{name} must be a whole number, not {text!r}")
-        return default
     try:
         value = parse_int(text, minimum=minimum, maximum=maximum)
+    except IntTooLargeError:
+        PROBLEMS.append(f"{name} is too large to parse as a whole number")
+        return default
     except ValueError as exc:
-        if "exceeds the limit" in str(exc).lower():
-            PROBLEMS.append(f"{name} is too large to parse as a whole number")
+        msg = str(exc)
+        if msg == "not an ASCII whole number":
+            PROBLEMS.append(f"{name} must be a whole number, not {text!r}")
         else:
-            PROBLEMS.append(f"{name} {expectation or str(exc)}, not {text}".strip())
+            PROBLEMS.append(f"{name} {expectation or msg}, not {text}".strip())
         return default
     return value
 
@@ -306,15 +315,21 @@ def int_set_env(name: str) -> set[int]:
     cleaned = strip_matching_quotes(raw)
     result: set[int] = set()
     rejected: list[str] = []
+    too_large = 0
     for token in _SEPARATORS.split(cleaned):
         if not token:
             continue
         try:
             result.add(parse_int(token))
+        except IntTooLargeError:
+            too_large += 1
         except ValueError:
             rejected.append(token)
     if rejected:
         PROBLEMS.append(f"{name} has entries that are not numbers: {', '.join(rejected)}")
+    if too_large:
+        noun = "entry" if too_large == 1 else "entries"
+        PROBLEMS.append(f"{name} has {too_large} {noun} too large to parse as whole numbers")
     if "," in cleaned or ";" in cleaned:
         CORRECTIONS.append(f"{name} (commas and semicolons read as separators)")
     return result
