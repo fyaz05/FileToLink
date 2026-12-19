@@ -662,19 +662,40 @@ async def test_player_asset_negotiation_and_conditional_requests(server, asset_n
             assert gz_resp.headers["X-Content-Type-Options"] == "nosniff"
             assert gzip.decompress(await gz_resp.read()) == identity_body
 
-        for encoding in ("gzip;q=0", "gzip; q=0.000", "gzip;q=0, *;q=1", "*;q=0", "notgzip", "br"):
+        for encoding in (
+            "gzip;q=0",
+            "gzip; q=0.000",
+            "gzip;q=0, *;q=1",
+            "gzip;q=0.5, identity;q=1",
+            "identity;q=1, *;q=0",
+            "notgzip",
+            "br",
+        ):
             async with session.get(asset_url, headers={"Accept-Encoding": encoding}) as resp:
                 assert resp.status == 200
                 assert "Content-Encoding" not in resp.headers
                 assert resp.headers["ETag"] == id_etag
                 assert await resp.read() == identity_body
 
-        for encoding in ("x-gzip", "gzip;q=0.5, br;q=1", "*", "*;q=0.5", "gzip;q=0.5, *;q=0"):
+        for encoding in (
+            "x-gzip",
+            "gzip;q=0.5, br;q=1",
+            "*",
+            "*;q=0.5",
+            "gzip;q=0.5, *;q=0",
+            "identity;q=0, *;q=1",
+        ):
             async with session.get(asset_url, headers={"Accept-Encoding": encoding}) as resp:
                 assert resp.status == 200
                 assert resp.headers["Content-Encoding"] == "gzip"
                 assert resp.headers["ETag"] == gz_etag
                 assert gzip.decompress(await resp.read()) == identity_body
+
+        for encoding in ("*;q=0", "identity;q=0", "gzip;q=0, identity;q=0"):
+            async with session.get(asset_url, headers={"Accept-Encoding": encoding}) as resp:
+                assert resp.status == 406
+                assert resp.headers["Vary"] == "Accept-Encoding"
+                await resp.read()
 
         async with session.get(
             asset_url,

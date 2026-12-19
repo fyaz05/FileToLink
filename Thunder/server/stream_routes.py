@@ -7,7 +7,7 @@ import re
 import secrets
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 from urllib.parse import quote, unquote
 
 from aiohttp import web
@@ -342,15 +342,22 @@ def _if_none_match_matches(request: web.Request, etag_value: str) -> bool:
     return matched
 
 
-def _accepts_gzip(header_values: Sequence[str]) -> bool:
-    """Return True when Accept-Encoding allows gzip, x-gzip, or * with a non-zero qvalue."""
+def _merge_qvalue(current: float | None, value: float) -> float:
+    if current == 0.0 or value == 0.0:
+        return 0.0
+    return value if current is None else max(current, value)
+
+
+def _negotiate_asset_encoding(header_values: Sequence[str]) -> Literal["gzip", "identity"] | None:
+    """Choose 'gzip' or 'identity' from Accept-Encoding, or None if both are excluded."""
     gzip_q: float | None = None
+    identity_q: float | None = None
     wildcard_q: float | None = None
     for raw in header_values:
         for item in raw.split(","):
             parts = item.split(";")
             coding = parts[0].strip(" \t").lower()
-            if coding not in ("gzip", "x-gzip", "*"):
+            if coding not in ("gzip", "x-gzip", "identity", "*"):
                 continue
             q = 1.0
             valid = True
@@ -366,12 +373,22 @@ def _accepts_gzip(header_values: Sequence[str]) -> bool:
             if not valid:
                 continue
             if coding == "*":
-                wildcard_q = 0.0 if (wildcard_q == 0.0 or q == 0.0) else q
+                wildcard_q = _merge_qvalue(wildcard_q, q)
+            elif coding == "identity":
+                identity_q = _merge_qvalue(identity_q, q)
             else:
-                gzip_q = 0.0 if (gzip_q == 0.0 or q == 0.0) else q
-    if gzip_q is not None:
-        return gzip_q > 0.0
-    return wildcard_q is not None and wildcard_q > 0.0
+                gzip_q = _merge_qvalue(gzip_q, q)
+
+    eff_gzip = gzip_q if gzip_q is not None else (wildcard_q if wildcard_q is not None else 0.0)
+    identity_explicit = identity_q is not None or wildcard_q is not None
+    eff_identity = (
+        identity_q if identity_q is not None else (wildcard_q if wildcard_q is not None else 1.0)
+    )
+    if eff_gzip == 0.0 and eff_identity == 0.0:
+        return None
+    if eff_gzip > 0.0:
+        return "identity" if identity_explicit and eff_identity > eff_gzip else "gzip"
+    return "identity"
 
 
 def _read_and_compress_asset(path: Path) -> tuple[bytes, bytes]:
@@ -605,7 +622,13 @@ async def player_asset(request: web.Request):
         logger.error(f"Player asset missing: {file_name} - {e}")
         raise web.HTTPNotFound(text="Asset not found") from e
 
-    use_gzip = _accepts_gzip(request.headers.getall("Accept-Encoding", ()))
+    encoding = _negotiate_asset_encoding(request.headers.getall("Accept-Encoding", ()))
+    if encoding is None:
+        raise web.HTTPNotAcceptable(
+            text="Not Acceptable",
+            headers={"Vary": "Accept-Encoding"},
+        )
+    use_gzip = encoding == "gzip"
     # Distinct strong ETags per encoding (RFC 9110 §8.8.3.3); cache stays keyed by source version.
     base_etag = f"{stat.st_mtime_ns:x}-{stat.st_size:x}"
     etag_value = f"{base_etag}-gz" if use_gzip else base_etag
