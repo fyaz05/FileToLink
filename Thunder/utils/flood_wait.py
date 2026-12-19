@@ -10,27 +10,34 @@ from Thunder.utils.logger import logger
 # Rate-limit wait errors that carry a retry delay (unlike 2FA/takeout/slowmode Flood errors).
 FLOOD_WAIT_ERRORS = (FloodWait, FloodPremiumWait)
 UNKNOWN_WAIT = 60
+MAX_FLOOD_WAIT_SECONDS = 86_400 * 365
 # Default budget for call sites that opt into a flood-wait cap. Not global:
 # with_flood_retry defaults to None unless a caller passes max_wait/deadline.
 DEFAULT_MAX_FLOOD_WAIT_SECONDS = 300.0
 
 
 def flood_wait_seconds(e: Flood) -> int | float:
-    """Seconds Telegram asked for, clamped at 0; UNKNOWN_WAIT when .value is not a duration."""
-    value = e.value
+    """Seconds Telegram asked for, clamped to [0, MAX_FLOOD_WAIT_SECONDS]; UNKNOWN_WAIT if invalid."""
+    raw_value = getattr(e, "value", None)
+    value = raw_value
     if isinstance(value, str):
         try:
             value = int(value)
-        except ValueError:
+        except (ValueError, OverflowError):
             try:
                 value = float(value)
-            except ValueError:
+            except (ValueError, OverflowError):
                 value = None
     if (isinstance(value, bool) or not isinstance(value, (int, float))
             or (isinstance(value, float) and not math.isfinite(value))):
-        logger.warning(f"{type(e).__name__}.value is not a duration ({e.value!r}); waiting {UNKNOWN_WAIT}s")
+        preview = repr(raw_value)
+        if len(preview) > 80:
+            preview = f"{preview[:77]}..."
+        logger.warning(f"{type(e).__name__}.value is not a duration ({preview}); waiting {UNKNOWN_WAIT}s")
         return UNKNOWN_WAIT
-    return value if value >= 0 else 0
+    if value < 0:
+        return 0
+    return min(value, MAX_FLOOD_WAIT_SECONDS)
 
 
 async def sleep_flood_wait(
@@ -55,10 +62,17 @@ class FloodBudget:
 
     def claim(self, wait: float) -> bool:
         """Take one retry for `wait` seconds; False when either cap would be exceeded."""
-        if self.retries >= self.max_retries or self.total_wait + wait > self.max_seconds:
+        try:
+            finite = math.isfinite(wait)
+        except OverflowError:
+            return False
+        if not finite:
+            return False
+        clamped = max(0.0, float(wait))
+        if self.retries >= self.max_retries or self.total_wait + clamped > self.max_seconds:
             return False
         self.retries += 1
-        self.total_wait += wait
+        self.total_wait += clamped
         return True
 
 

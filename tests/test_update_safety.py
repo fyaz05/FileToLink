@@ -506,15 +506,65 @@ def test_move_file_handles_cross_device_exdev(tmp_path, monkeypatch):
     src = tmp_path / "config.env"
     dst = tmp_path / "backup.env"
     src.write_text("TOKEN=1\n", encoding="utf-8")
+    pid_collision = tmp_path / f".{dst.name}.tmp.{os.getpid()}"
+    pid_collision.write_text("OTHER=1\n", encoding="utf-8")
+
+    real_replace = module.replace
 
     def raise_exdev(_src, _dst):
-        raise OSError(errno.EXDEV, "Invalid cross-device link")
+        if _src == str(src):
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        return real_replace(_src, _dst)
 
     monkeypatch.setattr(module, "replace", raise_exdev)
     module._move_file(str(src), str(dst))
 
     assert not src.exists()
     assert dst.read_text(encoding="utf-8") == "TOKEN=1\n"
+    assert pid_collision.read_text(encoding="utf-8") == "OTHER=1\n"
+
+
+def test_move_file_exdev_cleans_temp_file_on_failure(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    module = load_update()
+    src = tmp_path / "config.env"
+    dst = tmp_path / "backup.env"
+    src.write_text("TOKEN=1\n", encoding="utf-8")
+
+    def fail_replace(_src, _dst):
+        if _src == str(src):
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+        raise OSError(errno.EIO, "disk error")
+
+    monkeypatch.setattr(module, "replace", fail_replace)
+    with pytest.raises(OSError, match="disk error"):
+        module._move_file(str(src), str(dst))
+
+    assert src.read_text(encoding="utf-8") == "TOKEN=1\n"
+    assert not dst.exists()
+    assert list(tmp_path.glob(f".{dst.name}.tmp.*")) == []
+
+
+def test_on_rmtree_error_skips_chmod_for_links(tmp_path, monkeypatch):
+    module = load_update()
+    target = tmp_path / "target"
+    target.mkdir()
+    link = tmp_path / "link"
+    if os.name == "nt":
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                       check=True, capture_output=True, text=True)
+    else:
+        link.symlink_to(target, target_is_directory=True)
+
+    chmod_calls = []
+    monkeypatch.setattr(module, "chmod", lambda p, mode: chmod_calls.append((p, mode)))
+    retried = []
+    try:
+        module._on_rmtree_error(retried.append, str(link), PermissionError("denied"))
+        assert chmod_calls == []
+        assert retried == [str(link)]
+    finally:
+        force_rmtree(link)
 
 
 def test_dependency_install_failure_aborts_the_update(tmp_path, monkeypatch):
@@ -880,3 +930,192 @@ def test_force_rmtree_removes_directory_links_without_following(tmp_path):
     finally:
         if link.is_symlink() or link.is_junction():
             force_rmtree(link)
+
+
+def test_redact_url_masks_credentials_queries_and_invalid_urls():
+    module = load_update()
+
+    assert module._redact_url("http://[invalid") == "<redacted-url>"
+    redacted = module._redact_url(
+        "https://user:s3cr3t@example.test/repo.git?token=t1&api_key=k1&ok=1#password=p1&keep=2"
+    )
+    for secret in ("user", "s3cr3t", "t1", "k1", "p1"):
+        assert secret not in redacted
+    for expected in ("token=%2A%2A%2A", "api_key=%2A%2A%2A", "password=%2A%2A%2A", "ok=1", "keep=2"):
+        assert expected in redacted
+    assert "***@example.test" in redacted
+    assert module._redact_url(
+        "https://example.test/repo.git?ok=1;token=s3cr3t#keep=2;password=p2"
+    ) == "https://example.test/repo.git?ok=1;token=%2A%2A%2A#keep=2;password=%2A%2A%2A"
+    assert module._redact_url("user:pass@github.com:org/repo.git") == "***@github.com:org/repo.git"
+    assert module._redact_url("user:p@ss@github.com:org/repo.git") == "***@github.com:org/repo.git"
+    assert module._redact_url("user:p:a@s@s@github.com:org/repo.git") == "***@github.com:org/repo.git"
+    assert module._redact_url("user:p@ss@[::1]:org/repo.git") == "***@[::1]:org/repo.git"
+    assert module._redact_url("user:p@ss@github.com:org/repo@v1") == "***@github.com:org/repo@v1"
+    assert module._redact_url(
+        "user:p@ss@github.com:org/repo.git?token=t1;ok=1&next=https://example.test#password=p1"
+    ) == "***@github.com:org/repo.git?token=%2A%2A%2A;ok=1&next=https://example.test#password=%2A%2A%2A"
+    assert module._redact_url("https:user:pass@github.com/org/repo.git") == "***@github.com/org/repo.git"
+    assert module._redact_url("user:pass@github.com/org/repo.git") == "***@github.com/org/repo.git"
+    assert module._redact_url("user:pass@[invalid") == "<redacted-url>"
+    assert module._redact_url("git@github.com:org/repo.git") == "git@github.com:org/repo.git"
+    assert module._redact_url("git@github.com:repo@v1") == "git@github.com:repo@v1"
+    assert module._redact_url(
+        "git@github.com:org/repo.git?token=t1#secret=s1"
+    ) == "git@github.com:org/repo.git?token=%2A%2A%2A#secret=%2A%2A%2A"
+
+
+def test_local_state_collision_detects_generated_ancestor(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    module = load_update()
+    (tmp_path / "config.env").write_text("SECRET=1\n", encoding="utf-8")
+
+    class Tracked:
+        returncode = 0
+        stdout = b"config.env/sub\0"
+        stderr = b""
+
+    monkeypatch.setattr(module, "_git", lambda *args, **kwargs: Tracked())
+
+    assert module._local_state_collision() == "config.env"
+
+
+def test_clear_bootstrap_marker_returns_false_on_oserror(tmp_path, monkeypatch):
+    root = tmp_path / "app"
+    root.mkdir()
+    monkeypatch.chdir(root)
+    module = load_update()
+    messages = []
+    monkeypatch.setattr(module.logger, "error", messages.append)
+
+    def fail_remove(_path):
+        raise OSError("permission denied")
+
+    monkeypatch.setattr(module, "remove", fail_remove)
+
+    assert module._clear_bootstrap_marker() is False
+    assert any("bootstrap marker" in msg for msg in messages)
+
+
+@pytest.mark.parametrize(("name", "value"), [
+    ("SELF_UPDATE_ENABLED", "0"),
+    ("DYNO", "web.1"),
+])
+def test_main_skips_lock_when_disabled_or_dyno_without_recovery(tmp_path, monkeypatch, name, value):
+    app = tmp_path / "app"
+    app.mkdir()
+    monkeypatch.chdir(app)
+    module = load_update()
+    monkeypatch.setattr(module, "__file__", str(app / "update.py"))
+    monkeypatch.delenv("SELF_UPDATE_ENABLED", raising=False)
+    monkeypatch.delenv("DYNO", raising=False)
+    monkeypatch.setenv(name, value)
+    lock_calls = []
+    monkeypatch.setattr(module, "_acquire_lock", lambda: lock_calls.append(1))
+
+    assert module.main() == 0
+    assert lock_calls == []
+
+
+def test_main_skips_lock_only_without_pending_config_recovery(tmp_path, monkeypatch):
+    app = tmp_path / "app"
+    app.mkdir()
+    backup = tmp_path / ".config.env.thunder.tmp"
+    backup.write_text("KEEP=1\n", encoding="utf-8")
+    monkeypatch.chdir(app)
+    module = load_update()
+    monkeypatch.setattr(module, "__file__", str(app / "update.py"))
+    monkeypatch.setenv("SELF_UPDATE_ENABLED", "0")
+    monkeypatch.delenv("UPSTREAM_REPO", raising=False)
+    monkeypatch.setattr(module, "UPSTREAM_REPO", "")
+    lock_calls = []
+    real_acquire = module._acquire_lock
+
+    def spy_acquire():
+        lock_calls.append(1)
+        return real_acquire()
+
+    monkeypatch.setattr(module, "_acquire_lock", spy_acquire)
+
+    assert module.main() == 0
+    assert lock_calls == [1]
+    assert (app / "config.env").read_text(encoding="utf-8") == "KEEP=1\n"
+    assert not backup.exists()
+
+
+def test_main_skips_lock_for_dangling_config_symlink(tmp_path, monkeypatch):
+    app = tmp_path / "app"
+    app.mkdir()
+    backup = tmp_path / ".config.env.thunder.tmp"
+    backup.write_text("KEEP=1\n", encoding="utf-8")
+    link = app / "config.env"
+    try:
+        link.symlink_to(tmp_path / "missing.env")
+    except OSError:
+        pytest.skip("symlinks unavailable in this environment")
+    monkeypatch.chdir(app)
+    module = load_update()
+    monkeypatch.setattr(module, "__file__", str(app / "update.py"))
+    monkeypatch.setenv("SELF_UPDATE_ENABLED", "0")
+    lock_calls = []
+    monkeypatch.setattr(module, "_acquire_lock", lambda: lock_calls.append(1))
+
+    assert module._pending_config_recovery() is False
+    assert module.main() == 0
+    assert lock_calls == []
+    assert backup.exists()
+
+
+def test_validate_uses_temporary_log_and_session_dirs(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    module = load_update()
+    prod_logs = tmp_path / "prod_logs"
+    prod_sessions = tmp_path / "prod_sessions"
+    monkeypatch.setenv("LOG_DIR", str(prod_logs))
+    monkeypatch.setenv("SESSION_DIR", str(prod_sessions))
+    captured = {}
+
+    class OK:
+        returncode = 0
+        stdout = b""
+        stderr = b""
+
+    def fake_run(command, **kwargs):
+        if "-c" in command:
+            env = kwargs["env"]
+            captured["log_dir"] = Path(env["LOG_DIR"])
+            captured["session_dir"] = Path(env["SESSION_DIR"])
+            captured["existed_during_probe"] = captured["log_dir"].parent.exists()
+        return OK()
+
+    monkeypatch.setattr(module, "srun", fake_run)
+
+    assert module._validate() is True
+    assert captured["log_dir"] != prod_logs
+    assert captured["session_dir"] != prod_sessions
+    assert captured["log_dir"].name == "logs"
+    assert captured["session_dir"].name == "sessions"
+    assert captured["log_dir"].parent == captured["session_dir"].parent
+    assert captured["existed_during_probe"] is True
+    assert not captured["log_dir"].parent.exists()
+    assert not prod_logs.exists()
+    assert not prod_sessions.exists()
+
+
+def test_stale_sessions_requires_exact_sqlite_header(tmp_path):
+    (tmp_path / "short.session").write_bytes(b"SQLite format 3")
+    (tmp_path / "wrong_nul.session").write_bytes(b"SQLite format 3X")
+    code = (
+        "import sys; sys.path.insert(0, 'tests'); "
+        "from update_helpers import load_update; "
+        "module = load_update(); "
+        "assert module._stale_sessions() == []; "
+        "assert 'pyrogram' not in sys.modules"
+    )
+    env = {**BASE_ENV, "SESSION_DIR": str(tmp_path), "LOG_DIR": str(tmp_path / "logs")}
+    result = subprocess.run(
+        [sys.executable, "-c", code], cwd=REPO, env=env,
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr[-500:]
+

@@ -3,6 +3,7 @@
 from pyrogram.types import BotCommand
 
 from Thunder.bot import StreamBot
+from Thunder.utils.flood_wait import DEFAULT_MAX_FLOOD_WAIT_SECONDS, with_flood_retry
 from Thunder.utils.logger import logger
 from Thunder.vars import Var
 
@@ -38,6 +39,9 @@ async def set_commands():
         try:
             commands = get_commands()
             if commands:
-                await StreamBot.set_bot_commands(commands)
+                await with_flood_retry(
+                    lambda: StreamBot.set_bot_commands(commands),
+                    max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
+                )
         except Exception as e:
             logger.error(f"Failed to set bot commands: {e}", exc_info=True)

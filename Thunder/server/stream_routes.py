@@ -3,11 +3,13 @@
 import asyncio
 import gzip
 import hashlib
+import math
+import os
 import re
 import secrets
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Literal, NamedTuple
+from typing import Literal, NamedTuple, NoReturn
 from urllib.parse import quote, unquote
 
 from aiohttp import web
@@ -44,8 +46,7 @@ OVERLOAD_RETRY_AFTER_SECONDS = 2
 STREAM_CLOSE_TIMEOUT_SECONDS = 5
 RANGE_SPEC_REGEX = re.compile(r"^(?P<start>[0-9]*)-(?P<end>[0-9]*)$")
 PATTERN_HASH_FIRST = re.compile(
-    rf"^([a-zA-Z0-9_-]{{{SECURE_HASH_LENGTH}}})(\d+)(?:/.*)?$")
-VALID_HASH_REGEX = re.compile(r'^[a-zA-Z0-9_-]+$')
+    rf"^([a-zA-Z0-9_-]{{{SECURE_HASH_LENGTH}}})([0-9]+)(?:/.*)?$")
 VALID_PUBLIC_HASH_REGEX = re.compile(rf'^[0-9a-f]{{{PUBLIC_HASH_LENGTH}}}$')
 VALID_DISPOSITIONS = {"inline", "attachment"}
 # Passive media token grammar without '*'; +xml subtypes are rejected in resolve_media_disposition().
@@ -99,11 +100,7 @@ def parse_media_request(path: str) -> tuple[int, str]:
     match = PATTERN_HASH_FIRST.match(clean_path)
     if match:
         try:
-            message_id = int(match.group(2))
-            secure_hash = match.group(1)
-            if (len(secure_hash) == SECURE_HASH_LENGTH and
-                    VALID_HASH_REGEX.match(secure_hash)):
-                return message_id, secure_hash
+            return int(match.group(2)), match.group(1)
         except ValueError as e:
             raise InvalidHash(f"Invalid message ID format in path: {e}") from e
 
@@ -118,7 +115,8 @@ def validate_public_hash(public_hash: str) -> str:
 
 
 def _overload_headers(retry_after: int | float = OVERLOAD_RETRY_AFTER_SECONDS) -> dict[str, str]:
-    return {**CORS_HEADERS, "Retry-After": str(max(1, round(retry_after)))}
+    delay = retry_after if math.isfinite(retry_after) else OVERLOAD_RETRY_AFTER_SECONDS
+    return {**CORS_HEADERS, "Retry-After": str(max(1, math.ceil(delay)))}
 
 
 def _unavailable(
@@ -154,43 +152,64 @@ async def _load_canonical_record(secure_hash: str) -> dict:
     return record
 
 
-def _raise_if_overloaded() -> None:
+def _inspect_work_loads() -> tuple[int, int, int, int | None]:
+    """Single-pass scan returning (total, min_load, max_load, best_client_id)."""
+    total = 0
+    min_load = 0
+    max_load = 0
+    first = True
+    best_cid: int | None = None
+    best_key: tuple[int, int] | None = None
+    for cid, load in work_loads.items():
+        total += load
+        if first:
+            min_load = max_load = load
+            first = False
+        else:
+            if load < min_load:
+                min_load = load
+            if load > max_load:
+                max_load = load
+        if load < MAX_CONCURRENT_PER_CLIENT:
+            key = (load, _client_last_used.get(cid, 0))
+            if best_key is None or key < best_key:
+                best_key = key
+                best_cid = cid
+    return total, min_load, max_load, best_cid
+
+
+def _raise_for_work_loads(total: int, min_load: int, max_load: int, best_cid: int | None) -> None:
     if not work_loads:
         # Transient, like the saturated case below: a 500 implies a broken
         # origin when the right answer is to retry.
         raise _unavailable(
             "No available clients to handle the request. Please try again later.")
-
-    loads = list(work_loads.values())
-    if all(load >= MAX_CONCURRENT_PER_CLIENT for load in loads):
-        load_range = f"~{min(loads)}–{max(loads)}" if min(loads) != max(loads) else f"~{min(loads)}"
+    if best_cid is None:
+        load_range = f"~{min_load}–{max_load}" if min_load != max_load else f"~{min_load}"
         raise _unavailable(
             "All Telegram clients are currently at capacity "
             f"({load_range} active streams). Please retry shortly."
         )
-
     cap = Var.MAX_CONCURRENT_STREAMS_TOTAL
-    if cap > 0 and sum(loads) >= cap:
+    if cap > 0 and total >= cap:
         raise _too_many_requests(
             f"Server is handling the maximum of {cap} concurrent streams. Please retry shortly."
         )
 
 
-def select_optimal_client() -> tuple[int, ByteStreamer]:
-    _raise_if_overloaded()
-    available_clients = [
-        (cid, load) for cid, load in work_loads.items()
-        if load < MAX_CONCURRENT_PER_CLIENT]
+def _raise_if_overloaded() -> None:
+    _raise_for_work_loads(*_inspect_work_loads())
 
+
+def select_optimal_client() -> tuple[int, ByteStreamer]:
+    total, min_load, max_load, best_cid = _inspect_work_loads()
+    _raise_for_work_loads(total, min_load, max_load, best_cid)
+    assert best_cid is not None
     global _selection_sequence
-    client_id = min(
-        available_clients,
-        key=lambda item: (item[1], _client_last_used.get(item[0], 0)),
-    )[0]
-    streamer = get_streamer(client_id)
+    streamer = get_streamer(best_cid)
     _selection_sequence += 1
-    _client_last_used[client_id] = _selection_sequence
-    return client_id, streamer
+    _client_last_used[best_cid] = _selection_sequence
+    return best_cid, streamer
 
 
 def get_content_disposition(query: Mapping[str, str]) -> str:
@@ -239,12 +258,25 @@ def parse_range_header(range_header: str, file_size: int) -> RangeSelection:
         return full
 
     unit, separator, spec = range_header.partition("=")
-    if not separator or unit.strip().lower() != "bytes" or "," in spec:
+    if not separator or unit.strip().lower() != "bytes":
+        return full
+
+    if "," in spec:
+        for part in spec.split(","):
+            match = RANGE_SPEC_REGEX.fullmatch(part.strip())
+            if not match or not any(match.groups()):
+                raise web.HTTPBadRequest(
+                    text=f"Invalid range header: {range_header}",
+                    headers={**CORS_HEADERS, "X-Content-Type-Options": "nosniff"},
+                )
         return full
 
     match = RANGE_SPEC_REGEX.fullmatch(spec.strip())
     if not match or not any(match.groups()):
-        raise web.HTTPBadRequest(text=f"Invalid range header: {range_header}", headers=CORS_HEADERS)
+        raise web.HTTPBadRequest(
+            text=f"Invalid range header: {range_header}",
+            headers={**CORS_HEADERS, "X-Content-Type-Options": "nosniff"},
+        )
 
     start_str = match.group("start")
     end_str = match.group("end")
@@ -360,15 +392,20 @@ def _negotiate_asset_encoding(header_values: Sequence[str]) -> Literal["gzip", "
             if coding not in ("gzip", "x-gzip", "identity", "*"):
                 continue
             q = 1.0
+            seen_q = False
             valid = True
             for param in parts[1:]:
                 key, sep, val = param.partition("=")
                 if not sep or key.strip(" \t").lower() != "q":
                     continue
+                if seen_q:
+                    valid = False
+                    break
                 q_str = val.strip(" \t")
                 if not _QVALUE_RE.fullmatch(q_str):
                     valid = False
                     break
+                seen_q = True
                 q = float(q_str)
             if not valid:
                 continue
@@ -391,9 +428,11 @@ def _negotiate_asset_encoding(header_values: Sequence[str]) -> Literal["gzip", "
     return "identity"
 
 
-def _read_and_compress_asset(path: Path) -> tuple[bytes, bytes]:
-    raw = path.read_bytes()
-    return raw, gzip.compress(raw, 6)
+def _read_and_compress_asset(path: Path) -> tuple[str, bytes, bytes]:
+    with path.open("rb") as handle:
+        st = os.fstat(handle.fileno())
+        raw = handle.read()
+    return f"{st.st_mtime_ns:x}-{st.st_size:x}", raw, gzip.compress(raw, 6)
 
 
 def _not_modified_response(etag: str, *, csp: str | None = None) -> web.Response:
@@ -410,15 +449,131 @@ def _not_modified_response(etag: str, *, csp: str | None = None) -> web.Response
     return web.Response(status=304, headers=headers)
 
 
+_DISPOSITION_BLOCKED_CHARS = frozenset(
+    (*range(0x20), 0x7F, *range(0x80, 0xA0), *range(0x202A, 0x202F), *range(0x2066, 0x206A))
+)
+
+
 def build_content_disposition(disposition: str, filename: str) -> str:
     """Emit both the ASCII fallback and the RFC 5987 UTF-8 form."""
-    clean = "".join(ch for ch in filename if ch >= " " and ch != "\x7f")
+    safe_filename = filename if isinstance(filename, str) else "file"
+    clean = "".join(ch for ch in safe_filename if ord(ch) not in _DISPOSITION_BLOCKED_CHARS)
     clean = clean.replace("\\", "_").replace("/", "_") or "file"
     ascii_name = clean.encode("ascii", "replace").decode("ascii").replace('"', "'").strip()
     if not ascii_name:
         ascii_name = "file"
     return (f'{disposition}; filename="{ascii_name}"; '
             f"filename*=UTF-8''{quote(clean, safe='')}")
+
+
+class _PreparedMedia(NamedTuple):
+    file_size: int
+    start: int
+    end: int
+    content_length: int
+    headers: dict[str, str]
+    partial: bool
+    early_response: web.StreamResponse | None = None
+
+
+def _response_content_type(raw_mime: object, normalized_mime: str) -> str:
+    if isinstance(raw_mime, str):
+        cleaned = raw_mime.strip()
+        if (
+            cleaned
+            and not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned)
+            and cleaned.split(";", 1)[0].strip().lower() == normalized_mime
+        ):
+            return cleaned
+    return normalized_mime
+
+
+def _prepare_media_request(
+    request: web.Request,
+    file_info: dict,
+    unique_id: str,
+) -> _PreparedMedia:
+    file_size = int(file_info.get('file_size', 0) or 0)
+    if file_size <= 0:
+        raise FileNotFound("File size is reported as zero or unavailable.")
+
+    raw_mime = file_info.get("mime_type")
+    normalized_mime = normalize_mime_type(raw_mime)
+    content_type = _response_content_type(raw_mime, normalized_mime)
+    disposition = resolve_media_disposition(request.query, raw_mime)
+    etag_value, etag = _media_etag(unique_id, disposition)
+    csp = INLINE_MEDIA_CSP if disposition == "inline" else None
+
+    # If-None-Match is evaluated before Range (RFC 9110 §13.2.2), so a
+    # matching validator wins even over a malformed or unsatisfiable Range.
+    if _if_none_match_matches(request, etag_value):
+        return _PreparedMedia(0, 0, 0, 0, {}, False, _not_modified_response(etag, csp=csp))
+
+    filename = _resolve_filename(file_info, normalized_mime, unique_id)
+    # Range handling is GET-only (RFC 9110 §14.2): HEAD always describes the
+    # full representation and never carries Content-Range.
+    range_header = ""
+    if request.method != "HEAD":
+        range_values = request.headers.getall("Range", ())
+        if len(range_values) == 1:
+            range_header = range_values[0]
+    if range_header:
+        if_range_values = request.headers.getall("If-Range", ())
+        # Strong comparison only; weak, date-form, or multiple If-Range headers never match.
+        if len(if_range_values) > 1 or (
+            if_range_values and if_range_values[0].strip(" \t") != etag
+        ):
+            range_header = ""
+    selection = parse_range_header(range_header, file_size)
+    start, end = selection.start, selection.end
+    content_length = end - start + 1
+
+    headers = {
+        "Content-Type": content_type,
+        "Content-Length": str(content_length),
+        "Content-Disposition": build_content_disposition(disposition, filename),
+        "Accept-Ranges": "bytes",
+        "Cache-Control": MEDIA_CACHE_CONTROL,
+        "ETag": etag,
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Headers": MEDIA_ALLOW_HEADERS,
+        "Access-Control-Expose-Headers": MEDIA_EXPOSE_HEADERS,
+        "X-Content-Type-Options": "nosniff"
+    }
+    if csp:
+        headers["Content-Security-Policy"] = csp
+    if selection.partial:
+        headers["Content-Range"] = f"bytes {start}-{end}/{file_size}"
+
+    return _PreparedMedia(file_size, start, end, content_length, headers, selection.partial)
+
+
+class _ClientWriteAborted(Exception):
+    pass
+
+
+def _abort_client_write(request: web.Request, response: web.StreamResponse) -> NoReturn:
+    response.force_close()
+    transport = request.transport
+    if transport is not None:
+        if hasattr(transport, "abort"):
+            transport.abort()
+        else:
+            transport.close()
+    raise _ClientWriteAborted
+
+
+async def _serve_head_response(request: web.Request, prepared: _PreparedMedia) -> web.StreamResponse:
+    response = web.StreamResponse(status=200, headers=prepared.headers)
+    idle_timeout = float(Var.STREAM_IDLE_TIMEOUT)
+    try:
+        async with asyncio.timeout(idle_timeout):
+            await response.prepare(request)
+            request[HEADERS_SENT_KEY] = True
+            await response.write_eof()
+    except (ConnectionError, TimeoutError):
+        _abort_client_write(request, response)
+    return response
 
 
 async def _serve_media_response(
@@ -430,81 +585,27 @@ async def _serve_media_response(
     unique_id: str,
     budget: FloodBudget | None = None,
     deadline: Deadline | None = None,
+    prepared: _PreparedMedia | None = None,
 ):
-    file_size = int(file_info.get('file_size', 0) or 0)
-    if file_size <= 0:
-        raise FileNotFound("File size is reported as zero or unavailable.")
-
-    raw_mime = file_info.get("mime_type")
-    if isinstance(raw_mime, str) and raw_mime.split(";", 1)[0].strip():
-        mime_type = raw_mime
-        normalized_mime = normalize_mime_type(raw_mime)
-    else:
-        mime_type = normalized_mime = "application/octet-stream"
-    disposition = (
-        "inline"
-        if get_content_disposition(request.query) == "inline"
-        and _is_safe_inline_mime(normalized_mime)
-        else "attachment"
-    )
-    etag_value, etag = _media_etag(unique_id, disposition)
-    csp = INLINE_MEDIA_CSP if disposition == "inline" else None
-
-    # If-None-Match is evaluated before Range (RFC 9110 §13.2.2), so a
-    # matching validator wins even over a malformed or unsatisfiable Range.
-    if _if_none_match_matches(request, etag_value):
-        return _not_modified_response(etag, csp=csp)
-
-    filename = _resolve_filename(file_info, normalized_mime, unique_id)
-    # Range handling is GET-only (RFC 9110 §14.2): HEAD always describes the
-    # full representation and never carries Content-Range.
-    range_header = "" if request.method == "HEAD" else request.headers.get("Range", "")
-    if range_header:
-        if_range = request.headers.get("If-Range")
-        # Strong comparison only; a weak or date-form If-Range never matches.
-        if if_range is not None and if_range.strip() != etag:
-            range_header = ""
-    selection = parse_range_header(range_header, file_size)
-    start, end = selection.start, selection.end
-    content_length = end - start + 1
-
-    headers = {
-        "Content-Type": mime_type,
-        "Content-Length": str(content_length),
-        "Content-Disposition": build_content_disposition(disposition, filename),
-        "Accept-Ranges": "bytes",
-        "Cache-Control": MEDIA_CACHE_CONTROL,
-        "ETag": etag,
-        "Connection": "keep-alive",
-        "Access-Control-Allow-Origin": "*",
-        "Access-Control-Allow-Headers": MEDIA_ALLOW_HEADERS,
-        "Access-Control-Expose-Headers": MEDIA_EXPOSE_HEADERS,
-        "X-Content-Type-Options": "nosniff"
-    }
-
-    if csp:
-        headers["Content-Security-Policy"] = csp
-    if selection.partial:
-        headers["Content-Range"] = f"bytes {start}-{end}/{file_size}"
-
-    response = web.StreamResponse(
-        status=206 if selection.partial else 200,
-        headers=headers,
-    )
-
+    if prepared is None:
+        prepared = _prepare_media_request(request, file_info, unique_id)
+    if prepared.early_response is not None:
+        return prepared.early_response
     if request.method == 'HEAD':
-        try:
-            await response.prepare(request)
-            request[HEADERS_SENT_KEY] = True
-            await response.write_eof()
-        except ConnectionError:
-            response.force_close()
-        return response
+        return await _serve_head_response(request, prepared)
+
+    start = prepared.start
+    content_length = prepared.content_length
+    response = web.StreamResponse(
+        status=206 if prepared.partial else 200,
+        headers=prepared.headers,
+    )
 
     bytes_sent = 0
     bytes_to_skip = start % CHUNK_SIZE
     idle_timeout = float(Var.STREAM_IDLE_TIMEOUT)
     client_disconnected = False
+    client_timed_out = False
 
     # Prepare only when the first payload bytes are ready so a throttled or
     # missing Telegram source still surfaces as 503/404 instead of an aborted 200.
@@ -533,45 +634,53 @@ async def _serve_media_response(
             try:
                 async with asyncio.timeout(fetch_wait):
                     chunk = await anext(iterator)
-                    first_chunk = False
             except StopAsyncIteration:
                 break
 
+            view = memoryview(chunk)
             if bytes_to_skip > 0:
-                if len(chunk) <= bytes_to_skip:
-                    bytes_to_skip -= len(chunk)
+                if len(view) <= bytes_to_skip:
+                    bytes_to_skip -= len(view)
                     continue
-                chunk = chunk[bytes_to_skip:]
+                view = view[bytes_to_skip:]
                 bytes_to_skip = 0
 
             remaining = content_length - bytes_sent
-            if len(chunk) > remaining:
-                chunk = chunk[:remaining]
+            if len(view) > remaining:
+                view = view[:remaining]
 
-            if chunk:
+            if len(view):
+                first_chunk = False
                 try:
                     async with asyncio.timeout(idle_timeout):
                         if not request.get(HEADERS_SENT_KEY):
                             await response.prepare(request)
                             # After prepare(), an HTTPException wedges the connection instead of aborting it.
                             request[HEADERS_SENT_KEY] = True
-                        await response.write(chunk)
+                        await response.write(view)
                 except ConnectionError as e:
                     logger.debug(f"Client disconnected: {type(e).__name__}")
                     client_disconnected = True
                     break
-                bytes_sent += len(chunk)
+                except TimeoutError:
+                    logger.debug("Client write timed out")
+                    client_timed_out = True
+                    break
+                bytes_sent += len(view)
 
             if bytes_sent >= content_length:
                 break
     finally:
         try:
-            await asyncio.wait_for(stream.aclose(), STREAM_CLOSE_TIMEOUT_SECONDS)
+            async with asyncio.timeout(STREAM_CLOSE_TIMEOUT_SECONDS):
+                await stream.aclose()
         except Exception as e:
             # Never mask the error that unwound the stream.
             logger.error(f"Media stream close failed: {type(e).__name__}", exc_info=True)
 
-    if client_disconnected:
+    if client_disconnected or client_timed_out:
+        if not request.get(HEADERS_SENT_KEY):
+            _abort_client_write(request, response)
         response.force_close()
         return response
 
@@ -590,9 +699,10 @@ async def _serve_media_response(
             f"stream ended after {bytes_sent} of {content_length} bytes")
 
     try:
-        await response.write_eof()
-    except ConnectionError:
-        response.force_close()
+        async with asyncio.timeout(idle_timeout):
+            await response.write_eof()
+    except (ConnectionError, TimeoutError):
+        _abort_client_write(request, response)
     return response
 
 
@@ -606,6 +716,7 @@ PLAYER_ASSETS = {
 # Safe to cache hard: the page links these with a ?v= content fingerprint.
 ASSET_CACHE_CONTROL = "public, max-age=31536000, immutable"
 _asset_cache: dict[str, tuple[str, bytes, bytes]] = {}
+_asset_locks: dict[str, asyncio.Lock] = {}
 
 
 @routes.get("/assets/{name}", allow_head=True)
@@ -615,13 +726,6 @@ async def player_asset(request: web.Request):
         raise web.HTTPNotFound(text="Asset not found")
     file_name, content_type = asset
 
-    path = PLAYER_ASSET_DIR / file_name
-    try:
-        stat = await asyncio.to_thread(path.stat)
-    except OSError as e:
-        logger.error(f"Player asset missing: {file_name} - {e}")
-        raise web.HTTPNotFound(text="Asset not found") from e
-
     encoding = _negotiate_asset_encoding(request.headers.getall("Accept-Encoding", ()))
     if encoding is None:
         raise web.HTTPNotAcceptable(
@@ -629,13 +733,20 @@ async def player_asset(request: web.Request):
             headers={"Vary": "Accept-Encoding"},
         )
     use_gzip = encoding == "gzip"
+
+    path = PLAYER_ASSET_DIR / file_name
+    try:
+        stat = await asyncio.to_thread(path.stat)
+    except OSError as e:
+        logger.error(f"Player asset missing: {file_name} - {e}")
+        raise web.HTTPNotFound(text="Asset not found") from e
+
     # Distinct strong ETags per encoding (RFC 9110 §8.8.3.3); cache stays keyed by source version.
     base_etag = f"{stat.st_mtime_ns:x}-{stat.st_size:x}"
     etag_value = f"{base_etag}-gz" if use_gzip else base_etag
-    etag = f'"{etag_value}"'
     common = {
         "Cache-Control": ASSET_CACHE_CONTROL,
-        "ETag": etag,
+        "ETag": f'"{etag_value}"',
         "X-Content-Type-Options": "nosniff",
         # Gzip is negotiated per response, so the caches must not mix the two.
         "Vary": "Accept-Encoding",
@@ -643,17 +754,24 @@ async def player_asset(request: web.Request):
     if _if_none_match_matches(request, etag_value):
         return web.Response(status=304, headers=common)
 
-    # Cache raw/gzipped bytes per source ETag; assets are small and bounded.
     cached = _asset_cache.get(file_name)
     if cached is None or cached[0] != base_etag:
-        try:
-            raw, compressed = await asyncio.to_thread(_read_and_compress_asset, path)
-        except OSError as e:
-            logger.error(f"Player asset missing: {file_name} - {e}")
-            raise web.HTTPNotFound(text="Asset not found") from e
-        cached = (base_etag, raw, compressed)
-        _asset_cache[file_name] = cached
-    _, body, compressed = cached
+        lock = _asset_locks.setdefault(file_name, asyncio.Lock())
+        async with lock:
+            cached = _asset_cache.get(file_name)
+            if cached is None or cached[0] != base_etag:
+                try:
+                    loaded_etag, raw, compressed = await asyncio.to_thread(_read_and_compress_asset, path)
+                except OSError as e:
+                    logger.error(f"Player asset missing: {file_name} - {e}")
+                    raise web.HTTPNotFound(text="Asset not found") from e
+                cached = (loaded_etag, raw, compressed)
+                _asset_cache[file_name] = cached
+    base_etag, body, compressed = cached
+    etag_value = f"{base_etag}-gz" if use_gzip else base_etag
+    common["ETag"] = f'"{etag_value}"'
+    if _if_none_match_matches(request, etag_value):
+        return web.Response(status=304, headers=common)
 
     headers = {**common, "Content-Encoding": "gzip"} if use_gzip else common
     return web.Response(
@@ -702,7 +820,10 @@ async def status_endpoint(request):
     if configuration is not None:
         payload["configuration"] = configuration
 
-    return web.json_response(payload, headers={"Access-Control-Allow-Origin": "*"})
+    return web.json_response(
+        payload,
+        headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "no-store"},
+    )
 
 
 CONFIGURATION_STATUS_KEY = web.AppKey("configuration_status", dict)
@@ -742,20 +863,21 @@ def set_indexes_ok(target: dict, ok: bool) -> None:
     _mark_readiness(target)
 
 
-@routes.options("/status")
-async def status_options(request: web.Request):
+def _cors_options_response() -> web.Response:
     return web.Response(headers={
         **CORS_HEADERS,
         "Access-Control-Max-Age": "86400"
     })
+
+
+@routes.options("/status")
+async def status_options(request: web.Request):
+    return _cors_options_response()
 
 
 @routes.options(r"/{path:.+}")
 async def media_options(request: web.Request):
-    return web.Response(headers={
-        **CORS_HEADERS,
-        "Access-Control-Max-Age": "86400"
-    })
+    return _cors_options_response()
 
 
 @routes.get(r"/watch/f/{secure_hash}/{name:.+}", allow_head=True)
@@ -845,13 +967,18 @@ async def _deliver_media(
     serve: Callable[[ByteStreamer, Deadline], Awaitable[web.StreamResponse]],
 ) -> web.StreamResponse:
     client_id: int | None = None
+    initial_streamer = None
     admitted = False
     deadline = Deadline(Var.OPERATION_SETUP_DEADLINE)
     try:
         client_id, streamer = select_optimal_client()
+        initial_streamer = streamers.get(client_id)
         work_loads[client_id] += 1
         admitted = True
         return await serve(streamer, deadline)
+    except _ClientWriteAborted:
+        logger.debug(f"{label} stream aborted before response finished")
+        raise asyncio.CancelledError from None
     except StreamThrottled as e:
         if request.get(HEADERS_SENT_KEY):
             logger.debug(f"{label} stream throttled after headers sent: {e}")
@@ -909,8 +1036,13 @@ async def _deliver_media(
             text=f"Server error during streaming: {error_id}",
             headers=CORS_HEADERS) from e
     finally:
-        if client_id is not None and client_id in work_loads:
-            work_loads[client_id] -= 1
+        if (
+            admitted
+            and client_id is not None
+            and client_id in work_loads
+            and streamers.get(client_id) is initial_streamer
+        ):
+            work_loads[client_id] = max(0, work_loads[client_id] - 1)
 
 
 @routes.get(r"/f/{secure_hash}/{name:.+}", allow_head=True)
@@ -951,13 +1083,17 @@ async def media_delivery(request: web.Request):
     async def serve(streamer: ByteStreamer, deadline: Deadline) -> web.StreamResponse:
         budget = FloodBudget()
         # resolve_peer() has no flood threshold of its own; the deadline is the
-        # only wall-clock bound when the peer is not cached yet. Pass the real
-        # remainder as the flood budget so an oversized wait keeps its value.
+        # only wall-clock bound when the peer is not cached yet.
         remaining = deadline.remaining()
         if remaining <= 0:
             raise TimeoutError("the setup deadline expired before the metadata fetch")
         async with asyncio.timeout(remaining):
-            target = await streamer.get_message(message_id, budget, deadline=deadline)
+            target = await streamer.get_message(
+                message_id,
+                budget,
+                max_flood_wait=float(Var.STREAM_IDLE_TIMEOUT),
+                deadline=deadline,
+            )
         file_info = streamer.get_file_info_sync(target)
         unique_id = _resolve_unique_id(file_info)
 

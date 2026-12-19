@@ -527,7 +527,8 @@ def test_parent_platform_variables_do_not_change_invalid_fqdn_results(monkeypatc
 
 def test_an_extremely_large_integer_is_aggregated_with_other_problems():
     text = problems({"API_ID": "9" * 5000, "API_HASH": ""})
-    assert "API_ID" in text
+    assert "API_ID is too large to parse as a whole number" in text
+    assert "9" * 100 not in text
     assert "API_HASH" in text
 
 
@@ -1066,3 +1067,119 @@ def test_render_config_error_reports_actual_b64_and_file_state(tmp_path, monkeyp
         os.environ.pop("API_ID", None)
     else:
         os.environ["API_ID"] = previous_api_id
+
+
+def test_token_quote_helper_skips_apostrophe_in_comment():
+    token = "123456:AA" + "z" * 30
+    cleaned, extra = cv.clean_bot_token(f"'{token} # it's a comment' extra", "")
+    assert cleaned == token
+    assert extra is True
+
+
+def test_int_set_env_strips_outer_quotes_and_rejects_invalid(clean_cv_state, monkeypatch):
+    monkeypatch.setenv("TEST_INT_SET", '"-1001, -1002"')
+    assert cv.int_set_env("TEST_INT_SET") == {-1001, -1002}
+    assert cv.PROBLEMS == []
+    assert cv.CORRECTIONS == ["TEST_INT_SET (commas and semicolons read as separators)"]
+
+    cv.PROBLEMS.clear()
+    cv.CORRECTIONS.clear()
+    monkeypatch.setenv("TEST_INT_SET", '"-1001, bad"')
+    assert cv.int_set_env("TEST_INT_SET") == {-1001}
+    assert cv.PROBLEMS
+
+
+def test_auto_env_int_parses_quoted_and_reports_invalid(clean_cv_state, monkeypatch):
+    from Thunder.utils import tuning
+
+    monkeypatch.setenv("MAX_CONCURRENT_STREAMS_TOTAL", '"32"')
+    assert tuning.auto_env_int("MAX_CONCURRENT_STREAMS_TOTAL", 16, minimum=0) == 32
+    assert cv.PROBLEMS == []
+
+    monkeypatch.setenv("MAX_CONCURRENT_STREAMS_TOTAL", "-1")
+    assert tuning.auto_env_int("MAX_CONCURRENT_STREAMS_TOTAL", 16, minimum=0) == 16
+    assert any("must be at least 0" in p for p in cv.PROBLEMS)
+
+    cv.PROBLEMS.clear()
+    monkeypatch.setenv("MAX_CONCURRENT_STREAMS_TOTAL", "9" * 5000)
+    assert tuning.auto_env_int("MAX_CONCURRENT_STREAMS_TOTAL", 16, minimum=0) == 16
+    assert cv.PROBLEMS == ["MAX_CONCURRENT_STREAMS_TOTAL is too large to parse as a whole number"]
+
+
+def test_host_validation_rejects_invalid_ipv4_zone_id_and_stacked_schemes():
+    assert cv.is_valid_host("123.456.789.012") is False
+    assert cv.is_valid_host("127.0.0.1.") is False
+    assert cv.is_valid_host("[fe80::1%eth0]") is False
+    assert cv.normalise_host("http://https://example.com")[0] == "https://example.com"
+
+
+def test_sanitize_host_for_error_redacts_scheme_like_userinfo():
+    probe = (
+        "from Thunder.vars import _sanitize_host_for_error as s; "
+        "assert s('user:secret@http://example.com') == '***@http://example.com'; "
+        "assert s('secret@a://b') == '***@a://b'; "
+        "assert s('https://user:secret@example.com/path') == 'https://***@example.com/path'; "
+        "print('OK')"
+    )
+    res = run({}, probe)
+    assert res.returncode == 0, res.stderr[-800:]
+    assert "OK" in res.stdout
+
+
+def test_vars_bind_address_and_database_name_validation(tmp_path):
+    ok_env = {
+        "API_ID": "123456",
+        "API_HASH": "0" * 32,
+        "BOT_TOKEN": "123456:AA" + "x" * 30,
+        "BIN_CHANNEL": "-1001234567890",
+        "DATABASE_URL": "mongodb://localhost:27017/t",
+        "BIND_ADDRESS": "::",
+        "LOG_DIR": str(tmp_path / "logs"),
+        "SESSION_DIR": str(tmp_path / "sessions"),
+    }
+    res = run(ok_env, "from Thunder.vars import Var; print('URL', Var.URL)")
+    assert res.returncode == 0
+    assert "URL https://[::]/" in res.stdout
+
+    for bad_bind in ("0.0.0.0:8080", "fe80::1%eth0", "http://127.0.0.1"):
+        res = run({**ok_env, "BIND_ADDRESS": bad_bind})
+        assert res.returncode != 0
+        assert "BIND_ADDRESS" in res.stderr
+
+    res = run({**ok_env, "BIND_ADDRESS": "user:secret@example.com"})
+    assert res.returncode != 0
+    assert "BIND_ADDRESS" in res.stderr
+    assert "secret" not in res.stderr
+
+    res = run({**ok_env, "NAME": "é" * 35})
+    assert res.returncode != 0
+    assert "64 UTF-8 bytes" in res.stderr
+
+
+def test_public_host_avoids_double_suffix_and_detects_ipv4_mapped_bind(monkeypatch):
+    from Thunder.utils import public_host
+
+    for key in (
+        "KOYEB_PUBLIC_DOMAIN", "RENDER_EXTERNAL_URL", "RAILWAY_PUBLIC_DOMAIN",
+        "HEROKU_APP_NAME", "FLY_APP_NAME", "WEBSITE_HOSTNAME",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("HEROKU_APP_NAME", ' "my-app.herokuapp.com" ')
+    assert public_host.platform_host_source() == ("HEROKU_APP_NAME", "my-app.herokuapp.com")
+    monkeypatch.setenv("HEROKU_APP_NAME", "my-app.herokuapp.com/")
+    assert public_host.platform_host_source() == ("HEROKU_APP_NAME", "my-app.herokuapp.com/")
+    assert public_host.resolve_host("", "0.0.0.0") == "my-app.herokuapp.com"
+    monkeypatch.setenv("HEROKU_APP_NAME", "my-app.herokuapp.com.")
+    assert public_host.platform_host_source() == ("HEROKU_APP_NAME", "my-app.herokuapp.com.")
+    monkeypatch.delenv("HEROKU_APP_NAME")
+    monkeypatch.setenv("FLY_APP_NAME", "my-fly.fly.dev")
+    assert public_host.platform_host_source() == ("FLY_APP_NAME", "my-fly.fly.dev")
+    monkeypatch.setenv("FLY_APP_NAME", "my-fly.fly.dev/")
+    assert public_host.platform_host_source() == ("FLY_APP_NAME", "my-fly.fly.dev/")
+    assert public_host.resolve_host("", "0.0.0.0") == "my-fly.fly.dev"
+    monkeypatch.setenv("FLY_APP_NAME", "my-fly.fly.dev.")
+    assert public_host.platform_host_source() == ("FLY_APP_NAME", "my-fly.fly.dev.")
+
+    assert public_host.is_bind_address("::ffff:127.0.0.1") is True
+    assert public_host.is_bind_address("::ffff:0.0.0.0") is True
+    assert public_host.is_bind_address("LOCALHOST.") is True

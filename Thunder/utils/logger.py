@@ -16,7 +16,7 @@ from logging.handlers import QueueHandler, QueueListener, RotatingFileHandler
 from pathlib import Path
 from urllib.parse import unquote_plus
 
-from Thunder.utils.config_values import clean_env_str
+from Thunder.utils.config_values import clean_bot_token, clean_env_str
 
 _default_log_dir = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "logs"
@@ -25,11 +25,40 @@ _fallback_log_dir = os.path.join(tempfile.gettempdir(), "thunder", "logs")
 LOG_DIR, _ = clean_env_str(os.getenv("LOG_DIR"), _default_log_dir)
 LOG_FILE = os.path.join(LOG_DIR, "bot.txt")
 
+_SECRET_ENV_KEYS = ("API_HASH", "URL_SHORTENER_API_KEY", "CONFIG_ENV_B64")
+_SENSITIVE_URI_PARAMS = (
+    "session_token",
+    "aws_session_token",
+    "tlscertificatekeyfilepassword",
+)
+_SENSITIVE_PARAM_RE = re.compile(
+    r"(?i)\b(?:" + "|".join(_SENSITIVE_URI_PARAMS) + r")\s*[:=]\s*([^&#;,]+)"
+)
+
 logging._srcfile = None
 logging.logThreads = False
 logging.logProcesses = False
 
 log_queue = queue.Queue(maxsize=10000)
+
+
+def _looks_like_mongo_host(segment: str) -> bool:
+    """Return whether text after '@' resembles a MongoDB host list."""
+    host_part = segment.split("/", 1)[0].split("?", 1)[0]
+    if (
+        not host_part
+        or any(ch in host_part for ch in "=&;")
+        or any(ch.isspace() for ch in host_part)
+    ):
+        return False
+    return all(
+        bool(item) and (
+            "." in item
+            or (item.startswith("[") and "]" in item)
+            or bool(re.fullmatch(r"[^/:?#]+:[0-9]+", item))
+        )
+        for item in host_part.split(",")
+    )
 
 
 @lru_cache(maxsize=4)
@@ -38,39 +67,97 @@ def _database_secrets(uri: str) -> frozenset[str]:
     _scheme, separator, rest = uri.partition("://")
     if not separator:
         return frozenset()
-    # Isolate the authority first: "@" may legitimately appear in the path
-    # or query (for example ?appName=bot@prod). A raw "#" is kept because
-    # MongoDB passwords may contain it.
-    authority = rest.split("/", 1)[0].split("?", 1)[0]
-    userinfo, at, _host = authority.rpartition("@")
-    if not at or not userinfo:
-        return frozenset()
-    user, colon, password = userinfo.partition(":")
-    if not colon:
-        # A bare username is not a credential; redacting it would mangle
-        # ordinary words such as "admin" in every log line.
-        return frozenset()
-    secrets = {userinfo}
-    # Match PyMongo's own decoding (unquote_plus) so space-encoded passwords
-    # are covered in both raw and decoded form.
-    for candidate in (password, unquote_plus(password)):
-        if candidate:
-            secrets.add(candidate)
+    secrets: set[str] = set()
+    # Split before "?" first so "@" in query values (e.g. ?appName=bot@prod)
+    # cannot turn a host:port authority into user:password. Fall back across
+    # "?" only when an unescaped "?" sat inside a password before "@host".
+    before_query, has_query, query = rest.partition("?")
+    userinfo, at, _host = before_query.rpartition("@")
+    if not at and has_query:
+        candidate_userinfo, candidate_at, candidate_host = rest.rpartition("@")
+        if (
+            candidate_at
+            and _looks_like_mongo_host(candidate_host)
+            and "=" not in candidate_userinfo.partition("?")[2]
+        ):
+            userinfo, at = candidate_userinfo, candidate_at
+    if at and userinfo:
+        _user, colon, password = userinfo.partition(":")
+        if colon:
+            # A bare username is not a credential; redacting it would mangle
+            # ordinary words such as "admin" in every log line.
+            secrets.add(userinfo)
+            # Match PyMongo's own decoding (unquote_plus) so space-encoded
+            # passwords are covered in both raw and decoded form.
+            for candidate in (password, unquote_plus(password)):
+                if candidate:
+                    secrets.add(candidate)
+    if has_query:
+        for match in _SENSITIVE_PARAM_RE.finditer(query):
+            value = match.group(1).strip()
+            for candidate in (value, unquote_plus(value)):
+                if candidate:
+                    secrets.add(candidate)
     return frozenset(secrets)
 
 
-def redact_secrets(text: str) -> str:
-    """Hide configured database credentials, including inside tracebacks."""
-    secrets = _database_secrets(os.getenv("DATABASE_URL", "").strip())
+def _secret_env_snapshot() -> tuple[tuple[str, str], ...]:
+    items: list[tuple[str, str]] = []
+    db_url = os.getenv("DATABASE_URL", "").strip()
+    if db_url:
+        items.append(("DATABASE_URL", db_url))
+    bot_token = os.getenv("BOT_TOKEN", "").strip()
+    if bot_token:
+        items.append(("BOT_TOKEN", bot_token))
+    for key in _SECRET_ENV_KEYS:
+        value = os.getenv(key, "").strip()
+        if value:
+            items.append((key, value))
+    for key, raw in os.environ.items():
+        if key.startswith("MULTI_TOKEN"):
+            value = raw.strip()
+            if value:
+                items.append((key, value))
+    return tuple(sorted(items))
+
+
+@lru_cache(maxsize=8)
+def _compile_redactor(
+    snapshot: tuple[tuple[str, str], ...],
+) -> re.Pattern[str] | None:
+    secrets: set[str] = set()
+    for key, value in snapshot:
+        if key == "DATABASE_URL":
+            secrets.update(_database_secrets(value))
+        elif key == "BOT_TOKEN" or key.startswith("MULTI_TOKEN"):
+            cleaned, _ = clean_bot_token(value, "")
+            for candidate in (value, cleaned):
+                if candidate:
+                    secrets.add(candidate)
+        else:
+            cleaned, _ = clean_env_str(value, "")
+            for candidate in (value, cleaned):
+                if candidate:
+                    secrets.add(candidate)
+    if not secrets:
+        return None
+    parts: list[str] = []
     for secret in sorted(secrets, key=len, reverse=True):
         if len(secret) >= 4:
-            text = text.replace(secret, "***")
+            parts.append(re.escape(secret))
         else:
             # Short secrets must not mangle every word that contains them;
             # redact them only as standalone tokens.
-            text = re.sub(
-                rf"(?<![0-9A-Za-z]){re.escape(secret)}(?![0-9A-Za-z])", "***", text)
-    return text
+            parts.append(rf"(?<![0-9A-Za-z]){re.escape(secret)}(?![0-9A-Za-z])")
+    return re.compile("|".join(parts))
+
+
+def redact_secrets(text: str) -> str:
+    """Hide configured credentials and tokens, including inside tracebacks."""
+    pattern = _compile_redactor(_secret_env_snapshot())
+    if pattern is None:
+        return text
+    return pattern.sub("***", text)
 
 
 class RedactingFormatter(logging.Formatter):
@@ -104,6 +191,36 @@ def _ensure_private_dir(directory: Path, forbidden_mode: int) -> None:
     _assert_dir_mode(directory, forbidden_mode)
 
 
+def probe_writable_dir(target: Path) -> None:
+    """Ensure target exists and is writable by creating a temporary file."""
+    target.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=target):
+        pass
+
+
+def _ensure_private_dir_tree(target: Path) -> None:
+    """Create missing directories with mode 0o700 without touching existing ones."""
+    missing: list[Path] = []
+    current = target
+    while not current.exists() and not current.is_symlink() and current != current.parent:
+        missing.append(current)
+        current = current.parent
+    if current.is_symlink() and not current.is_dir():
+        raise OSError(f"log directory path is a dangling symlink: {current}")
+    for directory in reversed(missing):
+        try:
+            directory.mkdir(mode=0o700)
+        except FileExistsError:
+            if directory.is_symlink() or not directory.is_dir():
+                raise
+            continue
+        if os.name != "nt":
+            info = os.lstat(directory)
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+                raise OSError(f"log directory is not a directory owned by current user: {directory}")
+            os.chmod(directory, 0o700)
+
+
 def prepare_private_fallback_dir(target: Path, base: Path | None = None) -> None:
     """Create and validate a private temp fallback tree independent of umask."""
     root = Path(tempfile.gettempdir()) if base is None else base
@@ -126,7 +243,7 @@ for _candidate_dir in dict.fromkeys((LOG_DIR, _fallback_log_dir)):
         if _candidate_dir == _fallback_log_dir:
             prepare_private_fallback_dir(Path(_candidate_dir))
         else:
-            os.makedirs(_candidate_dir, exist_ok=True)
+            _ensure_private_dir_tree(Path(_candidate_dir))
         file_handler = RotatingFileHandler(
             _candidate_file, maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8"
         )

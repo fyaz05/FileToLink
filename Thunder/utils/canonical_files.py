@@ -9,9 +9,11 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from pymongo.errors import DuplicateKeyError, PyMongoError
+from pyrogram.errors import InternalServerError, ServiceUnavailable
 from pyrogram.types import Message
 
 from Thunder.bot import StreamBot
+from Thunder.utils.bot_utils import safe_delete_message
 from Thunder.utils.database import db
 from Thunder.utils.file_properties import fetch_message, get_fname, get_media, get_uniqid, mime_from_media
 from Thunder.utils.flood_wait import (
@@ -42,7 +44,7 @@ _upload_locks: dict[str, asyncio.Lock] = {}
 _upload_lock_counts: dict[str, int] = {}
 _upload_locks_guard = asyncio.Lock()
 _insert_counter: int = 0
-_pending_touches: dict[str, tuple[dict[str, Any], bool]] = {}
+_pending_touches: dict[str, bool] = {}
 _flush_task: asyncio.Task | None = None
 _FLUSH_DELAY_SECONDS = 10
 
@@ -146,15 +148,6 @@ def _live_cached_entry(
     return cached
 
 
-def _live_cached_record(
-    cache: OrderedDict[Any, tuple[float, dict[str, Any]]],
-    key: Any,
-    now: float,
-) -> dict[str, Any] | None:
-    entry = _live_cached_entry(cache, key, now)
-    return entry[1] if entry is not None else None
-
-
 def _is_newer_record(current: dict[str, Any], incoming: dict[str, Any]) -> bool:
     current_ts = _record_updated_at(current)
     incoming_ts = _record_updated_at(incoming)
@@ -184,6 +177,9 @@ def _repopulate_siblings(record: dict[str, Any], ts: float, now: float) -> None:
             ):
                 continue
         cache[key] = (ts, record)
+        cache.move_to_end(key)
+        while len(cache) > _CACHE_MAX_ITEMS:
+            cache.popitem(last=False)
 
 
 def _remember(record: dict[str, Any]) -> dict[str, Any]:
@@ -214,8 +210,15 @@ def _remember(record: dict[str, Any]) -> dict[str, Any]:
         if previous_message_id is not None and previous_message_id != canonical_message_id:
             _cache_by_message_id.pop(previous_message_id, None)
 
-    _insert_counter += 1
-    should_prune = (_insert_counter % _CACHE_PRUNE_INTERVAL == 0)
+    is_new_key = (
+        (bool(file_unique_id) and file_unique_id not in _cache_by_unique_id)
+        or (bool(public_hash) and public_hash not in _cache_by_hash)
+        or (canonical_message_id is not None and canonical_message_id not in _cache_by_message_id)
+    )
+    should_prune = False
+    if is_new_key:
+        _insert_counter += 1
+        should_prune = (_insert_counter % _CACHE_PRUNE_INTERVAL == 0)
 
     if file_unique_id:
         _cache_by_unique_id[file_unique_id] = (now, record)
@@ -297,36 +300,27 @@ async def _flush_touch_items() -> None:
     # Pop one at a time: a cancellation mid-flush must leave the rest queued
     # for the final drain instead of dropping the whole batch.
     while _pending_touches:
-        public_hash, (_record, reused) = next(iter(_pending_touches.items()))
-        _pending_touches.pop(public_hash, None)
+        public_hash = next(iter(_pending_touches))
+        reused = _pending_touches.pop(public_hash)
         try:
             await db.touch_file_record(public_hash, reused=reused)
         except asyncio.CancelledError:
             # The write may not have been applied; keep the touch accounted for
             # and merge the flags like schedule_touch_file_record does.
-            queued = _pending_touches.get(public_hash)
-            if queued is not None:
-                _pending_touches[public_hash] = (queued[0], queued[1] or reused)
-            else:
-                _pending_touches[public_hash] = (_record, reused)
+            _pending_touches[public_hash] = _pending_touches.get(public_hash, False) or reused
             raise
         except Exception as e:
-            logger.error(f"Failed to flush touch for {public_hash}: {e}", exc_info=True)
+            logger.error(f"Failed to flush touch for {public_hash}: {type(e).__name__}")
 
 
 async def _flush_pending_touches() -> None:
     global _flush_task
-    flushed = False
     try:
         await asyncio.sleep(_FLUSH_DELAY_SECONDS)
         await _flush_touch_items()
-        flushed = True
-    except asyncio.CancelledError:
-        pass
     finally:
-        if not flushed:
-            await _flush_touch_items()
-        _flush_task = None
+        if _flush_task is asyncio.current_task():
+            _flush_task = None
 
 
 def schedule_touch_file_record(record: dict[str, Any], *, reused: bool = False) -> None:
@@ -341,11 +335,7 @@ def schedule_touch_file_record(record: dict[str, Any], *, reused: bool = False) 
     _remember(record)
 
     public_hash = record["public_hash"]
-    if public_hash in _pending_touches:
-        _, existing_reused = _pending_touches[public_hash]
-        _pending_touches[public_hash] = (record, existing_reused or reused)
-    else:
-        _pending_touches[public_hash] = (record, reused)
+    _pending_touches[public_hash] = _pending_touches.get(public_hash, False) or reused
 
     if _flush_task is None or _flush_task.done():
         _flush_task = asyncio.create_task(_flush_pending_touches())
@@ -354,7 +344,6 @@ def schedule_touch_file_record(record: dict[str, Any], *, reused: bool = False) 
 async def drain_background_touch_tasks() -> None:
     global _flush_task
     task = _flush_task
-    _flush_task = None
     if task and not task.done():
         task.cancel()
         try:
@@ -365,6 +354,8 @@ async def drain_background_touch_tasks() -> None:
                 # The drain itself was cancelled (shutdown deadline): stop now
                 # and let the unprocessed touches stay queued.
                 raise
+    if _flush_task is task:
+        _flush_task = None
 
     await _flush_touch_items()
 
@@ -410,7 +401,7 @@ async def _get_reusable_canonical_record(
 
     try:
         is_valid = await _is_canonical_record_valid(existing, file_unique_id)
-    except (*FLOOD_WAIT_ERRORS, TimeoutError) as e:
+    except (*FLOOD_WAIT_ERRORS, TimeoutError, InternalServerError, ServiceUnavailable, OSError) as e:
         # Validation could not finish, so the BIN message is unconfirmed.
         # Return a distinguishable "throttled" outcome; callers must not serve
         # this record as a confirmed reuse or copy the media again.
@@ -477,8 +468,7 @@ async def _recover_ambiguous_write(
     try:
         existing = await db.get_file_by_unique_id(file_unique_id, primary=True)
     except Exception as e:
-        logger.error(
-            f"Could not verify canonical write for {file_unique_id}: {e}", exc_info=True)
+        logger.error(f"Could not verify canonical write for {file_unique_id}: {type(e).__name__}")
         return None
     if not existing:
         return None
@@ -497,8 +487,8 @@ async def _recover_ambiguous_write(
         still_valid = await _is_canonical_record_valid(existing, file_unique_id)
     except Exception as e:
         logger.error(
-            f"Could not validate the other canonical record for {file_unique_id}: {e}",
-            exc_info=True)
+            f"Could not validate the other canonical record for {file_unique_id}: {type(e).__name__}"
+        )
         return None
     if not still_valid:
         logger.warning(f"Other canonical record for {file_unique_id} is stale; keeping our copy")
@@ -580,7 +570,8 @@ async def _maintain_ingest_claim(
                 )
             except Exception as e:
                 logger.error(
-                    f"Error maintaining ingest claim for {file_unique_id}: {e}", exc_info=True)
+                    f"Error maintaining ingest claim for {file_unique_id}: {type(e).__name__}"
+                )
                 still_owned = False
             if not still_owned:
                 lost.set()
@@ -664,8 +655,9 @@ async def get_or_create_canonical_file(
                         schedule_touch_file_record(reusable_record, reused=True)
                         return reusable_record, None, True
 
-                    # Validation can take longer than the lease; renew before copying.
-                    if not await renew_claim():
+                    # Validation can take longer than the lease; only renew if a
+                    # stale record actually required a Telegram check.
+                    if stale_record and not await renew_claim():
                         continue
 
                     stored_message = await copy_media(source_message)
@@ -718,16 +710,11 @@ async def get_or_create_canonical_file(
                         reusable_record = await _safe_competing_record(file_unique_id)
                         if reusable_record:
                             schedule_touch_file_record(reusable_record, reused=True)
-                            return reusable_record, stored_message, True
-                        if stored_message:
-                            try:
-                                await stored_message.delete()
-                            except Exception as e:
-                                logger.warning(
-                                    f"Failed to delete stored message {stored_message.id} in BIN_CHANNEL: {e}",
-                                    exc_info=True,
-                                )
-                        raise
+                            if stored_message:
+                                await safe_delete_message(stored_message)
+                            return reusable_record, None, True
+                        # Competing record could not be confirmed: keep our uploaded copy.
+                        return None, stored_message, False
                     except Exception as e:
                         if isinstance(e, PyMongoError) and e.timeout:
                             # The write may have committed before the CSOT expiry.
@@ -737,7 +724,7 @@ async def get_or_create_canonical_file(
                                 file_unique_id, stored_message, stale_record)
                             if recovered is not None:
                                 return recovered
-                        logger.error(f"Error creating canonical file for {file_unique_id}: {e}", exc_info=True)
+                        logger.error(f"Error creating canonical file for {file_unique_id}: {type(e).__name__}")
                         return None, stored_message, False
             finally:
                 await db.release_file_ingest_claim(file_unique_id, claim_token)

@@ -970,6 +970,8 @@ async def test_close_failed_client_propagates_interrupts_and_retains(exc_cls):
 
 
 async def test_cancel_and_join_survives_repeat_cancellation_and_retrieves_errors():
+    from Thunder.utils.task_utils import cancel_and_join
+
     caught = asyncio.Event()
 
     async def stubborn():
@@ -982,7 +984,7 @@ async def test_cancel_and_join_survives_repeat_cancellation_and_retrieves_errors
 
     task = asyncio.create_task(stubborn())
     await asyncio.sleep(0)
-    joiner = asyncio.create_task(clients_module._cancel_and_join([task]))
+    joiner = asyncio.create_task(cancel_and_join([task]))
     await caught.wait()
     joiner.cancel()
     await asyncio.wait_for(joiner, 1)
@@ -1003,7 +1005,7 @@ async def test_cancel_and_join_survives_repeat_cancellation_and_retrieves_errors
             return RuntimeError("boom")
 
     done = DoneTask()
-    await clients_module._cancel_and_join([cast("asyncio.Task", done)])
+    await cancel_and_join([cast("asyncio.Task", done)])
     assert done.exception_calls == 1
 
 
@@ -1242,3 +1244,116 @@ async def test_check_error_is_logged_when_a_fatal_error_wins(monkeypatch, caplog
     assert 1 not in clients_module.multi_clients
     assert 2 not in clients_module.multi_clients
     assert clients_module.cleanup_registry.get(2) is not None
+
+
+async def test_cleanup_clients_joins_children_on_cancellation():
+    started = asyncio.Event()
+    finished = asyncio.Event()
+
+    class SlowStopClient:
+        is_initialized = True
+        is_connected = True
+
+        async def stop(self, block=True):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await asyncio.sleep(0)
+                finished.set()
+                raise
+
+    clients_module.multi_clients.clear()
+    clients_module.cleanup_registry.clear()
+    clients_module.cleanup_registry[1] = SlowStopClient()
+    task = asyncio.create_task(clients_module.cleanup_clients())
+    await asyncio.wait_for(started.wait(), 1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 1)
+    assert finished.is_set()
+
+
+async def test_cleanup_clients_deduplicates_and_logs_secondary_errors(caplog):
+    class FirstErr(BaseException):
+        pass
+
+    class SecondErr(BaseException):
+        pass
+
+    class SharedClient:
+        is_initialized = True
+        is_connected = True
+
+        def __init__(self):
+            self.stops = 0
+
+        async def stop(self, block=True):
+            self.stops += 1
+            self.is_initialized = False
+            self.is_connected = False
+
+    class FailingClient:
+        is_initialized = True
+        is_connected = True
+
+        def __init__(self, exc):
+            self.exc = exc
+
+        async def stop(self, block=True):
+            raise self.exc
+
+    shared = SharedClient()
+    clients_module.multi_clients.clear()
+    clients_module.cleanup_registry.clear()
+    clients_module.multi_clients[1] = shared
+    clients_module.cleanup_registry[1] = shared
+    clients_module.cleanup_registry[2] = FailingClient(FirstErr("first"))
+    clients_module.cleanup_registry[3] = FailingClient(SecondErr("second"))
+
+    clients_module.logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level("ERROR", logger=clients_module.logger.name):
+            with pytest.raises(FirstErr, match="first"):
+                await clients_module.cleanup_clients()
+    finally:
+        clients_module.logger.removeHandler(caplog.handler)
+
+    assert shared.stops == 1
+    assert any("second" in rec.getMessage() for rec in caplog.records)
+
+
+@pytest.mark.parametrize("interrupt_attempts", [1, 2])
+async def test_cleanup_one_client_reraises_keyboard_interrupt_only_on_both_attempts(interrupt_attempts):
+    class Storage:
+        def __init__(self):
+            self.conn = object()
+            self.closed = False
+
+        async def close(self):
+            self.closed = True
+            self.conn = None
+
+    class InterruptClient:
+        is_initialized = True
+        is_connected = True
+
+        def __init__(self):
+            self.stops = 0
+            self.storage = Storage()
+
+        async def stop(self, block=True):
+            self.stops += 1
+            if self.stops <= interrupt_attempts:
+                raise KeyboardInterrupt
+            self.is_initialized = False
+            self.is_connected = False
+
+    client = InterruptClient()
+    if interrupt_attempts == 2:
+        with pytest.raises(KeyboardInterrupt):
+            await clients_module._cleanup_one_client(1, client)
+    else:
+        await clients_module._cleanup_one_client(1, client)
+    assert client.stops == 2
+    assert client.storage.closed is True

@@ -264,3 +264,41 @@ def test_numeric_strings_and_floats_are_accepted():
     assert flood_wait.flood_wait_seconds(err) == 1.5
     err.value = 1.5
     assert flood_wait.flood_wait_seconds(err) == 1.5
+
+
+def test_huge_finite_wait_is_capped():
+    for huge in (
+        flood_wait.MAX_FLOOD_WAIT_SECONDS + 100,
+        10**20,
+        float(flood_wait.MAX_FLOOD_WAIT_SECONDS * 2),
+    ):
+        err = FloodWait(value=0)
+        err.value = huge
+        assert flood_wait.flood_wait_seconds(err) == flood_wait.MAX_FLOOD_WAIT_SECONDS
+
+
+def test_missing_value_attribute_falls_back_to_unknown_wait(caplog):
+    err = FloodWait(value=5)
+    del err.value
+    with caplog.at_level("WARNING"):
+        assert flood_wait.flood_wait_seconds(err) == flood_wait.UNKNOWN_WAIT
+    assert len(caplog.records) == 1
+
+
+def test_huge_digit_string_warns_truncated_and_falls_back(caplog):
+    huge = "9" * 5000
+    with caplog.at_level("WARNING"):
+        assert flood_wait.flood_wait_seconds(FloodWait(value=huge)) == flood_wait.UNKNOWN_WAIT
+    assert len(caplog.records) == 1
+    assert "9" * 100 not in caplog.text
+    assert "..." in caplog.text
+
+
+def test_the_budget_rejects_non_finite_and_clamps_negative_waits():
+    budget = flood_wait.FloodBudget(max_retries=2, max_seconds=10)
+    for bad in (float("nan"), float("inf"), float("-inf"), 10**400):
+        assert budget.claim(bad) is False
+    assert (budget.retries, budget.total_wait) == (0, 0.0)
+
+    assert budget.claim(-15) is True
+    assert (budget.retries, budget.total_wait) == (1, 0.0)

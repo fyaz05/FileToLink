@@ -42,25 +42,19 @@ atexit.register(_cleanup_test_state_dir)
 @pytest.fixture(autouse=True)
 def clean_workloads():
     """Every test starts and ends with empty workload and selection state."""
-    from Thunder.bot import (
-        cleanup_registry,
-        client_bot_ids,
-        client_keys,
-        multi_clients,
-        work_loads,
-    )
-
     def reset_state():
-        work_loads.clear()
-        multi_clients.clear()
-        cleanup_registry.clear()
-        client_keys.clear()
-        client_bot_ids.clear()
+        bot_mod = sys.modules.get("Thunder.bot")
+        if bot_mod is not None:
+            bot_mod.work_loads.clear()
+            bot_mod.multi_clients.clear()
+            bot_mod.cleanup_registry.clear()
+            bot_mod.client_keys.clear()
+            bot_mod.client_bot_ids.clear()
+            bot_mod.work_loads[0] = 0
         stream_routes = sys.modules.get("Thunder.server.stream_routes")
         if stream_routes is not None:
             stream_routes.streamers.clear()
             stream_routes.reset_selection_state()
-        work_loads[0] = 0
 
     reset_state()
     yield

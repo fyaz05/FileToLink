@@ -696,7 +696,7 @@ async def test_broadcast_drain_and_delete_user_resilience(monkeypatch):
 
     monkeypatch.setattr(broadcast.db, "total_users_count", fake_count)
     monkeypatch.setattr(broadcast.db, "get_all_users", fake_cursor)
-    monkeypatch.setattr(broadcast.db, "is_user_authorized", fake_auth)
+    monkeypatch.setattr(broadcast.db, "is_user_authorized_strict", fake_auth)
     monkeypatch.setattr(broadcast.db, "delete_user", broken_delete)
 
     before_ids = set(broadcast.broadcast_ids)
@@ -1587,7 +1587,7 @@ async def test_a_cancelled_touch_drain_keeps_the_remaining_touches(monkeypatch):
     monkeypatch.setattr(canonical_files, "_FLUSH_DELAY_SECONDS", 0)
     canonical_files._pending_touches.clear()
     for name in ("hash-1", "hash-2", "hash-3"):
-        canonical_files._pending_touches[name] = ({}, False)
+        canonical_files._pending_touches[name] = False
     flush_task = asyncio.create_task(canonical_files._flush_pending_touches())
     canonical_files._flush_task = flush_task
 
@@ -1631,3 +1631,863 @@ async def test_a_failed_ban_lookup_refuses_the_request_and_tells_the_user(monkey
     assert msg.replies == [MSG_ERROR_GENERIC]
 
     assert await decorators.check_banned(None, as_message(Unreachable())) is False
+
+
+def test_quote_media_name_encodes_dot_segments():
+    assert bot_utils.quote_media_name(".") == "%2E"
+    assert bot_utils.quote_media_name("..") == "%2E%2E"
+    assert bot_utils.quote_media_name("a/b.txt") == "a_b.txt"
+
+
+@pytest.mark.parametrize("retry_fails", [False, True], ids=["retry-succeeds", "retry-fails"])
+async def test_fwd_media_retries_media_caption_too_long_with_empty_caption(retry_fails):
+    from pyrogram.errors import MediaCaptionTooLong
+
+    copied = FakeMessage()
+    calls = []
+
+    class CaptionTooLongMsg(FakeMessage):
+        async def copy(self, **kwargs):
+            calls.append(kwargs)
+            if len(calls) == 1:
+                raise MediaCaptionTooLong
+            if retry_fails:
+                raise RuntimeError("copy failed")
+            return copied
+
+    result = await stream.fwd_media(as_message(CaptionTooLongMsg()))
+    assert calls == [
+        {"chat_id": Var.BIN_CHANNEL},
+        {"chat_id": Var.BIN_CHANNEL, "caption": ""},
+    ]
+    assert result is (None if retry_fails else copied)
+
+
+async def test_process_single_edits_status_on_throttled_canonical(monkeypatch):
+    from Thunder.utils.messages import MSG_ERROR_PROCESSING_MEDIA
+
+    async def throttled(_file_msg, _forward):
+        return None, None, True
+
+    async def unexpected_fwd(_file_msg):
+        raise AssertionError("fwd_media must not run on throttled canonical validation")
+
+    monkeypatch.setattr(stream, "get_or_create_canonical_file", throttled)
+    monkeypatch.setattr(stream, "fwd_media", unexpected_fwd)
+
+    status = FakeStatus()
+    msg = FakeMessage(chat=Chat(id=50, type=ChatType.PRIVATE), from_user=User(id=5, first_name="Ada"))
+    result = await stream.process_single(
+        as_client(FakeClient()), as_message(msg), as_message(FakeMessage()), as_message(status), False
+    )
+    assert result is None
+    assert status.edits == [MSG_ERROR_PROCESSING_MEDIA]
+    assert status.deleted is False
+
+
+async def test_process_single_edits_status_on_failed_fwd_media(monkeypatch):
+    from Thunder.utils.messages import MSG_ERROR_PROCESSING_MEDIA
+
+    fwd_calls = []
+
+    async def no_canonical(_file_msg, _forward):
+        return None, None, False
+
+    async def failed_fwd(file_msg):
+        fwd_calls.append(file_msg)
+        return None
+
+    monkeypatch.setattr(stream, "get_or_create_canonical_file", no_canonical)
+    monkeypatch.setattr(stream, "fwd_media", failed_fwd)
+
+    status = FakeStatus()
+    msg = FakeMessage(chat=Chat(id=50, type=ChatType.PRIVATE), from_user=User(id=5, first_name="Ada"))
+    file_msg = FakeMessage()
+    result = await stream.process_single(
+        as_client(FakeClient()), as_message(msg), as_message(file_msg), as_message(status), False
+    )
+    assert result is None
+    assert fwd_calls == [file_msg]
+    assert status.edits == [MSG_ERROR_PROCESSING_MEDIA]
+    assert status.deleted is False
+
+
+async def test_process_single_skips_double_forward_when_uniqid_present(monkeypatch):
+    from types import SimpleNamespace
+
+    from Thunder.utils.messages import MSG_ERROR_PROCESSING_MEDIA
+
+    async def no_canonical(_file_msg, _forward):
+        return None, None, False
+
+    async def unexpected_fwd(_file_msg):
+        raise AssertionError("must not double-forward when file_unique_id is present")
+
+    monkeypatch.setattr(stream, "get_or_create_canonical_file", no_canonical)
+    monkeypatch.setattr(stream, "fwd_media", unexpected_fwd)
+
+    status = FakeStatus()
+    msg = FakeMessage(chat=Chat(id=50, type=ChatType.PRIVATE), from_user=User(id=5, first_name="Ada"))
+    file_msg = SimpleNamespace(
+        id=11,
+        document=SimpleNamespace(file_unique_id="uid-1"),
+        audio=None,
+        photo=None,
+        sticker=None,
+        animation=None,
+        video=None,
+        voice=None,
+        video_note=None,
+    )
+    result = await stream.process_single(
+        as_client(FakeClient()), as_message(msg), as_message(file_msg), as_message(status), False
+    )
+    assert result is None
+    assert status.edits == [MSG_ERROR_PROCESSING_MEDIA]
+    assert status.deleted is False
+
+
+async def test_process_single_reports_exception_type_not_message(monkeypatch):
+    from Thunder.utils.messages import MSG_ERROR_PROCESSING_MEDIA
+
+    alerts = []
+
+    async def boom(_file_msg, _forward):
+        raise RuntimeError("secret-token-value")
+
+    async def capture_alert(_cli, text):
+        alerts.append(text)
+
+    monkeypatch.setattr(stream, "get_or_create_canonical_file", boom)
+    monkeypatch.setattr(stream, "notify_own", capture_alert)
+
+    status = FakeStatus()
+    msg = FakeMessage(chat=Chat(id=50, type=ChatType.PRIVATE), from_user=User(id=5, first_name="Ada"))
+    result = await stream.process_single(
+        as_client(FakeClient()), as_message(msg), as_message(FakeMessage()), as_message(status), False
+    )
+    assert result is None
+    assert status.edits == [MSG_ERROR_PROCESSING_MEDIA]
+    assert len(alerts) == 1
+    assert "RuntimeError" in alerts[0]
+    assert "secret-token-value" not in alerts[0]
+
+
+async def test_process_batch_escapes_html_and_counts_missing_messages(monkeypatch):
+    from pyrogram import enums
+    from pyrogram.enums import MessageMediaType
+
+    from Thunder.utils.messages import MSG_PROCESSING_RESULT
+
+    class RecordingMsg(FakeMessage):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.reply_calls = []
+
+        async def reply_text(self, text=None, **kwargs):
+            self.reply_calls.append((text, kwargs))
+            return self
+
+    async def partial_fetch(_bot, _chat_id, _batch_ids, *, deadline=None):
+        return [Message(id=1, media=MessageMediaType.DOCUMENT)]
+
+    async def fake_single(*_args, **_kwargs):
+        return {"online_link": "https://example.invalid/f?a=1&b=<2>"}
+
+    monkeypatch.setattr(stream, "fetch_messages", partial_fetch)
+    monkeypatch.setattr(stream, "process_single", fake_single)
+
+    bot = FakeClient()
+    status = FakeStatus()
+    msg = RecordingMsg(
+        chat=Chat(id=-10055, type=ChatType.SUPERGROUP, title="Team <A&B>"),
+        from_user=User(id=5, first_name="Ada"),
+    )
+    await stream.process_batch(as_client(bot), as_message(msg), 1, 3, as_message(status), False)
+
+    assert status.edits[-1] == MSG_PROCESSING_RESULT.format(processed=1, total=3, failed=2)
+    assert len(msg.reply_calls) == 1
+    reply_text, reply_kwargs = msg.reply_calls[0]
+    assert reply_kwargs["parse_mode"] == enums.ParseMode.HTML
+    assert "https://example.invalid/f?a=1&amp;b=&lt;2&gt;" in reply_text
+    assert "<2>" not in reply_text
+
+    assert len(bot.sent) == 1
+    dm_text = bot.sent[0]["text"]
+    assert bot.sent[0]["parse_mode"] == enums.ParseMode.HTML
+    assert "Team &lt;A&amp;B&gt;" in dm_text
+    assert "<A&B>" not in dm_text
+    assert "https://example.invalid/f?a=1&amp;b=&lt;2&gt;" in dm_text
+
+
+async def test_process_batch_splits_utf16_chunks_and_notifies_dm_failure_once(monkeypatch):
+    from pyrogram.enums import MessageMediaType
+
+    from Thunder.utils.messages import MSG_ERROR_DM_FAILED
+
+    urls = iter([
+        f"https://example.invalid/1/{'😀' * 1500}",
+        f"https://example.invalid/2/{'😀' * 1500}",
+    ])
+    dm_attempts = []
+
+    async def fetch_two(_bot, _chat_id, batch_ids, *, deadline=None):
+        return [Message(id=mid, media=MessageMediaType.DOCUMENT) for mid in batch_ids]
+
+    async def fake_single(*_args, **_kwargs):
+        return {"online_link": next(urls)}
+
+    async def no_sleep(_delay):
+        pass
+
+    class FailingDMClient(FakeClient):
+        async def send_message(self, **kwargs):
+            dm_attempts.append(kwargs)
+            raise RuntimeError("dm blocked")
+
+    monkeypatch.setattr(stream, "fetch_messages", fetch_two)
+    monkeypatch.setattr(stream, "process_single", fake_single)
+    monkeypatch.setattr(stream.asyncio, "sleep", no_sleep)
+
+    msg = FakeMessage(
+        chat=Chat(id=-10055, type=ChatType.SUPERGROUP, title="Group"),
+        from_user=User(id=5, first_name="Ada"),
+    )
+    await stream.process_batch(
+        as_client(FailingDMClient()), as_message(msg), 1, 2, as_message(FakeStatus()), False
+    )
+
+    assert len(dm_attempts) == 2
+    assert len(msg.replies) == 3
+    assert msg.replies.count(MSG_ERROR_DM_FAILED) == 1
+    assert "https://example.invalid/1/" in msg.replies[0]
+    assert "https://example.invalid/2/" not in msg.replies[0]
+    assert msg.replies[1] == MSG_ERROR_DM_FAILED
+    assert "https://example.invalid/2/" in msg.replies[2]
+
+
+@pytest.mark.parametrize("reply_fails", [False, True], ids=["reply-ok", "reply-fails"])
+@pytest.mark.parametrize("member_status", ["LEFT", "BANNED"])
+async def test_force_channel_rejects_left_and_banned_and_catches_reply_failure(
+    monkeypatch, member_status, reply_fails
+):
+    from types import SimpleNamespace
+
+    from pyrogram.enums import ChatMemberStatus
+
+    status_enum = ChatMemberStatus[member_status]
+
+    class MemberClient(FakeClient):
+        async def get_chat_member(self, chat_id, user_id):
+            return SimpleNamespace(status=status_enum)
+
+    class MaybeFailingMsg(FakeMessage):
+        async def reply_text(self, text=None, **kwargs):
+            if reply_fails:
+                raise RuntimeError("cannot reply")
+            return await super().reply_text(text, **kwargs)
+
+    chat = Chat(id=-100123, type=ChatType.CHANNEL, title="ReqChan", invite_link="https://t.me/+req")
+    monkeypatch.setattr(Var, "FORCE_CHANNEL_ID", -100123)
+    monkeypatch.setattr(force_channel, "_force_link", None)
+    monkeypatch.setattr(force_channel, "_force_title", None)
+
+    msg = MaybeFailingMsg(from_user=User(id=5, first_name="Ada"))
+    assert await force_channel.force_channel_check(as_client(MemberClient(chat)), as_message(msg)) is False
+    if reply_fails:
+        assert msg.replies == []
+    else:
+        assert len(msg.replies) == 1
+        assert "ReqChan" in msg.replies[0]
+
+
+async def test_force_channel_catches_error_reply_failure(monkeypatch):
+    class BrokenMemberClient(FakeClient):
+        async def get_chat_member(self, chat_id, user_id):
+            raise RuntimeError("telegram error")
+
+    class FailingMsg(FakeMessage):
+        async def reply_text(self, text=None, **kwargs):
+            raise RuntimeError("cannot reply")
+
+    monkeypatch.setattr(Var, "FORCE_CHANNEL_ID", -100123)
+    msg = FailingMsg(from_user=User(id=5, first_name="Ada"))
+    assert await force_channel.force_channel_check(as_client(BrokenMemberClient()), as_message(msg)) is False
+
+
+@pytest.mark.parametrize("mode", ["authorized", "regular", "all"])
+async def test_broadcast_unreachable_auth_lookup_strategy(monkeypatch, mode):
+    from pyrogram.errors import UserIsBlocked
+
+    deleted = []
+    strict_calls = []
+    replies = []
+
+    class ListCursor:
+        def __init__(self, items):
+            self._iter = iter(items)
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            try:
+                return next(self._iter)
+            except StopIteration as exc:
+                raise StopAsyncIteration from exc
+
+    class FakeMedia:
+        async def copy(self, _user_id):
+            raise UserIsBlocked()
+
+    class FakeBroadcastMessage:
+        reply_to_message = FakeMedia()
+
+        async def reply_text(self, text=None, **_kwargs):
+            replies.append(text)
+            return FakeStatus()
+
+    class FakeAuthCol:
+        async def distinct(self, _field):
+            return [101]
+
+    async def fake_count(*, auth_ids=None):
+        return 2 if mode == "regular" else 1
+
+    async def fake_cursor(*, auth_ids=None):
+        return ListCursor([{"id": 101}, {"id": 202}] if mode == "regular" else [{"id": 202}])
+
+    async def fake_strict(uid):
+        strict_calls.append(uid)
+        return uid == 101
+
+    async def fake_delete(uid):
+        deleted.append(uid)
+
+    monkeypatch.setattr(broadcast.db, "authorized_users_col", FakeAuthCol())
+    monkeypatch.setattr(broadcast.db, "get_authorized_users_count", fake_count)
+    monkeypatch.setattr(broadcast.db, "get_authorized_users_cursor", fake_cursor)
+    monkeypatch.setattr(broadcast.db, "get_regular_users_count", fake_count)
+    monkeypatch.setattr(broadcast.db, "get_regular_users_cursor", fake_cursor)
+    monkeypatch.setattr(broadcast.db, "total_users_count", fake_count)
+    monkeypatch.setattr(broadcast.db, "get_all_users", fake_cursor)
+    monkeypatch.setattr(broadcast.db, "is_user_authorized_strict", fake_strict)
+    monkeypatch.setattr(broadcast.db, "delete_user", fake_delete)
+
+    before_tasks = set(broadcast._background_tasks)
+    await broadcast.broadcast_message(as_client(FakeClient()), as_message(FakeBroadcastMessage()), mode=mode)
+    new_tasks = set(broadcast._background_tasks) - before_tasks
+    await asyncio.wait_for(asyncio.gather(*new_tasks), timeout=2)
+
+    if mode == "authorized":
+        assert strict_calls == []
+        assert deleted == []
+        assert "**Failed Deliveries:** `1`" in replies[-1]
+        assert "**Accounts Removed (Blocked/Deactivated):** `0`" in replies[-1]
+    elif mode == "regular":
+        assert strict_calls == [101, 202]
+        assert deleted == [202]
+        assert "**Failed Deliveries:** `1`" in replies[-1]
+        assert "**Accounts Removed (Blocked/Deactivated):** `1`" in replies[-1]
+    else:
+        assert strict_calls == [202]
+        assert deleted == [202]
+        assert "**Failed Deliveries:** `0`" in replies[-1]
+        assert "**Accounts Removed (Blocked/Deactivated):** `1`" in replies[-1]
+
+
+async def test_broadcast_counts_and_logs_removal_only_after_delete_succeeds(monkeypatch):
+    from pyrogram.errors import UserIsBlocked
+
+    warnings = []
+    replies = []
+
+    class OneItemCursor:
+        def __init__(self):
+            self._done = False
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if self._done:
+                raise StopAsyncIteration
+            self._done = True
+            return {"id": 202}
+
+    class FakeMedia:
+        async def copy(self, _user_id):
+            raise UserIsBlocked()
+
+    class FakeBroadcastMessage:
+        reply_to_message = FakeMedia()
+
+        async def reply_text(self, text=None, **_kwargs):
+            replies.append(text)
+            return FakeStatus()
+
+    async def fake_count():
+        return 1
+
+    async def fake_cursor():
+        return OneItemCursor()
+
+    async def not_auth(_uid):
+        return False
+
+    async def broken_delete(_uid):
+        raise RuntimeError("db delete failed")
+
+    monkeypatch.setattr(broadcast.db, "total_users_count", fake_count)
+    monkeypatch.setattr(broadcast.db, "get_all_users", fake_cursor)
+    monkeypatch.setattr(broadcast.db, "is_user_authorized_strict", not_auth)
+    monkeypatch.setattr(broadcast.db, "delete_user", broken_delete)
+    monkeypatch.setattr(broadcast.logger, "warning", lambda msg, *a, **kw: warnings.append(msg))
+
+    before_tasks = set(broadcast._background_tasks)
+    await broadcast.broadcast_message(as_client(FakeClient()), as_message(FakeBroadcastMessage()))
+    new_tasks = set(broadcast._background_tasks) - before_tasks
+    await asyncio.wait_for(asyncio.gather(*new_tasks), timeout=2)
+
+    assert not any("removed due to" in w for w in warnings)
+    assert "**Failed Deliveries:** `1`" in replies[-1]
+    assert "**Accounts Removed (Blocked/Deactivated):** `0`" in replies[-1]
+
+
+async def test_broadcast_cleans_up_id_on_base_exception(monkeypatch):
+    async def cancelled_count():
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(broadcast.db, "total_users_count", cancelled_count)
+    before_ids = set(broadcast.broadcast_ids)
+    msg = FakeMessage(reply_to_message=object())
+    with pytest.raises(asyncio.CancelledError):
+        await broadcast.broadcast_message(as_client(FakeClient()), as_message(msg))
+    assert set(broadcast.broadcast_ids) == before_ids
+
+
+@pytest.mark.parametrize("outcome", ["activated", "already-used", "expired"])
+async def test_start_token_uses_atomic_find_one_and_update(monkeypatch, outcome):
+    from datetime import datetime
+
+    from Thunder.utils.messages import MSG_TOKEN_ACTIVATED
+
+    await allow(monkeypatch)
+
+    class FakeTokenCol:
+        def __init__(self):
+            self.atomic_calls = []
+            self.find_calls = []
+
+        async def find_one_and_update(self, query, update):
+            self.atomic_calls.append((query, update))
+            return {"token": "tok", "user_id": 7} if outcome == "activated" else None
+
+        async def find_one(self, query):
+            self.find_calls.append(query)
+            if outcome == "already-used":
+                return {"token": "tok", "user_id": 7, "activated": True}
+            return {"token": "tok", "user_id": 7, "activated": False}
+
+    class FakeDB:
+        def __init__(self, token_col):
+            self.token_col = token_col
+
+    token_col = FakeTokenCol()
+    monkeypatch.setattr(common, "db", FakeDB(token_col))
+
+    async def no_log(*_args):
+        pass
+
+    monkeypatch.setattr(common, "log_newusr", no_log)
+    msg = FakeMessage(command=["start", "tok"], from_user=User(id=7, first_name="Ada"))
+    await common.start_command(as_client(object()), as_message(msg))
+
+    assert len(token_col.atomic_calls) == 1
+    query, update = token_col.atomic_calls[0]
+    assert query["token"] == "tok"
+    assert query["user_id"] == 7
+    assert query["activated"] is False
+    assert isinstance(query["expires_at"]["$gt"], datetime)
+    assert query["expires_at"]["$gt"].tzinfo is None
+    assert update["$set"]["activated"] is True
+
+    if outcome == "activated":
+        assert token_col.find_calls == []
+        assert msg.replies == [MSG_TOKEN_ACTIVATED.format(duration_hours=round(float(Var.TOKEN_TTL_HOURS), 1))]
+    elif outcome == "already-used":
+        assert token_col.find_calls == [{"token": "tok"}]
+        assert "already been activated" in msg.replies[0]
+    else:
+        assert token_col.find_calls == [{"token": "tok"}]
+        assert "expired" in msg.replies[0].lower()
+        assert "button below" not in msg.replies[0].lower()
+
+
+async def test_start_token_without_user_id_field_is_rejected(monkeypatch):
+    await allow(monkeypatch)
+
+    class FakeTokenCol:
+        async def find_one_and_update(self, _query, _update):
+            return None
+
+        async def find_one(self, _query):
+            return {"token": "tok"}
+
+    class FakeDB:
+        def __init__(self, token_col):
+            self.token_col = token_col
+
+    async def no_log(*_args):
+        pass
+
+    monkeypatch.setattr(common, "db", FakeDB(FakeTokenCol()))
+    monkeypatch.setattr(common, "log_newusr", no_log)
+    msg = FakeMessage(command=["start", "tok"], from_user=User(id=7, first_name="Ada"))
+    await common.start_command(as_client(object()), as_message(msg))
+    assert len(msg.replies) == 1
+    assert "not for your account" in msg.replies[0]
+
+
+async def test_safe_edit_message_handles_not_modified_forbidden_and_error():
+    from pyrogram.errors import MessageDeleteForbidden, MessageNotModified
+
+    class EditMsg:
+        id = 7
+
+        def __init__(self, exc):
+            self.exc = exc
+
+        async def edit_text(self, _text, **_kwargs):
+            raise self.exc
+
+    not_mod = EditMsg(MessageNotModified())
+    assert await bot_utils.safe_edit_message(as_message(not_mod), "hi") is not_mod
+    assert await bot_utils.safe_edit_message(as_message(EditMsg(MessageDeleteForbidden())), "hi") is None
+    assert await bot_utils.safe_edit_message(as_message(EditMsg(RuntimeError("boom"))), "hi") is None
+
+
+async def test_log_newusr_handles_db_error_existing_user_and_telegram_error(monkeypatch):
+    monkeypatch.setattr(Var, "BIN_CHANNEL", -100999)
+
+    class ErrorDB:
+        async def add_user(self, _uid):
+            raise RuntimeError("db down")
+
+    class ExistingDB:
+        async def add_user(self, _uid):
+            return False
+
+    class NewDB:
+        async def add_user(self, _uid):
+            return True
+
+    class FailingSendClient(FakeClient):
+        async def send_message(self, **kwargs):
+            raise RuntimeError("telegram down")
+
+    cli = FakeClient()
+    monkeypatch.setattr(bot_utils, "db", ErrorDB())
+    await bot_utils.log_newusr(as_client(cli), 1, "Ada")
+    assert cli.sent == []
+
+    monkeypatch.setattr(bot_utils, "db", ExistingDB())
+    await bot_utils.log_newusr(as_client(cli), 2, "Ada")
+    assert cli.sent == []
+
+    monkeypatch.setattr(bot_utils, "db", NewDB())
+    await bot_utils.log_newusr(as_client(FailingSendClient()), 3, "Ada")
+
+
+async def test_get_user_invalid_inputs_return_none():
+    class SpyClient(FakeClient):
+        def __init__(self):
+            super().__init__()
+            self.calls = []
+
+        async def get_users(self, target):
+            self.calls.append(target)
+            return None
+
+    cli = SpyClient()
+    for bad in ("abc", "-1", "", None):
+        assert await bot_utils.get_user(as_client(cli), bad) is None
+    assert cli.calls == []
+
+
+async def test_notify_own_sends_to_owners_and_bin_channel_ignoring_failures(monkeypatch):
+    class PartialClient(FakeClient):
+        async def send_message(self, **kwargs):
+            self.sent.append(kwargs["chat_id"])
+            if kwargs["chat_id"] == 1:
+                raise RuntimeError("blocked")
+
+    cli = PartialClient()
+    monkeypatch.setattr(Var, "OWNER_ID", [1, 2])
+    monkeypatch.setattr(Var, "BIN_CHANNEL", -100999)
+    await bot_utils.notify_own(as_client(cli), "alert")
+    assert set(cli.sent) == {1, 2, -100999}
+
+
+async def test_channel_receive_handler_skips_double_forward_when_uniqid_present(monkeypatch):
+    from types import SimpleNamespace
+
+    class FakeChannelDB:
+        async def is_channel_banned(self, _chat_id):
+            return None
+
+    async def always_admin(_cli, _chat_id):
+        return True
+
+    async def no_shortener(_cli, _msg):
+        return False
+
+    async def no_canonical(_msg, _fwd):
+        return None, None, False
+
+    async def unexpected_fwd(_msg):
+        raise AssertionError("must not double-forward when file_unique_id is present")
+
+    async def run_now(bot, message, handler, *args, **kwargs):
+        await handler(bot, message, *args, **kwargs)
+
+    monkeypatch.setattr(Var, "CHANNEL", True)
+    monkeypatch.setattr(Var, "BANNED_CHANNELS", set())
+    monkeypatch.setattr(stream, "db", FakeChannelDB())
+    monkeypatch.setattr(stream, "is_admin", always_admin)
+    monkeypatch.setattr(stream, "get_shortener_status", no_shortener)
+    monkeypatch.setattr(stream, "get_or_create_canonical_file", no_canonical)
+    monkeypatch.setattr(stream, "fwd_media", unexpected_fwd)
+    monkeypatch.setattr(stream, "handle_rate_limited_request", run_now)
+
+    msg = SimpleNamespace(
+        id=15,
+        chat=Chat(id=-10055, type=ChatType.CHANNEL, title="Chan"),
+        sender_chat=SimpleNamespace(id=-10055),
+        from_user=None,
+        document=SimpleNamespace(file_unique_id="uid-ch"),
+        audio=None,
+        photo=None,
+        sticker=None,
+        animation=None,
+        video=None,
+        voice=None,
+        video_note=None,
+    )
+    await stream.channel_receive_handler(as_client(FakeClient()), as_message(msg))
+
+
+async def test_private_receive_handler_ignores_anonymous_message(monkeypatch):
+    called = []
+
+    async def fail_validate(*_args, **_kwargs):
+        called.append("validate")
+        return False
+
+    async def run_now(bot, message, handler, *args, **kwargs):
+        await handler(bot, message, *args, **kwargs)
+
+    monkeypatch.setattr(stream, "validate_request_common", fail_validate)
+    monkeypatch.setattr(stream, "handle_rate_limited_request", run_now)
+    msg = FakeMessage(from_user=None, chat=Chat(id=50, type=ChatType.PRIVATE))
+    await stream.private_receive_handler(as_client(FakeClient()), as_message(msg))
+    assert called == []
+    assert msg.replies == []
+
+
+async def test_check_banned_returns_false_for_banned_user_and_true_without_from_user(monkeypatch):
+    async def banned(_uid):
+        return {"reason": "spam", "banned_at": "2026-01-01"}
+
+    monkeypatch.setattr(decorators.db, "is_user_banned", banned)
+    anon = FakeMessage(from_user=None)
+    assert await decorators.check_banned(None, as_message(anon)) is True
+    assert anon.replies == []
+
+    user_msg = FakeMessage(from_user=User(id=7, first_name="Ada"))
+    assert await decorators.check_banned(None, as_message(user_msg)) is False
+    assert len(user_msg.replies) == 1
+    assert "spam" in user_msg.replies[0]
+
+
+@pytest.mark.parametrize(("is_member", "expected"), [(False, False), (True, True)])
+async def test_force_channel_restricted_checks_is_member(monkeypatch, is_member, expected):
+    from types import SimpleNamespace
+
+    from pyrogram.enums import ChatMemberStatus
+
+    class MemberClient(FakeClient):
+        async def get_chat_member(self, chat_id, user_id):
+            return SimpleNamespace(status=ChatMemberStatus.RESTRICTED, is_member=is_member)
+
+    chat = Chat(id=-100123, type=ChatType.CHANNEL, title="ReqChan", invite_link="https://t.me/+req")
+    monkeypatch.setattr(Var, "FORCE_CHANNEL_ID", -100123)
+    monkeypatch.setattr(force_channel, "_force_link", None)
+    monkeypatch.setattr(force_channel, "_force_title", None)
+    msg = FakeMessage(from_user=User(id=5, first_name="Ada"))
+    assert await force_channel.force_channel_check(as_client(MemberClient(chat)), as_message(msg)) is expected
+    assert bool(msg.replies) is (not expected)
+
+
+async def test_force_channel_flood_wait_logs_warning_and_replies_retry_later(monkeypatch):
+    warnings = []
+    errors = []
+
+    class FloodMemberClient(FakeClient):
+        async def get_chat_member(self, chat_id, user_id):
+            raise FloodWait(value=10)
+
+    async def no_sleep(_delay):
+        pass
+
+    monkeypatch.setattr(Var, "FORCE_CHANNEL_ID", -100123)
+    monkeypatch.setattr(flood_wait.asyncio, "sleep", no_sleep)
+    monkeypatch.setattr(force_channel.logger, "warning", lambda msg, *a, **kw: warnings.append(msg))
+    monkeypatch.setattr(force_channel.logger, "error", lambda msg, *a, **kw: errors.append(msg))
+
+    msg = FakeMessage(from_user=User(id=5, first_name="Ada"))
+    assert await force_channel.force_channel_check(as_client(FloodMemberClient()), as_message(msg)) is False
+    assert errors == []
+    assert any("rate-limited" in w for w in warnings)
+    assert len(msg.replies) == 1
+    assert "try again" in msg.replies[0].lower()
+
+
+async def test_process_batch_truncates_oversized_chat_title_in_dm_prefix(monkeypatch):
+    from pyrogram.enums import MessageMediaType
+
+    async def fetch_one(_bot, _chat_id, batch_ids, *, deadline=None):
+        return [Message(id=batch_ids[0], media=MessageMediaType.DOCUMENT)]
+
+    async def fake_single(*_args, **_kwargs):
+        return {"online_link": "https://example.invalid/" + ("a" * 3900)}
+
+    monkeypatch.setattr(stream, "fetch_messages", fetch_one)
+    monkeypatch.setattr(stream, "process_single", fake_single)
+
+    bot = FakeClient()
+    msg = FakeMessage(
+        chat=Chat(id=-10055, type=ChatType.SUPERGROUP, title="T" * 1000),
+        from_user=User(id=5, first_name="Ada"),
+    )
+    await stream.process_batch(as_client(bot), as_message(msg), 1, 1, as_message(FakeStatus()), False)
+    assert len(bot.sent) == 1
+    assert bot_utils.utf16_len(bot.sent[0]["text"]) <= 4096
+    assert "https://example.invalid/" in bot.sent[0]["text"]
+
+
+async def test_list_authorized_chunks_batches_of_200_and_formats_names(monkeypatch):
+    from types import SimpleNamespace
+
+    replies = record_replies(monkeypatch)
+    batches = []
+
+    async def fake_list_allowed():
+        return [
+            {"user_id": i, "authorized_by": 1, "authorized_at": "2026-01-01"}
+            for i in range(1, 206)
+        ]
+
+    class BatchClient(FakeClient):
+        async def get_users(self, target):
+            if isinstance(target, list):
+                batches.append(len(target))
+                return [
+                    SimpleNamespace(id=uid, username=f"u_{uid}" if uid == 1 else None, first_name=f"Name_{uid}")
+                    for uid in target
+                    if uid != 205
+                ]
+            return User(id=target, first_name="Fallback_User")
+
+    monkeypatch.setattr(admin, "list_allowed", fake_list_allowed)
+    await admin.list_authorized_command(as_client(BatchClient()), as_message(FakeMessage()))
+    assert batches == [200, 5]
+    assert len(replies) == 1
+    assert r"@u\_1" in replies[0]
+    assert r"Fallback\_User" in replies[0]
+
+
+def test_shell_caption_tiny_limit_returns_plain_text_without_html_tags():
+    caption = admin._shell_caption("echo <b>hi</b>", limit=10)
+    assert len(caption) <= 10
+    assert "<" not in caption
+    assert ">" not in caption
+
+
+async def test_read_stream_capped_marks_truncation_only_when_dropped():
+    exact = asyncio.StreamReader()
+    exact.feed_data(b"0123456789")
+    exact.feed_eof()
+    assert await admin._read_stream_capped(exact, 10) == b"0123456789"
+
+    overflow = asyncio.StreamReader()
+    overflow.feed_data(b"0123456789extra")
+    overflow.feed_eof()
+    assert await admin._read_stream_capped(overflow, 10) == b"0123456789\n...[output truncated]"
+
+
+async def test_shell_command_handles_process_lookup_error_and_rebuilds_bytesio_on_retry(monkeypatch):
+    from io import BytesIO
+
+    positions = []
+
+    class GoneProc:
+        pid = None
+
+        async def communicate(self):
+            raise TimeoutError
+
+        def kill(self):
+            raise ProcessLookupError
+
+        async def wait(self):
+            return -9
+
+    async def spawn_timeout(*_args, **_kwargs):
+        return GoneProc()
+
+    monkeypatch.setattr(admin.asyncio, "create_subprocess_shell", spawn_timeout)
+    monkeypatch.setattr(admin.os, "name", "nt")
+    status_holder = []
+
+    async def capture_reply(msg, **kwargs):
+        st = FakeStatus()
+        status_holder.append((st, kwargs.get("text")))
+        return st
+
+    monkeypatch.setattr(admin, "reply", capture_reply)
+    await admin.run_shell_command(as_client(object()), as_message(FakeMessage(text="/shell sleep 1")))
+    assert status_holder[-1][0].edits
+    assert "timed out" in status_holder[-1][0].edits[0].lower()
+
+    class BigProc:
+        async def communicate(self):
+            return (b"x" * 5000, b"")
+
+    class RetryDocMessage(FakeMessage):
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.attempts = 0
+
+        async def reply_document(self, doc, **_kwargs):
+            assert isinstance(doc, BytesIO)
+            positions.append((doc, doc.tell()))
+            doc.read()
+            self.attempts += 1
+            if self.attempts == 1:
+                raise FloodWait(value=0)
+
+    async def spawn_big(*_args, **_kwargs):
+        return BigProc()
+
+    async def no_sleep(_delay):
+        pass
+
+    monkeypatch.setattr(admin.asyncio, "create_subprocess_shell", spawn_big)
+    monkeypatch.setattr(flood_wait.asyncio, "sleep", no_sleep)
+    doc_msg = RetryDocMessage(text="/shell cat big")
+    await admin.run_shell_command(as_client(object()), as_message(doc_msg))
+    assert len(positions) == 2
+    assert positions[0][0] is not positions[1][0]
+    assert positions[0][1] == 0
+    assert positions[1][1] == 0

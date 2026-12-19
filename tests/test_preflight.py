@@ -1,11 +1,12 @@
 """The live checks, against fake clients built from real ``pyrogram.types``."""
 import asyncio
+import json
 from typing import cast
 
 import pytest
 from pymongo import WriteConcern
 from pymongo.asynchronous.collection import AsyncCollection
-from pymongo.errors import OperationFailure, ServerSelectionTimeoutError
+from pymongo.errors import ConfigurationError, OperationFailure, ServerSelectionTimeoutError
 from pyrogram import raw
 from pyrogram.enums import ChatMemberStatus
 from pyrogram.errors import (
@@ -293,6 +294,37 @@ async def test_early_channel_failure_does_not_await_the_sample_lookup():
     assert probe.awaited is False
 
 
+async def test_early_async_channel_failure_does_not_cancel_sample_task():
+    sample_started = asyncio.Event()
+    sample_finished = asyncio.Event()
+    sample_cancelled = False
+
+    async def slow_sample():
+        nonlocal sample_cancelled
+        sample_started.set()
+        try:
+            await asyncio.sleep(0.05)
+            return 77
+        except asyncio.CancelledError:
+            sample_cancelled = True
+            raise
+        finally:
+            sample_finished.set()
+
+    class AsyncFailingClient(FakeClient):
+        async def get_chat_member(self, chat_id, user_id):
+            await sample_started.wait()
+            raise UserNotParticipant()
+
+    sample_task = asyncio.create_task(slow_sample())
+    results = await preflight.check_storage_channel(AsyncFailingClient(), CHANNEL, sample_task)
+    assert results[0][0] == preflight.FAIL
+    assert not sample_task.cancelled()
+    assert await sample_task == 77
+    assert sample_finished.is_set()
+    assert sample_cancelled is False
+
+
 async def test_an_invalid_sample_message_id_still_confirms_read_access():
     client = FakeClient(
         member_result=chat_member(ChatMemberStatus.ADMINISTRATOR),
@@ -501,6 +533,15 @@ async def test_force_channel_chat_warning_wins_over_member_failure():
     )
 
 
+@pytest.mark.parametrize("status", [ChatMemberStatus.LEFT, ChatMemberStatus.BANNED])
+async def test_force_channel_rejects_left_and_banned_bot(status):
+    client = FakeClient(member_result=chat_member(status))
+    results = await preflight.check_force_channel(client, CHANNEL)
+    assert results == [
+        (preflight.WARN, preflight.MSG_PREFLIGHT_FORCE_NOT_MEMBER.format(channel_id=CHANNEL))
+    ]
+
+
 async def test_force_channel_cancellation_is_not_reported_as_a_warning():
     started = asyncio.Event()
 
@@ -573,6 +614,25 @@ async def test_secondary_reuse_me_falls_back_to_live_call_for_fakes():
     client = FakeClient(member_result=chat_member(ChatMemberStatus.ADMINISTRATOR))
     results = await preflight.check_secondary_client(
         client, "MULTI_TOKEN1", CHANNEL, expected_bot_id=1, reuse_me=True)
+    assert results[0][0] == preflight.OK
+
+
+async def test_secondary_client_uses_sample_message_id():
+    client = FakeClient(member_result=chat_member(ChatMemberStatus.ADMINISTRATOR))
+    results = await preflight.check_secondary_client(
+        client, "MULTI_TOKEN1", CHANNEL, sample_message_id=456)
+    assert client.message_calls == [(CHANNEL, [456])]
+    assert results[0][0] == preflight.OK
+
+
+async def test_secondary_client_tolerates_invalid_sample_message_id():
+    client = FakeClient(
+        member_result=chat_member(ChatMemberStatus.ADMINISTRATOR),
+        messages_error=MessageIdInvalid(),
+    )
+    results = await preflight.check_secondary_client(
+        client, "MULTI_TOKEN1", CHANNEL, sample_message_id=456)
+    assert client.message_calls == [(CHANNEL, [456])]
     assert results[0][0] == preflight.OK
 
 
@@ -964,6 +1024,51 @@ async def test_rejected_login_fails_with_the_escaping_hint():
     assert "%40" in text, "special characters in a password must be escaped"
 
 
+async def test_non_auth_operation_failure_is_not_reported_as_rejected_login():
+    results = await preflight.check_database(
+        FakeDatabase(ping_error=OperationFailure("authentication failed", code=8000))
+    )
+    status, text = results[0]
+    assert status == preflight.FAIL
+    assert "code 8000" in text
+    assert "rejected the login" not in text
+    assert "%40" not in text
+
+
+async def test_transient_dns_configuration_error_warns():
+    results = await preflight.check_database(
+        FakeDatabase(ping_error=ConfigurationError("The DNS query name does not exist: NXDOMAIN"))
+    )
+    status, text = results[0]
+    assert status == preflight.WARN
+    assert "DNS lookup failed" in text
+
+
+async def test_dns_exception_cause_configuration_error_warns():
+    dns_exc_mod = pytest.importorskip("dns.exception")
+    err = ConfigurationError("resolver failed")
+    err.__cause__ = dns_exc_mod.DNSException("temporary failure")
+    results = await preflight.check_database(FakeDatabase(ping_error=err))
+    assert results[0][0] == preflight.WARN
+    assert "DNS lookup failed" in results[0][1]
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Invalid URI scheme",
+        "Invalid SRV host: dns.evil.example",
+        "Invalid timeout option",
+    ],
+)
+async def test_malformed_configuration_error_still_fails(message):
+    results = await preflight.check_database(
+        FakeDatabase(ping_error=ConfigurationError(message))
+    )
+    assert results[0][0] == preflight.FAIL
+    assert "malformed" in results[0][1]
+
+
 async def test_a_read_only_user_fails_even_though_ping_worked():
     results = await preflight.check_database(FakeDatabase(write_error=OperationFailure("denied", code=13)))
     status, text = results[0]
@@ -1346,12 +1451,23 @@ def test_startup_footer_is_unchanged_without_diagnostic():
 
 # -- the public-URL probe -------------------------------------------------------
 
+class FakeContent:
+    def __init__(self, chunks):
+        self._chunks = chunks
+
+    async def iter_chunked(self, _size):
+        for chunk in self._chunks:
+            yield chunk
+
+
 class FakeResponse:
-    def __init__(self, status=200, *, payload=None, error=None, body_is_json=True):
+    def __init__(self, status=200, *, payload=None, error=None, body_is_json=True, chunks=None):
         self.status = status
         self._payload = payload
         self._error = error
         self._json = body_is_json
+        if chunks is not None:
+            self.content = FakeContent(chunks)
 
     async def __aenter__(self):
         return self
@@ -1370,8 +1486,9 @@ class FakeHTTPSession:
         self._response = response
         self.requested = []
 
-    def get(self, url):
+    def get(self, url, **kwargs):
         self.requested.append(url)
+        self.last_kwargs = kwargs
         if isinstance(self._response, BaseException):
             raise self._response
         return self._response
@@ -1397,8 +1514,9 @@ async def test_the_probe_asks_the_status_endpoint(monkeypatch):
 
 async def test_a_trailing_slash_does_not_double_up(monkeypatch):
     session = install_http(monkeypatch, FakeResponse(payload={"server": {}}))
-    await preflight.check_public_url("https://bot.example.com/")
+    await preflight.check_public_url("https://bot.example.com///")
     assert session.requested == ["https://bot.example.com/status"]
+    assert session.last_kwargs == {"allow_redirects": False}
 
 
 async def test_a_healthy_url_passes(monkeypatch):
@@ -1489,6 +1607,42 @@ async def test_a_json_array_is_caught(monkeypatch):
     assert results[0][0] == preflight.WARN
 
 
+async def test_status_body_at_limit_passes_and_over_limit_warns(monkeypatch):
+    prefix = b'{"server":{},"pad":"'
+    suffix = b'"}'
+    exact = prefix + b"a" * (64 * 1024 - len(prefix) - len(suffix)) + suffix
+    assert len(exact) == 64 * 1024
+    install_http(monkeypatch, FakeResponse(chunks=[exact[:32768], exact[32768:]]))
+    ok_results = await preflight.check_public_url("https://bot.example.com")
+    assert ok_results[0][0] == preflight.OK
+
+    oversized = prefix + b"a" * (64 * 1024 + 1 - len(prefix) - len(suffix)) + suffix
+    assert len(oversized) == 64 * 1024 + 1
+    install_http(monkeypatch, FakeResponse(chunks=[oversized[:32768], oversized[32768:]]))
+    warn_results = await preflight.check_public_url("https://bot.example.com")
+    assert warn_results[0][0] == preflight.WARN
+    assert "larger than 65536 bytes" in warn_results[0][1]
+    assert "ValueError" not in warn_results[0][1]
+    assert "could not be reached" not in warn_results[0][1]
+
+
+async def test_invalid_json_body_is_reported_as_non_json(monkeypatch):
+    install_http(monkeypatch, FakeResponse(chunks=[b"{not json"]))
+    results = await preflight.check_public_url("https://bot.example.com")
+    status, text = results[0]
+    assert status == preflight.WARN
+    assert "non-JSON" in text
+    assert "could not be reached" not in text
+
+
+async def test_json_decode_error_from_response_json_warns(monkeypatch):
+    install_http(monkeypatch, FakeResponse(error=json.JSONDecodeError("bad", "{", 0)))
+    results = await preflight.check_public_url("https://bot.example.com")
+    status, text = results[0]
+    assert status == preflight.WARN
+    assert "non-JSON" in text
+
+
 # -- the shortener probe ---------------------------------------------------------
 
 async def test_the_shortener_is_skipped_when_off(monkeypatch):
@@ -1566,3 +1720,44 @@ async def test_a_provider_error_warns_rather_than_failing_startup(monkeypatch):
     monkeypatch.setattr(shortener, "shorten", fake_shorten)
     results = await preflight.check_shortener(True, "cutt.ly", "key")
     assert results[0][0] == preflight.WARN
+
+
+async def test_shortener_displays_host_only(monkeypatch):
+    import Thunder.utils.shortener as shortener
+
+    async def fake_shorten(url):
+        return "https://cutt.ly/abc123"
+
+    monkeypatch.setattr(shortener, "shorten", fake_shorten)
+    results = await preflight.check_shortener(True, "https://cutt.ly/api/path?api_key=secret", "key")
+    status, text = results[0]
+    assert status == preflight.OK
+    assert "cutt.ly" in text
+    assert "/api/path" not in text
+    assert "secret" not in text
+    assert "https://" not in text
+
+
+@pytest.mark.parametrize(
+    "site",
+    [
+        "linkvertise.com",
+        "https://sub.linkvertise.net/path?token=sec",
+        "  https://linkvertise.com  ",
+        "https://linkvertise.com\\path",
+    ],
+)
+async def test_linkvertise_warns_without_live_check(monkeypatch, site):
+    import Thunder.utils.shortener as shortener
+
+    async def boom(url):
+        raise AssertionError("Linkvertise must not be checked live")
+
+    monkeypatch.setattr(shortener, "shorten", boom)
+    results = await preflight.check_shortener(True, site, "key")
+    status, text = results[0]
+    assert status == preflight.WARN
+    assert "cannot be verified live" in text
+    assert "/path" not in text
+    assert "sec" not in text
+    assert "https://" not in text

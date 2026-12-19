@@ -29,13 +29,16 @@ def is_git_ignored(repo: Path, relative: str) -> bool:
 
 
 def test_dockerignore_excludes_local_operational_secrets():
-    patterns = {
+    raw_lines = [
         line.strip()
         for line in (REPO / ".dockerignore").read_text(encoding="utf-8").splitlines()
         if line.strip() and not line.lstrip().startswith("#")
-    }
-    for name in ("VPS.md", "PLAN.md", "log.text", "**/source.tar.gz", "bench", "tests"):
+    ]
+    patterns = set(raw_lines)
+    for name in ("VPS.md", "PLAN.md", "log.text", "**/*.tar.gz", "**/logs", ".coderabbit.yaml", "bench", "tests"):
         assert name in patterns, f"{name} must not enter the image build context"
+    negations = [line for line in raw_lines if line.startswith("!")]
+    assert negations == ["!config_sample.env"], f"unexpected .dockerignore negations: {negations}"
 
 
 def test_gitignore_keeps_generated_env_files_out_of_a_self_update_commit():

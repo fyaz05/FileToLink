@@ -35,7 +35,7 @@ async def test_secondary_doctor_checks_run_concurrently_in_stable_order(monkeypa
     started = []
     both_started = asyncio.Event()
 
-    async def fake_check(client, key, channel_id, bot_id):
+    async def fake_check(client, key, channel_id, bot_id, *, sample_message_id=None):
         started.append(key)
         if len(started) == 2:
             both_started.set()
@@ -46,6 +46,81 @@ async def test_secondary_doctor_checks_run_concurrently_in_stable_order(monkeypa
     report = preflight.Report()
     await admin._run_secondary_client_checks(report)
     assert [text for _status, text in report.results] == ["MULTI_TOKEN1", "MULTI_TOKEN2"]
+
+
+async def test_doctor_forwards_sample_id_to_secondary_checks(monkeypatch):
+    monkeypatch.setattr(admin, "multi_clients", {0: object(), 1: object()})
+    monkeypatch.setattr(admin, "client_keys", {1: "MULTI_TOKEN1"})
+    monkeypatch.setattr(admin, "client_bot_ids", {1: 101})
+    seen_sample_ids = []
+
+    async def fake_sample_id(_db):
+        return 42
+
+    async def fake_check(client, key, channel_id, bot_id, *, sample_message_id=None):
+        seen_sample_ids.append(sample_message_id)
+        return [(preflight.OK, key)]
+
+    async def verify(report):
+        return None
+
+    async def public(*args, **kwargs):
+        return []
+
+    async def reply(*args, **kwargs):
+        return object()
+
+    async def deliver(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(admin, "reply", reply)
+    monkeypatch.setattr(preflight, "sample_message_id", fake_sample_id)
+    monkeypatch.setattr(preflight, "verify_configuration", verify)
+    monkeypatch.setattr(preflight, "check_public_url", public)
+    monkeypatch.setattr(preflight, "check_secondary_client", fake_check)
+    monkeypatch.setattr(admin, "_deliver_doctor_report", deliver)
+
+    await admin.doctor_command(object(), object())
+    assert seen_sample_ids == [42]
+
+
+async def test_doctor_propagates_base_exception_from_secondary_check(monkeypatch):
+    import pytest
+
+    class FatalDoctorError(BaseException):
+        pass
+
+    monkeypatch.setattr(admin, "multi_clients", {0: object(), 1: object()})
+    monkeypatch.setattr(admin, "client_keys", {1: "MULTI_TOKEN1"})
+    monkeypatch.setattr(admin, "client_bot_ids", {1: 101})
+
+    async def fake_sample_id(_db):
+        return 7
+
+    async def fatal_check(*args, **kwargs):
+        raise FatalDoctorError("fatal")
+
+    async def verify(report):
+        return None
+
+    async def public(*args, **kwargs):
+        return []
+
+    async def reply(*args, **kwargs):
+        return object()
+
+    async def deliver(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(admin, "reply", reply)
+    monkeypatch.setattr(preflight, "sample_message_id", fake_sample_id)
+    monkeypatch.setattr(preflight, "verify_configuration", verify)
+    monkeypatch.setattr(preflight, "check_public_url", public)
+    monkeypatch.setattr(preflight, "check_secondary_client", fatal_check)
+    monkeypatch.setattr(admin, "_deliver_doctor_report", deliver)
+
+    with pytest.raises(FatalDoctorError):
+        await admin.doctor_command(object(), object())
 
 
 async def test_doctor_check_groups_run_concurrently(monkeypatch):
@@ -66,7 +141,7 @@ async def test_doctor_check_groups_run_concurrently(monkeypatch):
     async def public(*args, **kwargs):
         return await check("public", [])
 
-    async def secondary(report):
+    async def secondary(report, *, sample_id=None):
         await check("secondary")
 
     async def reply(*args, **kwargs):
@@ -75,7 +150,11 @@ async def test_doctor_check_groups_run_concurrently(monkeypatch):
     async def deliver(*args, **kwargs):
         pass
 
+    async def fake_sample_id(_db):
+        return 42
+
     monkeypatch.setattr(admin, "reply", reply)
+    monkeypatch.setattr(preflight, "sample_message_id", fake_sample_id)
     monkeypatch.setattr(preflight, "verify_configuration", verify)
     monkeypatch.setattr(preflight, "check_public_url", public)
     monkeypatch.setattr(admin, "_run_secondary_client_checks", secondary)

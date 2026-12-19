@@ -41,7 +41,7 @@ MSG_TOKEN_FAILED = (
     "> ❗ Reason: {reason}\n\n"
     "🔑 Please check your token or contact support."
 )
-MSG_SHELL_ERROR = """**❌ Shell Command Error ❌**
+MSG_SHELL_ERROR = """<b>❌ Shell Command Error ❌</b>
 <pre>{error}</pre>"""
 
 # System & Bot Errors
@@ -263,7 +263,7 @@ MSG_NEW_FILE_REQUEST = (
 MSG_PROCESSING_BATCH = "♻️ **Processing Batch {batch_number}/{total_batches}** ({file_count} files)"
 MSG_PROCESSING_STATUS = "📊 **Processing Files:** {processed}/{total} complete, {failed} failed"
 MSG_BATCH_LINKS_READY = "🔗 Here are your {count} download links:"
-MSG_DM_BATCH_PREFIX = "📬 **Batch Links from {chat_title}**\n"
+MSG_DM_BATCH_PREFIX = "📬 <b>Batch Links from {chat_title}</b>\n"
 MSG_PROCESSING_RESULT = "✅ **Process Complete:** {processed}/{total} files processed successfully, {failed} failed"
 
 # BROADCAST MESSAGES

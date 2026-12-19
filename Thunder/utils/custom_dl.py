@@ -4,6 +4,7 @@ The retry loop is manual rather than with_flood_retry() because a retry resumes 
 offset and every attempt shares one FloodBudget across the fetches it triggers.
 """
 
+import asyncio
 import logging
 import math
 import re
@@ -57,10 +58,7 @@ TRANSIENT_STREAM_ERRORS = (TimeoutError, OSError, InternalServerError, ServiceUn
 MESSAGE_CACHE_TTL_SECONDS = 60
 MESSAGE_CACHE_MAX_ITEMS = 128
 _MESSAGE_CACHE_INVALID_ERRORS = (MessageIdInvalid, ChannelInvalid)
-_WZGRAM_FLOOD_WAIT_LOG = (
-    '[%s] Waiting for %s seconds before continuing (required by "upload.GetFile")'
-)
-_GET_FILE_LOGGER = Client.get_file.__module__
+_GET_FILE_LOGGERS = frozenset({Client.get_file.__module__, "pyrogram.session.session"})
 _WZGRAM_WAIT_PATTERN = re.compile(
     r"waiting for\s+([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?)\s+seconds?\b",
     re.IGNORECASE,
@@ -98,7 +96,7 @@ _active_stream_flood_policy: ContextVar[_StreamFloodPolicy | None] = ContextVar(
 
 def _charge_wzgram_internal_flood_wait(record: logging.LogRecord) -> bool:
     """Charge WZGram's pre-sleep GetFile warning to the current stream's budget."""
-    if record.name != _GET_FILE_LOGGER:
+    if record.name not in _GET_FILE_LOGGERS:
         return True
     policy = _active_stream_flood_policy.get()
     if policy is None:
@@ -121,11 +119,11 @@ def _charge_wzgram_internal_flood_wait(record: logging.LogRecord) -> bool:
     return True
 
 
-# WZGram 3.x catches short upload.GetFile FloodWaits and logs before sleeping.
-# Its worker tasks inherit this ContextVar, so the shared budget can stop the
-# dependency immediately before that hidden sleep. Keep the handler narrow to
-# GetFile wait warnings; unrelated Pyrogram warnings remain untouched.
-logging.getLogger(_GET_FILE_LOGGER).addFilter(_charge_wzgram_internal_flood_wait)
+# WZGram 3.x catches short upload.GetFile FloodWaits in both Client.get_file
+# and Session._invoke and logs before sleeping. Worker tasks inherit this
+# ContextVar, so the shared budget stops the dependency before that sleep.
+for _logger_name in _GET_FILE_LOGGERS:
+    logging.getLogger(_logger_name).addFilter(_charge_wzgram_internal_flood_wait)
 
 
 def _advance_window(chunk_offset: int, chunk_limit: int, yielded_chunks: int) -> tuple[int, int, bool]:
@@ -157,13 +155,29 @@ async def _wait_for_flood(
 
 
 class ByteStreamer:
-    __slots__ = ('chat_id', 'client', '_message_cache', '_cache_generation')
+    __slots__ = (
+        'chat_id',
+        'client',
+        '_message_cache',
+        '_cache_generations',
+        '_eviction_seq',
+        '_evicted_floor',
+        '_active_fetches',
+        '_inflight_messages',
+    )
 
     def __init__(self, client: Client) -> None:
         self.client = client
         self.chat_id = int(Var.BIN_CHANNEL)
         self._message_cache: OrderedDict[int, tuple[float, Message]] = OrderedDict()
-        self._cache_generation = 0
+        self._cache_generations: OrderedDict[int, int] = OrderedDict()
+        self._eviction_seq = 0
+        self._evicted_floor = 0
+        self._active_fetches: dict[int, int] = {}
+        self._inflight_messages: dict[int, asyncio.Task[Message]] = {}
+
+    def _message_generation(self, message_id: int) -> int:
+        return self._cache_generations.get(message_id, self._evicted_floor)
 
     def _cached_message(self, message_id: int) -> Message | None:
         cached = self._message_cache.get(message_id)
@@ -183,9 +197,65 @@ class ByteStreamer:
             self._message_cache.popitem(last=False)
 
     def _evict_message(self, message_id: int | None) -> None:
-        if message_id is not None:
-            self._cache_generation += 1
-            self._message_cache.pop(message_id, None)
+        if message_id is None:
+            return
+        had_cache = self._message_cache.pop(message_id, None) is not None
+        had_inflight = self._inflight_messages.pop(message_id, None) is not None
+        if had_cache or had_inflight or message_id in self._active_fetches:
+            self._eviction_seq += 1
+            self._cache_generations[message_id] = self._eviction_seq
+            self._cache_generations.move_to_end(message_id)
+            max_generations = max(1, MESSAGE_CACHE_MAX_ITEMS * 4)
+            while len(self._cache_generations) > max_generations:
+                _, evicted_seq = self._cache_generations.popitem(last=False)
+                if evicted_seq > self._evicted_floor:
+                    self._evicted_floor = evicted_seq
+
+    async def _fetch_message_uncached(
+        self,
+        message_id: int,
+        budget: FloodBudget,
+        *,
+        max_flood_wait: float | None = None,
+        deadline: Deadline | None = None,
+    ) -> Message:
+        self._active_fetches[message_id] = self._active_fetches.get(message_id, 0) + 1
+        generation = self._message_generation(message_id)
+        try:
+            while True:
+                try:
+                    message = await fetch_message(
+                        self.client, self.chat_id, message_id, deadline=deadline)
+                    break
+                except FLOOD_WAIT_ERRORS as e:
+                    # Recompute at flood time: the fetch may have consumed most of
+                    # the deadline since this call started.
+                    cap = max_flood_wait if deadline is None else deadline.capped(max_flood_wait)
+                    await _wait_for_flood(e, budget, "get_message", cap)
+                    if deadline is not None and deadline.remaining() <= 0:
+                        # The sleep consumed the budget; preserve the flood value
+                        # for the route's 503 Retry-After response.
+                        raise StreamThrottled(flood_wait_seconds(e)) from e
+                except Exception as e:
+                    if isinstance(e, _MESSAGE_CACHE_INVALID_ERRORS):
+                        self._evict_message(message_id)
+                    if isinstance(e, TRANSIENT_STREAM_ERRORS):
+                        raise StreamRetryable(2, f"Telegram did not answer ({type(e).__name__})") from e
+                    logger.debug(f"Error fetching message {message_id}: {e}", exc_info=True)
+                    raise FileNotFound(f"Message {message_id} not found") from e
+
+            if not message or not message.media:
+                self._evict_message(message_id)
+                raise FileNotFound(f"Message {message_id} not found")
+            if generation == self._message_generation(message_id):
+                self._remember_message(message_id, message)
+            return message
+        finally:
+            remaining = self._active_fetches.get(message_id, 1) - 1
+            if remaining <= 0:
+                self._active_fetches.pop(message_id, None)
+            else:
+                self._active_fetches[message_id] = remaining
 
     async def get_message(
         self,
@@ -198,36 +268,27 @@ class ByteStreamer:
         cached = self._cached_message(message_id)
         if cached is not None:
             return cached
-        generation = self._cache_generation
-        budget = budget or FloodBudget()
-        while True:
-            try:
-                message = await fetch_message(
-                    self.client, self.chat_id, message_id, deadline=deadline)
-                break
-            except FLOOD_WAIT_ERRORS as e:
-                # Recompute at flood time: the fetch may have consumed most of
-                # the deadline since this call started.
-                cap = max_flood_wait if deadline is None else deadline.capped(max_flood_wait)
-                await _wait_for_flood(e, budget, "get_message", cap)
-                if deadline is not None and deadline.remaining() <= 0:
-                    # The sleep consumed the budget; preserve the flood value
-                    # for the route's 503 Retry-After response.
-                    raise StreamThrottled(flood_wait_seconds(e)) from e
-            except Exception as e:
-                if isinstance(e, _MESSAGE_CACHE_INVALID_ERRORS):
-                    self._evict_message(message_id)
-                if isinstance(e, TRANSIENT_STREAM_ERRORS):
-                    raise StreamRetryable(2, f"Telegram did not answer ({type(e).__name__})") from e
-                logger.debug(f"Error fetching message {message_id}: {e}", exc_info=True)
-                raise FileNotFound(f"Message {message_id} not found") from e
+        active_budget = budget or FloodBudget()
+        if budget is not None or max_flood_wait is not None or deadline is not None:
+            return await self._fetch_message_uncached(
+                message_id, active_budget, max_flood_wait=max_flood_wait, deadline=deadline
+            )
+        task = self._inflight_messages.get(message_id)
+        if task is None or task.done():
+            task = asyncio.create_task(
+                self._fetch_message_uncached(message_id, active_budget),
+                name=f"fetch_message_{message_id}",
+            )
+            self._inflight_messages[message_id] = task
 
-        if not message or not message.media:
-            self._evict_message(message_id)
-            raise FileNotFound(f"Message {message_id} not found")
-        if generation == self._cache_generation:
-            self._remember_message(message_id, message)
-        return message
+            def _cleanup(done: asyncio.Task[Message]) -> None:
+                if self._inflight_messages.get(message_id) is done:
+                    self._inflight_messages.pop(message_id, None)
+                if not done.cancelled():
+                    done.exception()
+
+            task.add_done_callback(_cleanup)
+        return await asyncio.shield(task)
 
     async def stream_file(
         self,

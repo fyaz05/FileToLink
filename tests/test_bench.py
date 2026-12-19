@@ -287,3 +287,222 @@ def test_flood_log_handler_matches_upload_getfile_wait(monkeypatch):
     ))
     assert metrics.flood_log_waits == 1
     assert metrics.flood_log_seconds == 5.0
+
+
+def test_capacity_safe_text_redacts_database_url_parts(monkeypatch):
+    monkeypatch.setenv(
+        "DATABASE_URL",
+        "mongodb://my%20user:s3cr%2Bt@example.test/db"
+        "?session_token=tok%2B123;aws%5Fsession_token=aws%2F456"
+        "&tlscertificatekeyfilepassword=tlspw%3D7&retryWrites=true",
+    )
+    text = (
+        "my%20user my user s3cr%2Bt s3cr+t "
+        "tok%2B123 tok+123 aws%2F456 aws/456 tlspw%3D7 tlspw=7 retryWrites=true"
+    )
+    redacted = capacity.safe_text(text)
+    for secret in (
+        "my%20user", "my user", "s3cr%2Bt", "s3cr+t",
+        "tok%2B123", "tok+123", "aws%2F456", "aws/456", "tlspw%3D7", "tlspw=7",
+    ):
+        assert secret not in redacted
+    assert "retryWrites=true" in redacted
+
+
+async def test_capacity_request_stream_flags_short_read_and_retry_after():
+    class FakeContent:
+        def __init__(self, chunks):
+            self._chunks = chunks
+
+        async def iter_chunked(self, _size):
+            for chunk in self._chunks:
+                yield chunk
+
+    class FakeResponse:
+        def __init__(self, status, headers, chunks=()):
+            self.status = status
+            self.headers = headers
+            self.content = FakeContent(chunks)
+            self.read_called = False
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_exc):
+            return False
+
+        async def read(self):
+            self.read_called = True
+            return b""
+
+    class FakeSession:
+        def __init__(self, response):
+            self._response = response
+
+        def get(self, _url, headers=None):
+            return self._response
+
+    barrier = capacity.asyncio.Event()
+    barrier.set()
+
+    short_resp = FakeResponse(206, {}, [b"ab", b"c"])
+    status, received, first_byte, _total, error, retry_after = await capacity.request_stream(
+        FakeSession(short_resp), "http://example.test/f", "bytes=0-9", barrier, expected_bytes=10
+    )
+    assert (status, received, error, retry_after) == (206, 3, "ShortRead:3/10", None)
+    assert first_byte is not None
+
+    exact_resp = FakeResponse(206, {}, [b"abc"])
+    status, received, _first, _total, error, retry_after = await capacity.request_stream(
+        FakeSession(exact_resp), "http://example.test/f", "bytes=0-2", barrier, expected_bytes=3
+    )
+    assert (status, received, error, retry_after) == (206, 3, None, None)
+
+    over_resp = FakeResponse(200, {}, [b"abcdef"])
+    status, received, _first, _total, error, retry_after = await capacity.request_stream(
+        FakeSession(over_resp), "http://example.test/f", "bytes=0-2", barrier, expected_bytes=3
+    )
+    assert (status, received, error, retry_after) == (200, 6, "LengthMismatch:6/3", None)
+
+    err_resp = FakeResponse(429, {"Retry-After": "7"})
+    status, received, first_byte, _total, error, retry_after = await capacity.request_stream(
+        FakeSession(err_resp), "http://example.test/f", "bytes=0-9", barrier, expected_bytes=10
+    )
+    assert (status, received, first_byte, error, retry_after) == (429, 0, None, None, "7")
+    assert err_resp.read_called is True
+
+
+def test_capacity_flood_log_handler_parses_scientific_notation(monkeypatch):
+    metrics = capacity.Metrics()
+    monkeypatch.setattr(capacity, "METRICS", metrics)
+    handler = capacity._FloodLogHandler()
+    handler.emit(logging.LogRecord(
+        "pyrogram.session.session", logging.WARNING, __file__, 1,
+        '[bot] Waiting for %s seconds before continuing (required by "upload.GetFile")',
+        ("1.5e2",), None,
+    ))
+    handler.emit(logging.LogRecord(
+        "pyrogram.session.session", logging.WARNING, __file__, 2,
+        '[bot] Waiting for %s seconds before continuing (required by "upload.GetFile")',
+        ("2.5e-1",), None,
+    ))
+    assert metrics.flood_log_waits == 2
+    assert metrics.flood_log_seconds == pytest.approx(150.25)
+
+
+@pytest.mark.parametrize("argv", [
+    ["--chunks", "0"],
+    ["--warmup-clients", "0"],
+    ["--pairs", "bad"],
+    ["--pairs", "0:4"],
+    ["--pairs", "1:0"],
+    ["--pairs", " , "],
+    ["--clients", "bad"],
+    ["--clients", "0"],
+    ["--clients", " , "],
+    ["--streams", "bad"],
+    ["--streams", "0"],
+    ["--streams", " , "],
+])
+def test_capacity_parse_args_rejects_invalid_values(argv):
+    with pytest.raises(SystemExit) as exc_info:
+        capacity.parse_args(argv)
+    assert exc_info.value.code == 2
+
+
+def test_capacity_parse_args_attaches_pair_list():
+    args_pairs = capacity.parse_args(["--message-id", "1", "--pairs", "1:2, 4:8"])
+    assert args_pairs.pair_list == [(1, 2), (4, 8)]
+
+    args_cross = capacity.parse_args(["--message-id", "1", "--clients", "1,2", "--streams", "3,4"])
+    assert args_cross.pair_list == [(1, 3), (1, 4), (2, 3), (2, 4)]
+
+
+def test_capacity_reset_run_resets_peaks_from_active_counts():
+    metrics = capacity.Metrics(
+        rpc_active=2,
+        rpc_peak=9,
+        flood_errors=5,
+        flood_wait_seconds=12.0,
+        flood_log_waits=3,
+        flood_log_seconds=6.0,
+        ra_held=3,
+        ra_held_peak=8,
+        ra_waiters=1,
+        ra_waiters_peak=7,
+        setup_waiters=4,
+        setup_waiters_peak=10,
+        rss_peak_mb=500.0,
+    )
+    metrics.status_counts[206] = 2
+
+    metrics.reset_run(123.4)
+
+    assert metrics.rpc_peak == 2
+    assert metrics.ra_held_peak == 3
+    assert metrics.ra_waiters_peak == 1
+    assert metrics.setup_waiters_peak == 4
+    assert metrics.flood_errors == 0
+    assert metrics.flood_wait_seconds == 0.0
+    assert metrics.flood_log_waits == 0
+    assert metrics.flood_log_seconds == 0.0
+    assert metrics.rss_peak_mb == 123.4
+    assert not metrics.status_counts
+
+
+def test_capacity_print_markdown_includes_new_columns(capsys):
+    row = {
+        "clients": 2,
+        "streams": 4,
+        "ok": 3,
+        "statuses": {206: 4},
+        "errors": {"ShortRead:3/10": 1},
+        "retry_after": {},
+        "rss_peak_mb": 100.5,
+        "rss_delta_mb": 12.0,
+        "getfile_rpc_peak": 5,
+        "read_ahead_held_peak": 2,
+        "read_ahead_waiters_peak": 1,
+        "setup_queue_peak": 1,
+        "ttfb_p50_s": 0.1,
+        "ttfb_p95_s": 0.2,
+        "ttfb_p99_s": 0.3,
+        "total_p95_s": 0.4,
+        "total_p99_s": 0.5,
+        "flood_errors": 2,
+        "flood_wait_seconds": 12.5,
+        "flood_log_waits": 1,
+        "flood_log_seconds": 4.2,
+        "slots_left": {"work": 0, "ra": 1},
+    }
+    meta = {
+        "started_at": "2026-01-01T00:00:00Z",
+        "python": "3.15.0",
+        "wzgram": "1.0",
+        "aiohttp": "3.12",
+        "message_id": 42,
+        "file_size": 1024,
+        "chunks_per_stream": 1,
+        "clients_available": 2,
+    }
+
+    capacity.print_markdown([row], meta)
+    out = capsys.readouterr().out
+    lines = out.splitlines()
+    for column in ("errors", "flood s", "flood log s", "slots left"):
+        assert column in lines[3]
+    for value in ("ShortRead:3/10:1", "12.5", "4.2", "ra:1"):
+        assert value in lines[5]
+
+
+@pytest.mark.parametrize("limits", ["-1", "abc", " , "])
+def test_startup_parse_args_rejects_invalid_limits(limits):
+    with pytest.raises(SystemExit) as exc_info:
+        startup.parse_args(["--limits", limits])
+    assert exc_info.value.code == 2
+
+
+def test_startup_run_tokens_labels_barrier_and_pipelined_unbounded():
+    rows = startup.run_tokens(4, [2, 0], trials=2, seed=1, verify_modes=("overlap",))
+    assert [row["label"] for row in rows] == ["barrier", "limit=2", "pipelined/unbounded"]
+

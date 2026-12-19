@@ -28,6 +28,8 @@ _FALSY = {"false", "0", "no", "f", "n", "off", "disabled"}
 _SCHEME = re.compile(r"^(?:https?|ftp)://", re.IGNORECASE)
 _SEPARATORS = re.compile(r"[,\s;]+")
 _BOT_TOKEN_RE = re.compile(r"[0-9]+:[A-Za-z0-9_-]{20,}(?=\s|$)")
+_ASCII_INT_RE = re.compile(r"-?[0-9]+")
+MULTI_TOKEN_KEY_RE = re.compile(r"^MULTI_TOKEN([0-9]+)$")
 
 
 class ConfigError(ValueError):
@@ -39,7 +41,7 @@ class ConfigError(ValueError):
         super().__init__("; ".join(self.problems))
 
 
-def _strip_matching_quotes(text: str) -> str:
+def strip_matching_quotes(text: str) -> str:
     """Remove one matching quote pair only, then trim again."""
     stripped = text.strip()
     if len(stripped) >= 2 and stripped[0] in "\"'" and stripped[-1] == stripped[0]:
@@ -51,7 +53,7 @@ def clean_env_str(raw: str | None, default: str = "") -> tuple[str, bool]:
     """Strip outer whitespace and a matching quote pair; return (value_or_default, changed)."""
     if raw is None or not raw.strip():
         return default, False
-    cleaned = _strip_matching_quotes(raw)
+    cleaned = strip_matching_quotes(raw)
     if not cleaned:
         return default, False
     return cleaned, cleaned != raw
@@ -77,6 +79,15 @@ def _find_closing_token_quote(stripped: str) -> int:
     quotes_in_comment = 0
     pos = hash_pos + 1
     while (pos := stripped.find(quote, pos)) != -1:
+        if (
+            quote == "'"
+            and pos > 0
+            and pos + 1 < len(stripped)
+            and stripped[pos - 1].isalnum()
+            and stripped[pos + 1].isalnum()
+        ):
+            pos += 1
+            continue
         if quotes_in_comment % 2 == 0 and (
             pos + 1 == len(stripped) or stripped[pos + 1].isspace() or stripped[pos + 1] == "#"
         ):
@@ -155,7 +166,7 @@ def parse_bool_env(raw: str | None, default: bool) -> tuple[bool | None, bool]:
     if raw is None or not raw.strip():
         return default, False
     stripped = raw.strip()
-    text = _strip_matching_quotes(stripped).lower()
+    text = strip_matching_quotes(stripped).lower()
     if text in _TRUTHY or text in _FALSY:
         return (text in _TRUTHY), (raw != stripped or stripped.lower() != text)
     return None, False
@@ -231,6 +242,20 @@ def load_config_env() -> bool:
     return loaded_b64 or loaded_file
 
 
+def parse_int(raw: str, *, minimum: int | None = None,
+              maximum: int | None = None) -> int:
+    """Parse a strict ASCII integer and enforce optional bounds."""
+    text = raw.strip()
+    if not _ASCII_INT_RE.fullmatch(text):
+        raise ValueError("not an ASCII whole number")
+    value = int(text)
+    if minimum is not None and value < minimum:
+        raise ValueError(f"must be at least {minimum}")
+    if maximum is not None and value > maximum:
+        raise ValueError(f"must be at most {maximum}")
+    return value
+
+
 def int_env(name: str, default: int, *, required: bool = False,
             minimum: int | None = None,
             maximum: int | None = None,
@@ -241,21 +266,16 @@ def int_env(name: str, default: int, *, required: bool = False,
         if required:
             PROBLEMS.append(f"{name} is not set")
         return default
-    if not re.fullmatch(r"-?[0-9]+", text):
+    if not _ASCII_INT_RE.fullmatch(text):
         PROBLEMS.append(f"{name} must be a whole number, not {text!r}")
         return default
     try:
-        value = int(text)
-    except ValueError:
-        PROBLEMS.append(f"{name} is too large to parse as a whole number")
-        return default
-    limit = None
-    if minimum is not None and value < minimum:
-        limit = f"at least {minimum}"
-    elif maximum is not None and value > maximum:
-        limit = f"at most {maximum}"
-    if limit is not None:
-        PROBLEMS.append(f"{name} {expectation or f'must be {limit}'}, not {value}".strip())
+        value = parse_int(text, minimum=minimum, maximum=maximum)
+    except ValueError as exc:
+        if "exceeds the limit" in str(exc).lower():
+            PROBLEMS.append(f"{name} is too large to parse as a whole number")
+        else:
+            PROBLEMS.append(f"{name} {expectation or str(exc)}, not {text}".strip())
         return default
     return value
 
@@ -283,18 +303,19 @@ def int_set_env(name: str) -> set[int]:
     raw = os.getenv(name, "")
     if not raw.strip():
         return set()
+    cleaned = strip_matching_quotes(raw)
     result: set[int] = set()
     rejected: list[str] = []
-    for token in _SEPARATORS.split(raw.strip()):
+    for token in _SEPARATORS.split(cleaned):
         if not token:
             continue
         try:
-            result.add(int(token))
+            result.add(parse_int(token))
         except ValueError:
             rejected.append(token)
     if rejected:
         PROBLEMS.append(f"{name} has entries that are not numbers: {', '.join(rejected)}")
-    if "," in raw or ";" in raw:
+    if "," in cleaned or ";" in cleaned:
         CORRECTIONS.append(f"{name} (commas and semicolons read as separators)")
     return result
 
@@ -304,8 +325,8 @@ def mongo_uri_problem(uri: str) -> str | None:
     if not uri:
         return None
     try:
-        # This is the same no-I/O parser AsyncMongoClient uses in its
-        # constructor, including SRV syntax validation without DNS lookups.
+        # Use PyMongo's no-I/O validator instead of public parse_uri(), which
+        # performs DNS SRV/TXT lookups and would block or fail offline.
         from pymongo.uri_parser_shared import _validate_uri
 
         parsed = _validate_uri(uri, validate=True, warn=False, normalize=False)
@@ -323,9 +344,13 @@ def mongo_uri_problem(uri: str) -> str | None:
 
 
 def _valid_port(text: str) -> bool:
-    # str.isdigit() accepts characters such as ² that int() rejects, and an
-    # arbitrarily long digit string can hit Python's integer-conversion limit.
-    return re.fullmatch(r"[0-9]{1,5}", text) is not None and 0 < int(text) <= 65535
+    if len(text) > 5 or not text.isascii() or not text.isdigit():
+        return False
+    try:
+        parse_int(text, minimum=1, maximum=65535)
+    except ValueError:
+        return False
+    return True
 
 
 def is_valid_host(host: str) -> bool:
@@ -347,7 +372,16 @@ def is_valid_host(host: str) -> bool:
     candidate = ascii_host.removesuffix(".")
     if not candidate or len(candidate) > 253:
         return False
-    for label in candidate.split("."):
+    labels = candidate.split(".")
+    if all(label.isascii() and label.isdigit() for label in labels):
+        if ascii_host.endswith("."):
+            return False
+        try:
+            ipaddress.IPv4Address(candidate)
+        except ValueError:
+            return False
+        return True
+    for label in labels:
         if not 1 <= len(label) <= 63 or label.startswith("-") or label.endswith("-"):
             return False
         if not all(char.isalnum() or char in "-_" for char in label):
@@ -358,10 +392,10 @@ def is_valid_host(host: str) -> bool:
 def normalise_host(raw: str) -> tuple[str, int | None, list[str]]:
     """Split host/port; return invalid input unchanged for aggregate reporting."""
     notes: list[str] = []
-    text = _strip_matching_quotes(raw)
+    text = strip_matching_quotes(raw)
     if text != raw.strip():
         notes.append("quotes and spaces")
-    while _SCHEME.match(text):
+    if _SCHEME.match(text):
         text = _SCHEME.sub("", text, count=1)
         notes.append("scheme")
     without_slash = text.rstrip("/")
@@ -374,7 +408,7 @@ def normalise_host(raw: str) -> tuple[str, int | None, list[str]]:
 
     if text.startswith("["):
         closing = text.find("]")
-        if closing < 0:
+        if closing < 0 or "%" in text[:closing + 1]:
             return text, None, notes
         try:
             ipaddress.IPv6Address(text[1:closing])

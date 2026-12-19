@@ -7,7 +7,7 @@ request that arrives over the limit instead of rejecting it.
 import asyncio
 import math
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from collections.abc import Callable
 
 from pyrogram import Client
@@ -15,7 +15,13 @@ from pyrogram.errors import RPCError
 from pyrogram.types import Message
 
 from Thunder.utils.database import db
-from Thunder.utils.flood_wait import FLOOD_WAIT_ERRORS, flood_wait_seconds, sleep_flood_wait, with_flood_retry
+from Thunder.utils.flood_wait import (
+    DEFAULT_MAX_FLOOD_WAIT_SECONDS,
+    FLOOD_WAIT_ERRORS,
+    flood_wait_seconds,
+    sleep_flood_wait,
+    with_flood_retry,
+)
 from Thunder.utils.logger import logger
 from Thunder.utils.messages import (
     MSG_RATE_LIMIT_QUEUE_FULL,
@@ -38,7 +44,7 @@ class RateLimiter:
         self.request_event: asyncio.Event = asyncio.Event()
         self.request_lock: asyncio.Lock = asyncio.Lock()
 
-        self.user_requests: dict[int, deque] = {}
+        self.user_requests: OrderedDict[int, deque] = OrderedDict()
         self.global_requests: deque = deque()
 
         self.processing_times: deque = deque(maxlen=100)
@@ -46,12 +52,21 @@ class RateLimiter:
         self.average_processing_time: float = 1.0
 
         self.auth_cache: dict[int, tuple[bool, float]] = {}
+        self._auth_invalidation_gen: int = 0
         self.auth_cache_ttl_seconds: int = 300
         self.max_auth_cache_size: int = 4096
+        self.max_tracked_keys: int = 8192
 
         self._initialization_error = False
         self._shutdown = False
         self._load_configuration()
+
+    def invalidate_auth_cache(self, user_id: int | None = None) -> None:
+        self._auth_invalidation_gen += 1
+        if user_id is None:
+            self.auth_cache.clear()
+        else:
+            self.auth_cache.pop(user_id, None)
 
     @property
     def is_shutdown(self) -> bool:
@@ -114,10 +129,12 @@ class RateLimiter:
                 return is_auth
             self.auth_cache.pop(user_id, None)
 
+        gen = self._auth_invalidation_gen
         try:
             authorized_user = await db.authorized_users_col.find_one({"user_id": user_id})
             is_auth = bool(authorized_user)
-            self._store_auth_cache(user_id, is_auth, current_time)
+            if self._auth_invalidation_gen == gen:
+                self._store_auth_cache(user_id, is_auth, current_time)
             return is_auth
         except Exception as e:
             logger.error(f"Database error checking authorized user {user_id}: {e}")
@@ -167,7 +184,19 @@ class RateLimiter:
         if record:
             if self.global_rate_limit_enabled:
                 self.global_requests.append(current_time)
-            self.user_requests.setdefault(user_id, deque()).append(current_time)
+            if self.max_tracked_keys > 0:
+                if user_id not in self.user_requests and len(self.user_requests) >= self.max_tracked_keys:
+                    cutoff = current_time - self.rate_limit_period_seconds
+                    stale = [
+                        uid for uid, ts in self.user_requests.items()
+                        if not ts or ts[-1] <= cutoff
+                    ]
+                    for uid in stale:
+                        self.user_requests.pop(uid, None)
+                    while len(self.user_requests) >= self.max_tracked_keys:
+                        self.user_requests.popitem(last=False)
+                self.user_requests.setdefault(user_id, deque()).append(current_time)
+                self.user_requests.move_to_end(user_id)
         return True
 
     async def _requeue_request(self, request_data: dict, queue_type: str) -> bool:
@@ -237,29 +266,50 @@ class RateLimiter:
                         await asyncio.sleep(0.5)
                     continue
 
+                if self._shutdown:
+                    continue
                 logger.debug(f"Processing request for user {user_id} from {queue_type} queue.")
-                start_time = time.time()
+                start_time = time.monotonic()
                 try:
                     await request_data['func'](*request_data['args'], **request_data['kwargs'])
-                    processing_time = time.time() - start_time
+                    processing_time = time.monotonic() - start_time
                     self.processing_times.append(processing_time)
                     if self.processing_times:
                         self.average_processing_time = sum(self.processing_times) / len(self.processing_times)
 
                     file_identifier = request_data.get('file_identifier')
-                    if file_identifier:
+                    if file_identifier and self.max_tracked_keys > 0:
+                        if (
+                            file_identifier not in self.file_processing_times
+                            and len(self.file_processing_times) >= self.max_tracked_keys
+                        ):
+                            self.file_processing_times.pop(next(iter(self.file_processing_times)))
                         file_times = self.file_processing_times.setdefault(file_identifier, deque(maxlen=100))
                         file_times.append(processing_time)
 
                 except FLOOD_WAIT_ERRORS as e:
                     if not self._shutdown:
                         wait = flood_wait_seconds(e)
-                        logger.warning(
-                            f"{type(e).__name__} for user {user_id}, waiting "
-                            f"{wait}s before re-queuing.")
-                        await sleep_flood_wait(e, seconds=wait)
-                        if not self._shutdown:
-                            requeued = await self._requeue_request(request_data, queue_type)
+                        flood_retries = request_data.get('_flood_retries', 0)
+                        if flood_retries >= 3:
+                            logger.warning(
+                                f"{type(e).__name__} for user {user_id} persisted after "
+                                f"{flood_retries} retries; dropping queued request.")
+                            await self._notify_dropped_request(request_data, user_id)
+                        elif wait > DEFAULT_MAX_FLOOD_WAIT_SECONDS:
+                            logger.warning(
+                                f"{type(e).__name__} for user {user_id} requested {wait}s "
+                                f"(exceeds {DEFAULT_MAX_FLOOD_WAIT_SECONDS:.0f}s cap); "
+                                "dropping queued request.")
+                            await self._notify_dropped_request(request_data, user_id)
+                        else:
+                            request_data['_flood_retries'] = flood_retries + 1
+                            logger.warning(
+                                f"{type(e).__name__} for user {user_id}, waiting "
+                                f"{wait}s before re-queuing.")
+                            await sleep_flood_wait(e, seconds=wait)
+                            if not self._shutdown:
+                                requeued = await self._requeue_request(request_data, queue_type)
                 except Exception as e:
                     logger.error(f"Error processing queued request for user {user_id}: {e}", exc_info=True)
                 finally:
@@ -278,6 +328,22 @@ class RateLimiter:
                 if self.is_shutdown:
                     break
                 await asyncio.sleep(5)
+
+    async def _notify_dropped_request(self, request_data: dict, user_id: int) -> None:
+        notification_msg = request_data.get("kwargs", {}).get("notification_msg")
+        if notification_msg is None:
+            return
+        try:
+            await with_flood_retry(
+                lambda: notification_msg.edit_text(
+                    "Request could not be processed due to Telegram rate limits. Please try again later."
+                ),
+                attempts=1,
+            )
+        except Exception as notify_err:
+            logger.debug(
+                f"Could not update queue notification for dropped request (user {user_id}): {notify_err}"
+            )
 
     async def shutdown(self):
         logger.debug("Shutting down rate limiter and clearing queues...")
@@ -331,7 +397,12 @@ class RateLimiter:
 
     async def _calculate_queue_wait(self, user_id: int, effective_processing_time: float) -> float:
         pos_info = await self.get_user_queue_position(user_id)
-        items_ahead = (pos_info['effective_position'] - 1) if pos_info['effective_position'] else 0
+        if pos_info['effective_position']:
+            items_ahead = pos_info['effective_position'] - 1
+        elif pos_info['user_priority'] == 'authorized':
+            items_ahead = pos_info['priority_queue_size']
+        else:
+            items_ahead = pos_info['priority_queue_size'] + pos_info['regular_queue_size']
         return items_ahead * effective_processing_time
 
     @staticmethod

@@ -26,8 +26,10 @@ class FakeSession:
         self.calls = 0
         self.closed = 0
 
-    def get(self, url):
+    def get(self, url, **kwargs):
         self.calls += 1
+        self.last_url = url
+        self.last_kwargs = kwargs
         outcome = self.outcomes.pop(0) if self.outcomes else 200
         if isinstance(outcome, BaseException):
             raise outcome
@@ -37,13 +39,13 @@ class FakeSession:
         self.closed += 1
 
 
-def run_pings(monkeypatch, outcomes, ticks, session_factory=None):
+def run_pings(monkeypatch, outcomes, ticks, session_factory=None, url="https://example.com/"):
     session = FakeSession(outcomes)
     monkeypatch.setattr(
         keepalive.aiohttp, "ClientSession",
         session_factory or (lambda *a, **k: session))
     monkeypatch.setattr(keepalive.Var, "PING_INTERVAL", 0, raising=False)
-    monkeypatch.setattr(keepalive.Var, "URL", "https://example.com/", raising=False)
+    monkeypatch.setattr(keepalive.Var, "URL", url, raising=False)
 
     sleeps = {"n": 0}
 
@@ -146,3 +148,23 @@ def test_cancellation_is_not_swallowed(monkeypatch):
             await keepalive.ping_server()
 
     asyncio.run(main())
+
+
+@pytest.mark.parametrize("url", [
+    "https://example.com",
+    "https://example.com/",
+    "https://example.com///",
+])
+def test_ping_targets_status_without_double_slash_or_redirects(monkeypatch, url):
+    session = run_pings(monkeypatch, [], ticks=1, url=url)
+    assert session.last_url == "https://example.com/status"
+    assert session.last_kwargs == {"allow_redirects": False}
+
+
+@pytest.mark.parametrize("outcome", [503, OSError("boom")])
+def test_ping_warnings_log_the_target_status_url(monkeypatch, outcome):
+    warnings: list[str] = []
+    monkeypatch.setattr(keepalive.logger, "warning", lambda msg, *args, **kwargs: warnings.append(msg))
+    run_pings(monkeypatch, [outcome], ticks=1, url="https://example.com/")
+    assert len(warnings) == 1
+    assert "https://example.com/status" in warnings[0]

@@ -263,9 +263,12 @@ async def test_an_ambiguous_claim_insert_is_reconciled_by_its_owner_token():
             return dict(stored)
 
         async def delete_one(self, query):
+            from types import SimpleNamespace
+
             if stored.get("owner_token") == query.get("owner_token"):
                 stored.clear()
-            return None
+                return SimpleNamespace(deleted_count=1)
+            return SimpleNamespace(deleted_count=0)
 
     locks = Locks()
     instance = database.Database.__new__(database.Database)
@@ -281,7 +284,7 @@ async def test_an_ambiguous_claim_insert_is_reconciled_by_its_owner_token():
     assert acquired is False
     assert other_token is None
 
-    assert await instance.release_file_ingest_claim("uid-1", "wrong-token") is True
+    assert await instance.release_file_ingest_claim("uid-1", "wrong-token") is False
     assert stored, "a foreign token must not release the lease"
     stored["owner_token"] = token
     assert await instance.release_file_ingest_claim("uid-1", token) is True
@@ -336,3 +339,94 @@ def test_pymongo_has_the_csot_support_requirements_ask_for():
     major, minor, patch = (int(part) for part in pymongo.version_tuple[:3])
     assert (major, minor, patch) >= (4, 20, 1)
     assert callable(pymongo.timeout)
+
+
+def test_uri_has_timeout_ms_detects_semicolon_and_query_params():
+    assert database._uri_has_timeout_ms("mongodb://localhost:27017/db?timeoutMS=5000") is True
+    assert database._uri_has_timeout_ms("mongodb://localhost:27017/db?retryWrites=true;timeoutMS=5000") is True
+    assert database._uri_has_timeout_ms("mongodb://localhost:27017/db?retryWrites=true") is False
+
+
+async def test_acquire_claim_reconcile_rejects_expired_claim():
+    expired = database.datetime.datetime.now(database.datetime.UTC) - database.datetime.timedelta(seconds=5)
+
+    class Locks:
+        async def insert_one(self, doc):
+            self.stored = {**doc, "expires_at": expired}
+            raise ExecutionTimeout("write timed out", 50)
+
+        async def find_one(self, _query):
+            return dict(self.stored)
+
+    instance = database.Database.__new__(database.Database)
+    instance.file_ingest_locks_col = cast(AsyncCollection, Locks())
+
+    acquired, owner_token = await instance.acquire_file_ingest_claim("uid-expired")
+    assert acquired is False
+    assert owner_token is None
+
+
+async def test_is_user_authorized_strict_propagates_db_errors():
+    class FailingAuth:
+        async def find_one(self, _query, _projection=None):
+            raise RuntimeError("mongo unavailable")
+
+    instance = database.Database.__new__(database.Database)
+    instance.authorized_users_col = cast(AsyncCollection, FailingAuth())
+
+    with pytest.raises(RuntimeError, match="mongo unavailable"):
+        await instance.is_user_authorized_strict(42)
+
+
+@pytest.mark.parametrize("via_duplicate", [False, True])
+async def test_acquire_claim_reconcile_runs_under_fresh_csot_budget(via_duplicate):
+    seen = {}
+
+    class Locks:
+        async def insert_one(self, _doc):
+            if via_duplicate:
+                raise DuplicateKeyError("claim exists")
+            await asyncio.sleep(0.05)
+            seen["after_write"] = _csot.remaining()
+            raise ExecutionTimeout("write timed out", 50)
+
+        async def find_one_and_update(self, *_args, **_kwargs):
+            await asyncio.sleep(0.05)
+            seen["after_write"] = _csot.remaining()
+            raise ExecutionTimeout("update timed out", 50)
+
+        async def find_one(self, _query):
+            seen["reconcile"] = _csot.remaining()
+            return None
+
+    instance = database.Database.__new__(database.Database)
+    instance.file_ingest_locks_col = cast(AsyncCollection, Locks())
+
+    assert await instance.acquire_file_ingest_claim("uid-reconcile") == (False, None)
+    assert seen["after_write"] is not None
+    assert seen["reconcile"] is not None
+    assert seen["reconcile"] > 0
+    assert seen["reconcile"] > seen["after_write"]
+
+
+async def test_renew_claim_reconcile_runs_under_fresh_csot_budget():
+    seen = {}
+
+    class Locks:
+        async def update_one(self, *_args, **_kwargs):
+            await asyncio.sleep(0.05)
+            seen["after_write"] = _csot.remaining()
+            raise ExecutionTimeout("update timed out", 50)
+
+        async def find_one(self, _query, projection=None):
+            seen["reconcile"] = _csot.remaining()
+            return None
+
+    instance = database.Database.__new__(database.Database)
+    instance.file_ingest_locks_col = cast(AsyncCollection, Locks())
+
+    assert await instance.renew_file_ingest_claim("uid-reconcile", "owner", ttl_seconds=60) is False
+    assert seen["after_write"] is not None
+    assert seen["reconcile"] is not None
+    assert seen["reconcile"] > 0
+    assert seen["reconcile"] > seen["after_write"]

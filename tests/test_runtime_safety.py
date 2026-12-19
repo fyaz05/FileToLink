@@ -443,32 +443,32 @@ def test_logger_and_session_dir_fall_back_when_unwritable(tmp_path, umask):
 
 
 def test_private_fallback_dir_creates_target_and_rejects_file_parent(tmp_path, monkeypatch):
-    import Thunder.bot as bot
+    from Thunder.utils import logger as logger_mod
 
-    monkeypatch.setattr(bot.tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(logger_mod.tempfile, "gettempdir", lambda: str(tmp_path))
     target = tmp_path / "thunder" / "sessions"
-    bot._private_fallback_dir(target)
+    logger_mod.prepare_private_fallback_dir(target)
     assert target.is_dir()
 
     not_a_dir = tmp_path / "file_parent"
     not_a_dir.write_text("x", encoding="utf-8")
     with pytest.raises(OSError, match="not a directory"):
-        bot._private_fallback_dir(not_a_dir / "sessions")
+        logger_mod.prepare_private_fallback_dir(not_a_dir / "sessions")
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX directory modes")
 def test_session_fallback_validates_parent_and_target_modes(tmp_path, monkeypatch):
-    import Thunder.bot as bot
+    from Thunder.utils import logger as logger_mod
 
     base = tmp_path / "tmp"
     base.mkdir()
-    monkeypatch.setattr(bot.tempfile, "gettempdir", lambda: str(base))
+    monkeypatch.setattr(logger_mod.tempfile, "gettempdir", lambda: str(base))
 
     writable_parent = base / "thunder"
     writable_parent.mkdir()
     os.chmod(writable_parent, 0o777)
     with pytest.raises(OSError, match="not private"):
-        bot._private_fallback_dir(writable_parent / "sessions")
+        logger_mod.prepare_private_fallback_dir(writable_parent / "sessions")
     assert not (writable_parent / "sessions").exists()
 
     real_dir = tmp_path / "real"
@@ -477,7 +477,7 @@ def test_session_fallback_validates_parent_and_target_modes(tmp_path, monkeypatc
     writable_parent.rmdir()
     writable_parent.symlink_to(real_dir)
     with pytest.raises(OSError, match="not a directory"):
-        bot._private_fallback_dir(writable_parent / "sessions")
+        logger_mod.prepare_private_fallback_dir(writable_parent / "sessions")
     writable_parent.unlink()
 
     # logger.py can create the parent with 0o755 under default umask; sessions still requires 0o700.
@@ -487,10 +487,10 @@ def test_session_fallback_validates_parent_and_target_modes(tmp_path, monkeypatc
     sessions.mkdir()
     os.chmod(sessions, 0o755)
     with pytest.raises(OSError, match="not private"):
-        bot._private_fallback_dir(sessions)
+        logger_mod.prepare_private_fallback_dir(sessions)
 
     sessions.rmdir()
-    bot._private_fallback_dir(sessions)
+    logger_mod.prepare_private_fallback_dir(sessions)
     assert stat.S_IMODE(sessions.lstat().st_mode) == 0o700
 
 
@@ -551,6 +551,8 @@ def test_docker_entrypoint_forwards_zero_args_flags_and_replacement_commands(tmp
     ("on", True, True),
     (' "yes" ', True, True),
     (' "enabled" ', True, True),
+    ("   ", True, True),
+    ("'  '", True, False),
     ("0", True, False),
     ("off", True, False),
     ("garbage", True, False),
@@ -778,7 +780,9 @@ def test_cleanup_budget_scales_with_host(tmp_path, dyno, expected_budget):
         assert budget + 2 * step_timeout < 30
     else:
         assert drain == 25
-        assert web == 25
+        # aiohttp waits shutdown_timeout for graceful completion and again after cancellation.
+        assert web == 12
+        assert 2 * web < budget
 
 
 def test_cleanup_services_respects_global_deadline(tmp_path):
@@ -1247,3 +1251,158 @@ def test_exec_restart_restores_cwd_when_execv_raises(monkeypatch):
     with pytest.raises(OSError, match="exec failed"):
         admin._exec_restart()
     assert chdirs[-1] == "/original/cwd"
+
+
+def test_thunder_skips_update_when_dyno_set(tmp_path):
+    bash = require_bash()
+    script = tmp_path / "thunder.sh"
+    script.write_text((REPO / "thunder.sh").read_text(encoding="utf-8"),
+                      encoding="utf-8", newline="\n")
+    python = tmp_path / ".venv" / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.write_text(
+        '#!/usr/bin/env bash\nprintf \'%s\\n\' "$*" >> "$CALL_LOG"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    python.chmod(0o755)
+    (tmp_path / ".git").mkdir()
+    call_log = tmp_path / "python-calls.txt"
+    env = runtime_env(
+        CALL_LOG=str(call_log),
+        SELF_UPDATE_ENABLED="1",
+        DYNO="web.1",
+        UPSTREAM_REPO="https://example.invalid/repo.git",
+    )
+
+    result = subprocess.run([bash, str(script), "--check"], cwd=tmp_path, env=env,
+                            capture_output=True, text=True, timeout=30)
+
+    assert result.returncode == 0, result.stderr[-500:]
+    assert call_log.read_text(encoding="utf-8").splitlines() == ["-m Thunder --check"]
+
+
+async def test_shell_command_preserves_command_whitespace(monkeypatch):
+    from Thunder.bot.plugins import admin
+
+    captured = []
+
+    class FakeStatus:
+        async def delete(self):
+            return None
+
+    async def fake_reply(_msg, *, text, **_kwargs):
+        captured.append(("reply", text))
+        return FakeStatus()
+
+    class FakeProc:
+        async def communicate(self):
+            return (b"ok", b"")
+
+    async def fake_subprocess(cmd, **_kwargs):
+        captured.append(("cmd", cmd))
+        return FakeProc()
+
+    msg = SimpleNamespace(
+        text="/shell printf   'a\\tb'   end",
+        command=["shell", "printf", "'a\\tb'", "end"],
+    )
+    monkeypatch.setattr(admin, "reply", fake_reply)
+    monkeypatch.setattr(admin.asyncio, "create_subprocess_shell", fake_subprocess)
+
+    await admin.run_shell_command(None, msg)
+
+    assert ("cmd", "printf   'a\\tb'   end") in captured
+
+
+async def test_shell_command_timeout_kills_and_waits(monkeypatch):
+    from Thunder.bot.plugins import admin
+
+    events = []
+    edits = []
+
+    class FakeStatus:
+        async def edit_text(self, text, **_kwargs):
+            edits.append(text)
+
+        async def delete(self):
+            return None
+
+    async def fake_reply(_msg, **_kwargs):
+        return FakeStatus()
+
+    class FakeProc:
+        def __init__(self):
+            self.stdout = asyncio.StreamReader()
+            self.stderr = asyncio.StreamReader()
+
+        def kill(self):
+            events.append("kill")
+            self.stdout.feed_eof()
+            self.stderr.feed_eof()
+
+        async def wait(self):
+            events.append("wait")
+            return -9
+
+    async def fake_subprocess(_cmd, **_kwargs):
+        return FakeProc()
+
+    msg = SimpleNamespace(text="/shell sleep 10", command=["shell", "sleep", "10"])
+    monkeypatch.setattr(admin, "_SHELL_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(admin, "reply", fake_reply)
+    monkeypatch.setattr(admin.asyncio, "create_subprocess_shell", fake_subprocess)
+
+    await admin.run_shell_command(None, msg)
+
+    assert events == ["kill", "wait"]
+    assert edits
+    assert "timed out after 0.05s" in edits[0]
+
+
+async def test_shell_command_caps_output_and_drains_pipes(monkeypatch):
+    from Thunder.bot.plugins import admin
+
+    replies = []
+
+    class FakeStatus:
+        async def delete(self):
+            return None
+
+    async def fake_reply(_msg, *, text, **_kwargs):
+        replies.append(text)
+        return FakeStatus()
+
+    stdout_reader = asyncio.StreamReader()
+    stdout_reader.feed_data(b"a" * 70000 + b"c" * 70000)
+    stdout_reader.feed_eof()
+    stderr_reader = asyncio.StreamReader()
+    stderr_reader.feed_data(b"b" * 32)
+    stderr_reader.feed_eof()
+
+    class FakeProc:
+        stdout = stdout_reader
+        stderr = stderr_reader
+
+        async def wait(self):
+            return 0
+
+    async def fake_subprocess(_cmd, **_kwargs):
+        return FakeProc()
+
+    msg = SimpleNamespace(text="/shell noisy", command=["shell", "noisy"])
+    monkeypatch.setattr(admin, "_SHELL_MAX_OUTPUT_BYTES", 8)
+    monkeypatch.setattr(admin, "reply", fake_reply)
+    monkeypatch.setattr(admin.asyncio, "create_subprocess_shell", fake_subprocess)
+
+    await admin.run_shell_command(None, msg)
+
+    assert stdout_reader.at_eof()
+    assert stderr_reader.at_eof()
+    assert await stdout_reader.read() == b""
+    assert await stderr_reader.read() == b""
+    assert "a" * 8 in replies[-1]
+    assert "a" * 9 not in replies[-1]
+    assert "b" * 8 in replies[-1]
+    assert "b" * 9 not in replies[-1]
+

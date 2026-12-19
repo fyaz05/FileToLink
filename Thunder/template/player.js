@@ -92,7 +92,14 @@
   // ── Playback failures ────────────────────────────────────────────────────
   const PLAYER_FALLBACK_DELAY_MS = 8000;
   let playbackFailed = false;
+  let fallbackShown = false;
+  let fallbackTimer = null;
   const revealFallback = () => {
+    fallbackShown = true;
+    if (fallbackTimer !== null) {
+      clearTimeout(fallbackTimer);
+      fallbackTimer = null;
+    }
     // The host fills .screen, so hide it or the fallback is clipped below.
     if (player) player.hidden = true;
     if (playerFallback) playerFallback.hidden = false;
@@ -117,7 +124,10 @@
 
   // A failed CDN fetch or integrity check never defines the element; the
   // module is deferred after this script, so the listener is already attached.
-  document.getElementById("moviPlayerScript")?.addEventListener("error", revealFallback);
+  document.getElementById("moviPlayerScript")?.addEventListener("error", () => {
+    playbackFailed = true;
+    revealFallback();
+  });
 
   // ── Track buttons ────────────────────────────────────────────────────────
   /**
@@ -169,10 +179,13 @@
 
   // The player builds its chrome once the source is known, so wait for it.
   if (player) {
-    const fallbackTimer = setTimeout(revealFallback, PLAYER_FALLBACK_DELAY_MS);
+    fallbackTimer = setTimeout(revealFallback, PLAYER_FALLBACK_DELAY_MS);
     const onPlayerReady = () => {
-      clearTimeout(fallbackTimer);
-      if (playbackFailed) {
+      if (fallbackTimer !== null) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+      if (playbackFailed || fallbackShown) {
         revealFallback();
       } else {
         player.hidden = false;
@@ -239,20 +252,47 @@
     };
   };
 
-  const buildAndroidIntent = ({ packageName, title = fileName, fallbackURL }) => {
-    const { scheme, noScheme } = splitUrl(absoluteStreamUrl());
+  const IOS_TEMPLATES = {
+    "ios-vlc": (encoded) => `vlc-x-callback://x-callback-url/stream?url=${encoded}`,
+    "ios-infuse": (encoded) => `infuse://x-callback-url/play?url=${encoded}`,
+    "ios-nplayer": (encoded) => `nplayer://weblink?url=${encoded}`,
+    "ios-outplayer": (encoded) => `outplayer://x-callback-url/play?url=${encoded}`,
+    "ios-oplayer": (encoded) => `oplayer://x-callback-url/play?url=${encoded}`,
+  };
+
+  const DESKTOP_TEMPLATES = {
+    "desktop-vlc": ({ noFragment }) => `vlc://${noFragment}`,
+    "desktop-potplayer": ({ noFragment }) => `potplayer://${noFragment}`,
+    "desktop-iina": ({ encoded }) => `iina://weblink?url=${encoded}`,
+    "desktop-mpv": ({ noFragment }) => `mpv://${noFragment}`,
+    "desktop-kmplayer": ({ noFragment }) => `kmplayer://${noFragment}`,
+  };
+
+  const streamUrlParts = () => {
+    const absolute = absoluteStreamUrl();
+    const { scheme, noScheme } = splitUrl(absolute);
+    return {
+      absolute,
+      encoded: encodeURIComponent(absolute),
+      noFragment: absolute.replace(/#/g, "%23"),
+      scheme,
+      noScheme,
+    };
+  };
+
+  const buildAndroidIntent = (parts, { packageName, title = fileName, fallbackURL }) => {
     const type = intentType(mimeType);
-    const parts = [
-      `intent://${noScheme}#Intent`,
-      `scheme=${encodeURIComponent(scheme)}`,
+    const segments = [
+      `intent://${parts.noScheme}#Intent`,
+      `scheme=${encodeURIComponent(parts.scheme)}`,
       "action=android.intent.action.VIEW",
     ];
-    if (type) parts.push(`type=${type}`);
-    if (packageName) parts.push(`package=${packageName}`);
-    if (title) parts.push(`S.title=${encodeURIComponent(title)}`);
-    if (fallbackURL) parts.push(`S.browser_fallback_url=${encodeURIComponent(fallbackURL)}`);
-    parts.push("end");
-    return parts.join(";");
+    if (type) segments.push(`type=${type}`);
+    if (packageName) segments.push(`package=${packageName}`);
+    if (title) segments.push(`S.title=${encodeURIComponent(title)}`);
+    if (fallbackURL) segments.push(`S.browser_fallback_url=${encodeURIComponent(fallbackURL)}`);
+    segments.push("end");
+    return segments.join(";");
   };
 
   const playStoreUrl = (packageName) =>
@@ -272,44 +312,29 @@
   };
 
   /** Resolves a `data-player` key to the deep link that opens it, or "". */
-  const buildPlayerHref = (playerKey) => {
+  const buildPlayerHref = (playerKey, cachedParts = null) => {
     if (!streamUrl) return "";
-    const absolute = absoluteStreamUrl();
-    const encoded = encodeURIComponent(absolute);
+    const parts = cachedParts || streamUrlParts();
 
-    if (playerKey === "android-chooser") return buildAndroidIntent({ packageName: "", title: fileName });
+    if (playerKey === "android-chooser") return buildAndroidIntent(parts, { packageName: "", title: fileName });
 
     const androidPackage = ANDROID_PACKAGES[playerKey];
     if (androidPackage) {
-      return buildAndroidIntent({
+      return buildAndroidIntent(parts, {
         packageName: androidPackage,
         fallbackURL: playStoreUrl(androidPackage),
       });
     }
 
-    const iosHrefs = {
-      "ios-vlc": `vlc-x-callback://x-callback-url/stream?url=${encoded}`,
-      "ios-infuse": `infuse://x-callback-url/play?url=${encoded}`,
-      "ios-nplayer": `nplayer://weblink?url=${encoded}`,
-      "ios-outplayer": `outplayer://x-callback-url/play?url=${encoded}`,
-      "ios-oplayer": `oplayer://x-callback-url/play?url=${encoded}`,
-    };
-    if (iosHrefs[playerKey]) return iosHrefs[playerKey];
-
-    const noFragment = absolute.replace(/#/g, "%23");
-    const desktopHrefs = {
-      "desktop-vlc": `vlc://${noFragment}`,
-      "desktop-potplayer": `potplayer://${noFragment}`,
-      "desktop-iina": `iina://weblink?url=${encoded}`,
-      "desktop-mpv": `mpv://${noFragment}`,
-      "desktop-kmplayer": `kmplayer://${noFragment}`,
-    };
-    return desktopHrefs[playerKey] || "";
+    if (IOS_TEMPLATES[playerKey]) return IOS_TEMPLATES[playerKey](parts.encoded);
+    if (DESKTOP_TEMPLATES[playerKey]) return DESKTOP_TEMPLATES[playerKey](parts);
+    return "";
   };
 
   const wirePlayerLinks = () => {
+    const parts = streamUrl ? streamUrlParts() : null;
     document.querySelectorAll(".player-link[data-player]").forEach((link) => {
-      const href = buildPlayerHref(link.dataset.player);
+      const href = buildPlayerHref(link.dataset.player, parts);
       if (!href) {
         link.setAttribute("aria-disabled", "true");
         link.setAttribute("tabindex", "-1");

@@ -31,6 +31,38 @@ def first_message(result: Message | Sequence[Message | None] | None) -> Message 
     return next(iter(as_messages(result)), None)
 
 
+_MAX_GET_MESSAGES_IDS = 200
+
+
+async def _fetch_messages_chunk(
+    client: Client,
+    peer: Any,
+    ids: Sequence[int],
+    *,
+    deadline: Deadline | None = None,
+) -> list[Message]:
+    input_ids = [raw.types.InputMessageID(id=message_id) for message_id in ids]
+    if isinstance(peer, raw.types.InputPeerChannel):
+        channel = raw.types.InputChannel(channel_id=peer.channel_id, access_hash=peer.access_hash)
+        rpc: TLObject = raw.functions.channels.GetMessages(channel=channel, id=input_ids)
+    elif isinstance(peer, raw.base.InputChannel):
+        rpc = raw.functions.channels.GetMessages(channel=peer, id=input_ids)
+    else:
+        rpc = raw.functions.messages.GetMessages(id=input_ids)
+
+    if deadline is None:
+        raw_result = await client.invoke(rpc, sleep_threshold=0)
+        return as_messages(await utils.parse_messages(client, raw_result, replies=0))
+    remaining = deadline.remaining()
+    if remaining <= 0:
+        raise TimeoutError("deadline expired before message fetch")
+    async with asyncio.timeout(remaining):
+        raw_result = await client.invoke(rpc, sleep_threshold=0)
+        # Parsing can still resolve peers for incomplete service messages.
+        parsed = await utils.parse_messages(client, raw_result, replies=0)
+    return as_messages(parsed)
+
+
 async def fetch_messages(
     client: Client,
     chat_id: int,
@@ -48,29 +80,23 @@ async def fetch_messages(
     ids = [message_ids] if isinstance(message_ids, int) else list(message_ids)
     if not ids:
         return []
-    # Telegram caps GetMessages at 200 ids; every caller today is well below it.
     if deadline is None:
         peer = await client.resolve_peer(chat_id)
     else:
-        async with asyncio.timeout(max(deadline.remaining(), 0.001)):
+        remaining = deadline.remaining()
+        if remaining <= 0:
+            raise TimeoutError("deadline expired before peer resolution")
+        async with asyncio.timeout(remaining):
             peer = await client.resolve_peer(chat_id)
-    input_ids = [raw.types.InputMessageID(id=message_id) for message_id in ids]
-    if isinstance(peer, raw.types.InputPeerChannel):
-        channel = raw.types.InputChannel(channel_id=peer.channel_id, access_hash=peer.access_hash)
-        rpc: TLObject = raw.functions.channels.GetMessages(channel=channel, id=input_ids)
-    elif isinstance(peer, raw.base.InputChannel):
-        rpc = raw.functions.channels.GetMessages(channel=peer, id=input_ids)
-    else:
-        rpc = raw.functions.messages.GetMessages(id=input_ids)
-
-    if deadline is None:
-        raw_result = await client.invoke(rpc, sleep_threshold=0)
-        return as_messages(await utils.parse_messages(client, raw_result, replies=0))
-    async with asyncio.timeout(max(deadline.remaining(), 0.001)):
-        raw_result = await client.invoke(rpc, sleep_threshold=0)
-        # Parsing can still resolve peers for incomplete service messages.
-        parsed = await utils.parse_messages(client, raw_result, replies=0)
-    return as_messages(parsed)
+    results: list[Message] = []
+    for start in range(0, len(ids), _MAX_GET_MESSAGES_IDS):
+        results.extend(await _fetch_messages_chunk(
+            client,
+            peer,
+            ids[start:start + _MAX_GET_MESSAGES_IDS],
+            deadline=deadline,
+        ))
+    return results
 
 
 async def fetch_message(

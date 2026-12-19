@@ -114,6 +114,18 @@ async def test_image_page_renders_an_image_viewer_and_no_player():
     assert "cinema--fallback" in page
 
 
+async def test_svg_page_offers_download_instead_of_inline_image():
+    page = await render_template.render_media_page(
+        "vector.svg",
+        "https://example.invalid/f/abc/vector.svg?disposition=inline",
+        mime_type="image/svg+xml",
+    )
+
+    assert 'class="non-media"' in page
+    assert 'class="image-viewer"' not in page
+    assert "<img " not in page
+
+
 async def test_non_media_page_offers_a_download():
     page = await render_template.render_media_page(
         "doc.pdf", "https://example.invalid/f/abc/doc.pdf", mime_type="application/pdf"
@@ -148,6 +160,11 @@ async def test_player_is_configured_for_mkv_playback():
         ("noext", "video/mp4", "video"),
         ("noext", "audio/mpeg", "audio"),
         ("noext", "image/png", "image"),
+        ("vector.svg", "image/svg+xml", "other"),
+        ("noext", "image/svg+xml; charset=utf-8", "other"),
+        ("noext", "image/x-svg+xml", "other"),
+        ("noext", "video/foo+xml", "other"),
+        ("noext", "audio/foo+xml", "other"),
         ("doc.pdf", "application/pdf", "other"),
         ("archive.zip", "application/zip", "other"),
         ("noext", "application/octet-stream", "other"),

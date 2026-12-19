@@ -14,8 +14,8 @@ from Thunder.utils.file_properties import (
     fetch_message,
     get_fname,
     get_fsize,
-    get_mime_type,
-    get_uniqid,
+    get_media,
+    mime_from_media,
 )
 from Thunder.utils.flood_wait import (
     DEFAULT_MAX_FLOOD_WAIT_SECONDS,
@@ -59,7 +59,7 @@ _AUDIO_EXTENSIONS = frozenset({
     "mp3", "ogg", "opus", "wav", "wma",
 })
 _IMAGE_EXTENSIONS = frozenset({
-    "avif", "bmp", "gif", "heic", "heif", "ico", "jpeg", "jpg", "png", "svg",
+    "avif", "bmp", "gif", "heic", "heif", "ico", "jpeg", "jpg", "png",
     "tif", "tiff", "webp",
 })
 
@@ -84,7 +84,10 @@ def classify_media(file_name: str, mime_type: str) -> str:
         if extension in extensions:
             return kind
 
-    prefix = (mime_type or "").strip().lower().split("/", 1)[0]
+    media_type = (mime_type or "").split(";", 1)[0].strip().lower()
+    if media_type.endswith("+xml"):
+        return "other"
+    prefix = media_type.split("/", 1)[0]
     return prefix if prefix in {"video", "audio", "image"} else "other"
 
 
@@ -138,7 +141,8 @@ async def render_page(message_id: int, secure_hash: str) -> str:
         if not message or getattr(message, "empty", False):
             raise InvalidHash("Message not found")
 
-        file_unique_id = get_uniqid(message)
+        media = get_media(message)
+        file_unique_id = getattr(media, "file_unique_id", None) if media else None
         file_name = get_fname(message)
 
         if not file_unique_id or file_unique_id[:6] != secure_hash:
@@ -149,8 +153,8 @@ async def render_page(message_id: int, secure_hash: str) -> str:
         return await render_media_page(
             file_name,
             f"{src}?disposition=inline",
-            mime_type=get_mime_type(message),
-            file_size=get_fsize(message),
+            mime_type=mime_from_media(media),
+            file_size=getattr(media, "file_size", 0) if media else get_fsize(message),
         )
     except (InvalidHash, FloodWait, FloodPremiumWait, TimeoutError, MessageIdInvalid):
         # Expected outcomes: the route logs once and maps them to 404/503.

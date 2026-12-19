@@ -4,7 +4,7 @@ The limiter is disabled by default in production, so these tests drive it
 directly with an enabled instance rather than through the bot.
 """
 import asyncio
-from collections import deque
+from collections import OrderedDict, deque
 from types import SimpleNamespace
 from typing import cast
 
@@ -526,4 +526,269 @@ async def test_executor_does_not_replay_batch_when_final_status_edit_floods(limi
     assert len(msg.replies) == 1
     assert status.final_attempts == 2
     assert sleeps == [2]
+    assert limiter.user_queue_counts == {}
+
+
+async def test_invalidate_auth_cache_targeted_and_full(limiter, monkeypatch):
+    auth_state = {1: True, 2: True}
+    queries = []
+
+    async def fake_find_one(query):
+        uid = query["user_id"]
+        queries.append(uid)
+        return {"user_id": uid} if auth_state[uid] else None
+
+    monkeypatch.setattr("Thunder.utils.rate_limiter.db.authorized_users_col.find_one", fake_find_one)
+    assert await limiter.is_authorized_user(1) is True
+    assert await limiter.is_authorized_user(2) is True
+    assert queries == [1, 2]
+
+    auth_state[1] = False
+    auth_state[2] = False
+    limiter.invalidate_auth_cache(999)
+    limiter.invalidate_auth_cache(1)
+    assert await limiter.is_authorized_user(2) is True
+    assert await limiter.is_authorized_user(1) is False
+    assert queries == [1, 2, 1]
+
+    limiter.invalidate_auth_cache(None)
+    assert limiter.auth_cache == {}
+    assert await limiter.is_authorized_user(2) is False
+    assert queries == [1, 2, 1, 2]
+
+
+async def test_user_requests_bounds_tracked_keys_and_prefers_stale_eviction(limiter, monkeypatch):
+    limiter.max_tracked_keys = 3
+    limiter.rate_limit_period_seconds = 60
+    now = 1000.0
+    monkeypatch.setattr("Thunder.utils.rate_limiter.time.time", lambda: now)
+
+    assert await limiter.check_limits(1) is True
+    now = 1050.0
+    assert await limiter.check_limits(2) is True
+    now = 1055.0
+    assert await limiter.check_limits(3) is True
+    now = 1056.0
+    assert await limiter.check_limits(4) is True
+    assert list(limiter.user_requests) == [2, 3, 4]
+
+    limiter.user_requests = OrderedDict({
+        10: deque([1050.0]),
+        20: deque([1000.0]),
+        30: deque([1055.0]),
+    })
+    now = 1061.0
+    assert await limiter.check_limits(40) is True
+    assert list(limiter.user_requests) == [10, 30, 40]
+
+
+async def test_file_processing_times_bounds_tracked_keys(limiter):
+    limiter.max_queue_size = 4
+    limiter.max_tracked_keys = 2
+    limiter.file_processing_times.clear()
+    finished = asyncio.Event()
+    completed = 0
+
+    async def work():
+        nonlocal completed
+        completed += 1
+        if completed == 4:
+            finished.set()
+
+    await limiter.add_to_queue(work, Var.OWNER_ID, "f1")
+    await limiter.add_to_queue(work, Var.OWNER_ID, "f2")
+    await limiter.add_to_queue(work, Var.OWNER_ID, "f3")
+    await limiter.add_to_queue(work, Var.OWNER_ID, "f2")
+
+    task = asyncio.create_task(limiter.request_executor())
+    try:
+        await asyncio.wait_for(finished.wait(), timeout=2.0)
+        await asyncio.sleep(0)
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    assert list(limiter.file_processing_times) == ["f2", "f3"]
+    assert len(limiter.file_processing_times["f2"]) == 2
+
+
+async def test_executor_skips_queued_func_when_shutdown_happens_during_limit_check(limiter, monkeypatch):
+    called = []
+
+    async def fake_priority(_uid):
+        return "regular"
+
+    async def shutdown_during_check(_uid, record=True):
+        await limiter.shutdown()
+        return True
+
+    async def work():
+        called.append(True)
+
+    monkeypatch.setattr(limiter, "get_user_priority", fake_priority)
+    monkeypatch.setattr(limiter, "check_limits", shutdown_during_check)
+    await limiter.add_to_queue(work, NON_OWNER_ID)
+    await asyncio.wait_for(limiter.request_executor(), timeout=2.0)
+
+    assert called == []
+    assert limiter.user_queue_counts == {}
+
+
+async def test_calculate_queue_wait_for_unqueued_users(limiter, monkeypatch):
+    limiter.priority_queue.extend([{"user_id": 1}, {"user_id": 2}])
+    limiter.request_queue.extend([{"user_id": 3}, {"user_id": 4}, {"user_id": 5}])
+
+    async def fake_priority(uid):
+        return "authorized" if uid == NON_OWNER_ID else "regular"
+
+    monkeypatch.setattr(limiter, "get_user_priority", fake_priority)
+    assert await limiter._calculate_queue_wait(NON_OWNER_ID, 4.0) == 8.0
+    assert await limiter._calculate_queue_wait(OTHER_NON_OWNER_ID, 4.0) == 20.0
+
+
+async def test_user_requests_evicts_oldest_last_seen_user(limiter, monkeypatch):
+    limiter.max_tracked_keys = 2
+    limiter.max_requests_per_period = 5
+    now = 1000.0
+    monkeypatch.setattr("Thunder.utils.rate_limiter.time.time", lambda: now)
+
+    assert await limiter.check_limits(1) is True
+    now = 1001.0
+    assert await limiter.check_limits(2) is True
+    now = 1002.0
+    assert await limiter.check_limits(1) is True
+    now = 1003.0
+    assert await limiter.check_limits(3) is True
+    assert list(limiter.user_requests) == [1, 3]
+
+
+async def test_max_tracked_keys_zero_skips_tracking_without_error(limiter):
+    limiter.max_tracked_keys = 0
+    assert await limiter.check_limits(NON_OWNER_ID) is True
+    assert limiter.user_requests == {}
+
+    done = asyncio.Event()
+
+    async def work():
+        done.set()
+
+    await limiter.add_to_queue(work, Var.OWNER_ID, "f1")
+    task = asyncio.create_task(limiter.request_executor())
+    try:
+        await asyncio.wait_for(done.wait(), timeout=2.0)
+        await asyncio.sleep(0)
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+    assert limiter.file_processing_times == {}
+
+
+async def test_invalidate_auth_cache_prevents_in_flight_stale_repopulate(limiter, monkeypatch):
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+
+    async def fake_find_one(query):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            started.set()
+            await release.wait()
+            return None
+        return {"user_id": query["user_id"]}
+
+    monkeypatch.setattr("Thunder.utils.rate_limiter.db.authorized_users_col.find_one", fake_find_one)
+    task = asyncio.create_task(limiter.is_authorized_user(1))
+    await started.wait()
+    limiter.invalidate_auth_cache(1)
+    release.set()
+    assert await task is False
+    assert 1 not in limiter.auth_cache
+    assert await limiter.is_authorized_user(1) is True
+    assert limiter.auth_cache[1][0] is True
+    assert calls == 2
+
+
+async def test_executor_drops_request_after_three_flood_retries_and_updates_notification(limiter, monkeypatch):
+    attempts = 0
+    slept = []
+    edits = []
+    dropped = asyncio.Event()
+
+    class Notification:
+        async def edit_text(self, text):
+            edits.append(text)
+            dropped.set()
+
+    async def always_flood(*_args, **_kwargs):
+        nonlocal attempts
+        attempts += 1
+        raise FloodPremiumWait(value=1)
+
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(delay):
+        slept.append(delay)
+
+    monkeypatch.setattr("Thunder.utils.flood_wait.asyncio.sleep", fake_sleep)
+    await limiter.add_to_queue(always_flood, Var.OWNER_ID, notification_msg=Notification())
+    task = asyncio.create_task(limiter.request_executor())
+    try:
+        await asyncio.wait_for(dropped.wait(), timeout=2.0)
+        await real_sleep(0)
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    assert attempts == 4
+    assert slept == [1, 1, 1]
+    assert len(edits) == 1
+    assert "rate limits" in edits[0].lower()
+    assert limiter.user_queue_counts == {}
+
+
+async def test_executor_drops_request_when_flood_wait_exceeds_cap(limiter, monkeypatch):
+    from Thunder.utils.flood_wait import DEFAULT_MAX_FLOOD_WAIT_SECONDS
+
+    slept = []
+    edits = []
+    dropped = asyncio.Event()
+
+    class Notification:
+        async def edit_text(self, text):
+            edits.append(text)
+            dropped.set()
+
+    async def huge_flood(*_args, **_kwargs):
+        raise FloodPremiumWait(value=int(DEFAULT_MAX_FLOOD_WAIT_SECONDS) + 10)
+
+    real_sleep = asyncio.sleep
+
+    async def fake_sleep(delay):
+        slept.append(delay)
+
+    monkeypatch.setattr("Thunder.utils.flood_wait.asyncio.sleep", fake_sleep)
+    await limiter.add_to_queue(huge_flood, Var.OWNER_ID, notification_msg=Notification())
+    task = asyncio.create_task(limiter.request_executor())
+    try:
+        await asyncio.wait_for(dropped.wait(), timeout=2.0)
+        await real_sleep(0)
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    assert slept == []
+    assert len(edits) == 1
     assert limiter.user_queue_counts == {}

@@ -25,7 +25,7 @@ def _extract_host(site: str) -> str:
     cleaned = (site or "").strip()
     if "://" in cleaned:
         cleaned = cleaned.split("://", 1)[1]
-    host = cleaned.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0].casefold()
+    host = cleaned.split("/", 1)[0].split("\\", 1)[0].split("?", 1)[0].split("#", 1)[0].casefold()
     if host.startswith("["):
         host = host.split("]", 1)[0].lstrip("[")
     else:
@@ -38,9 +38,27 @@ def _host_is(domain: str, *names: str) -> bool:
     return any(host == name or host.endswith(f".{name}") for name in names)
 
 
+_ZERO_WIDTH_CHARS = ("\u200b", "\u200c", "\u200d", "\ufeff")
+_LINKVERTISE_HOSTS = (
+    "link-to.net",
+    "up-to-down.net",
+    "direct-link.net",
+    "file-link.net",
+)
+
+
+def _has_forbidden_chars(text: str) -> bool:
+    return (
+        any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text)
+        or any(zw in text for zw in _ZERO_WIDTH_CHARS)
+    )
+
+
 def _extract_origin(site: str) -> str:
     """Return an https origin (and base path) for a configured domain, or an empty string."""
     raw = (site or "").strip()
+    if not raw or "\\" in raw or _has_forbidden_chars(raw):
+        return ""
     if "://" not in raw:
         raw = f"https://{raw}"
     try:
@@ -52,8 +70,10 @@ def _extract_origin(site: str) -> str:
     if (
         parsed.scheme not in {"http", "https"}
         or not host
+        or port == 0
         or parsed.username is not None
         or parsed.password is not None
+        or not _valid_link_host(host)
     ):
         return ""
     netloc = f"[{host}]" if ":" in host else host
@@ -65,11 +85,15 @@ def _extract_origin(site: str) -> str:
 def _valid_link_host(host: str) -> bool:
     if not host or "%" in host:
         return False
-    try:
-        ipaddress.ip_address(host)
-        return True
-    except ValueError:
-        pass
+    if ":" in host or host[0].isdigit():
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            pass
+        else:
+            if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+                address = address.ipv4_mapped
+            return not (address.is_unspecified or address.is_link_local or address.is_multicast)
     try:
         ascii_host = host.encode("idna").decode("ascii").removesuffix(".")
     except UnicodeError:
@@ -92,7 +116,7 @@ def _normalize_link(value: Any) -> str:
     if not isinstance(value, str):
         return ""
     first_line = next((line.strip() for line in value.splitlines() if line.strip()), "")
-    if not first_line or any(ch.isspace() for ch in first_line):
+    if not first_line or _has_forbidden_chars(first_line):
         return ""
     token = first_line
     if token.lower().startswith(("http://", "https://")):
@@ -107,13 +131,14 @@ def _normalize_link(value: Any) -> str:
         has_explicit_scheme = False
     try:
         parsed = urlparse(token)
-        _ = parsed.port
+        port = parsed.port
     except ValueError:
         return ""
     host = parsed.hostname or ""
     if (
         parsed.scheme not in {"http", "https"}
         or not parsed.netloc
+        or port == 0
         or parsed.username is not None
         or parsed.password is not None
         or not _valid_link_host(host)
@@ -143,6 +168,16 @@ class ShortenerPlugin(ABC):
     # Injected by ShortenerSystem.initialize(); part of every plugin's contract.
     session: Any
     domain: str
+    _cached_origin: str | None = None
+    _cached_key_pair: tuple[str, str] | None = None
+
+    def _quoted_key(self, api_key: str) -> str:
+        cached = self._cached_key_pair
+        if cached is not None and cached[0] == api_key:
+            return cached[1]
+        quoted = quote(api_key, safe="")
+        self._cached_key_pair = (api_key, quoted)
+        return quoted
 
     @classmethod
     @abstractmethod
@@ -176,13 +211,9 @@ class LinkvertisePlugin(ShortenerPlugin):
 
     async def shorten(self, url: str, api_key: str) -> str:
         encoded_url = quote(b64encode(url.encode("utf-8")))
-        key = quote(api_key, safe="")
-        return choice([
-            f"https://link-to.net/{key}/{random() * 1000}/dynamic?r={encoded_url}",
-            f"https://up-to-down.net/{key}/{random() * 1000}/dynamic?r={encoded_url}",
-            f"https://direct-link.net/{key}/{random() * 1000}/dynamic?r={encoded_url}",
-            f"https://file-link.net/{key}/{random() * 1000}/dynamic?r={encoded_url}",
-        ])
+        key = self._quoted_key(api_key)
+        host = choice(_LINKVERTISE_HOSTS)
+        return f"https://{host}/{key}/{random() * 1000}/dynamic?r={encoded_url}"
 
 
 class BitlyPlugin(ShortenerPlugin):
@@ -212,7 +243,7 @@ class OuoIoPlugin(ShortenerPlugin):
         # Ouo has no documented header auth: the key is a path segment.
         response = await self._request(
             "GET",
-            f"https://ouo.io/api/{quote(api_key, safe='')}?s={quote(url, safe='')}",
+            f"https://ouo.io/api/{self._quoted_key(api_key)}?s={quote(url, safe='')}",
         )
         if response.status_code == 200:
             return _normalize_link(response.text) or url
@@ -250,12 +281,12 @@ class GenericShortenerPlugin(ShortenerPlugin):
 
     async def shorten(self, url: str, api_key: str) -> str:
         # Accept a configured value with or without a scheme.
-        origin = _extract_origin(self.domain)
+        origin = self._cached_origin if self._cached_origin is not None else _extract_origin(self.domain)
         if not origin:
             return url
         response = await self._request(
             "GET",
-            f"{origin}/api?api={quote(api_key, safe='')}&url={quote(url, safe='')}",
+            f"{origin}/api?api={self._quoted_key(api_key)}&url={quote(url, safe='')}",
         )
         if response.status_code == 200:
             return _normalize_link(_json_dict(response).get("shortenedUrl", "")) or url
@@ -284,6 +315,8 @@ class ShortenerSystem:
     def begin_close(self) -> None:
         """Mark closed before any awaited cleanup."""
         self._closed = True
+        self.ready = False
+        self.plugin = None
 
     async def initialize(self) -> bool:
         if self._closed:
@@ -317,6 +350,9 @@ class ShortenerSystem:
                 plugin = plugin_class()
                 plugin.session = session
                 plugin.domain = site
+                if isinstance(plugin, GenericShortenerPlugin):
+                    plugin._cached_origin = _extract_origin(site)
+                plugin._quoted_key(api_key)
                 self.session = session
                 self.plugin = plugin
                 self.ready = True
@@ -334,7 +370,7 @@ class ShortenerSystem:
                             "Failed to close shortener session after init failure: "
                             f"{type(close_error).__name__}"
                         )
-                logger.error(f"Failed to initialize ShortenerSystem: {e}", exc_info=True)
+                logger.error(f"Failed to initialize ShortenerSystem: {type(e).__name__}")
                 return False
 
     async def short_url(self, url: str) -> str:

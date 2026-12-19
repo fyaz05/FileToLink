@@ -70,9 +70,8 @@ try:
     from Thunder.utils.commands import set_commands
     from Thunder.utils.database import db
     from Thunder.utils.flood_wait import (
+        DEFAULT_MAX_FLOOD_WAIT_SECONDS,
         FLOOD_WAIT_ERRORS,
-        flood_wait_seconds,
-        sleep_flood_wait,
         with_flood_retry,
     )
     from Thunder.utils.keepalive import ping_server
@@ -96,9 +95,10 @@ PLUGIN_PATH = str(Path(__file__).resolve().parent / "bot" / "plugins" / "*.py")
 VERSION = __version__
 _ON_HEROKU = bool(os.getenv("DYNO"))
 # Fit cleanup inside Heroku's 30s SIGTERM-to-SIGKILL window.
-REQUEST_DRAIN_SECONDS = 12 if _ON_HEROKU else 25
-WEB_SHUTDOWN_TIMEOUT = 12 if _ON_HEROKU else 25
-REQUEST_CANCEL_SECONDS = 5
+# aiohttp waits up to 2 * shutdown_timeout (graceful, then post-cancel).
+REQUEST_DRAIN_SECONDS = 4 if _ON_HEROKU else 25
+WEB_SHUTDOWN_TIMEOUT = 3 if _ON_HEROKU else 12
+REQUEST_CANCEL_SECONDS = 2 if _ON_HEROKU else 5
 CLEANUP_BUDGET_SECONDS = 25 if _ON_HEROKU else 120
 # Bound each step; non-daemon threads still join at interpreter exit.
 SHUTDOWN_STEP_TIMEOUT = 1 if _ON_HEROKU else 30
@@ -155,7 +155,7 @@ def schedule_index_ensure(status: dict) -> asyncio.Task[bool]:
 
 async def import_plugins():
     print("╠════════════════════ IMPORTING PLUGINS ════════════════════╣")
-    plugins = glob.glob(PLUGIN_PATH)
+    plugins = sorted(glob.glob(PLUGIN_PATH))
     if not plugins:
         print("   ▶ No plugins found to import!")
         return 0
@@ -184,7 +184,7 @@ async def import_plugins():
 
         except Exception as e:
             plugin_name = Path(file_path).stem
-            logger.error(f"   ✖ Failed to import plugin {plugin_name}: {e}")
+            logger.error(f"   ✖ Failed to import plugin {plugin_name}: {e}", exc_info=True)
             failed_plugins.append(plugin_name)
 
     print(
@@ -201,14 +201,11 @@ async def notify_owner(message: str) -> None:
     """Send through the primary bot, which is guaranteed to know the owner."""
     if not Var.OWNER_ID:
         return
-    while True:
-        try:
-            await StreamBot.send_message(Var.OWNER_ID, message)
-            return
-        except FLOOD_WAIT_ERRORS as e:
-            wait = flood_wait_seconds(e)
-            logger.debug(f"{type(e).__name__} in owner alert, sleeping for {wait}s")
-            await sleep_flood_wait(e, seconds=wait)
+    await with_flood_retry(
+        lambda: StreamBot.send_message(Var.OWNER_ID, message),
+        attempts=3,
+        max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
+    )
 
 
 async def _close_shortener_cleanup() -> None:
@@ -221,6 +218,7 @@ async def _close_shortener_cleanup() -> None:
 async def _cleanup_services(resources: dict) -> None:
     """Release every resource created during startup, on every exit path."""
     interrupted = False
+    deferred_fatal: BaseException | None = None
     loop = asyncio.get_running_loop()
     deadline = loop.time() + CLEANUP_BUDGET_SECONDS
 
@@ -250,6 +248,9 @@ async def _cleanup_services(resources: dict) -> None:
         nonlocal interrupted
         if limit is None:
             limit = max(remaining(), 1.0) if reserve_db else remaining_for_work()
+        if limit <= 0:
+            logger.warning(f"Cleanup budget exhausted before {name}; skipping")
+            return
         try:
             await asyncio.wait_for(operation(), timeout=limit)
         except TimeoutError:
@@ -268,7 +269,11 @@ async def _cleanup_services(resources: dict) -> None:
 
     app_runner = resources.get("app_runner")
     if app_runner is not None:
-        await step("web server cleanup", app_runner.cleanup)
+        await step(
+            "web server cleanup",
+            app_runner.cleanup,
+            limit=min(WEB_SHUTDOWN_TIMEOUT * 2, remaining_for_work()),
+        )
 
     prewarm = resources.get("prewarm")
     if prewarm is not None:
@@ -284,10 +289,12 @@ async def _cleanup_services(resources: dict) -> None:
     for task in background_tasks:
         if task.get_name() != "request_executor_task" or task.done():
             continue
-        if not await wait_for_task(task, min(REQUEST_DRAIN_SECONDS, remaining_for_work())):
-            logger.warning("Request executor did not drain within %s seconds", REQUEST_DRAIN_SECONDS)
+        drain_limit = min(REQUEST_DRAIN_SECONDS, remaining_for_work())
+        if drain_limit <= 0 or not await wait_for_task(task, drain_limit):
+            logger.warning("Request executor did not drain within %.1f seconds", max(0.0, drain_limit))
             task.cancel()
-            if not await wait_for_task(task, min(REQUEST_CANCEL_SECONDS, remaining_for_work())):
+            cancel_limit = min(REQUEST_CANCEL_SECONDS, remaining_for_work())
+            if cancel_limit <= 0 or not await wait_for_task(task, cancel_limit):
                 logger.error("Request executor did not stop after cancellation; continuing cleanup")
                 continue
         try:
@@ -300,22 +307,42 @@ async def _cleanup_services(resources: dict) -> None:
         except Exception as e:
             logger.error(f"Request executor failed during shutdown: {e}", exc_info=True)
 
-    for task in background_tasks:
-        if task.done() or task.get_name() == "request_executor_task":
-            continue
+    other_tasks = [
+        task for task in background_tasks
+        if not task.done() and task.get_name() != "request_executor_task"
+    ]
+    for task in other_tasks:
         task.cancel()
-        if not await wait_for_task(task, min(REQUEST_CANCEL_SECONDS, remaining_for_work())):
+    if other_tasks:
+        cancel_deadline = loop.time() + min(REQUEST_CANCEL_SECONDS, remaining_for_work())
+        pending_others = set(other_tasks)
+        while pending_others:
+            wait_left = cancel_deadline - loop.time()
+            if wait_left <= 0:
+                break
+            try:
+                done, pending_others = await asyncio.wait(pending_others, timeout=wait_left)
+            except KeyboardInterrupt:
+                interrupted = True
+                for task in pending_others:
+                    task.cancel()
+                continue
+            for task in done:
+                try:
+                    task.result()
+                except asyncio.CancelledError:
+                    pass
+                except KeyboardInterrupt as e:
+                    interrupted = True
+                    logger.error(f"Background task {task.get_name()} was interrupted: {e}", exc_info=True)
+                except Exception as e:
+                    logger.error(f"Error stopping background task {task.get_name()}: {e}", exc_info=True)
+                except BaseException as e:
+                    logger.error(f"Background task {task.get_name()} exited fatally: {e}", exc_info=True)
+                    if deferred_fatal is None:
+                        deferred_fatal = e
+        for task in pending_others:
             logger.error(f"Background task {task.get_name()} did not stop after cancellation")
-            continue
-        try:
-            task.result()
-        except asyncio.CancelledError:
-            pass
-        except KeyboardInterrupt as e:
-            interrupted = True
-            logger.error(f"Background task {task.get_name()} was interrupted: {e}", exc_info=True)
-        except Exception as e:
-            logger.error(f"Error stopping background task {task.get_name()}: {e}", exc_info=True)
 
     await step("broadcast task cleanup", drain_broadcast_tasks)
     await step("client cleanup", cleanup_clients)
@@ -327,7 +354,10 @@ async def _cleanup_services(resources: dict) -> None:
             last_error = None
             for _attempt in range(2):
                 try:
-                    await with_flood_retry(lambda: StreamBot.stop())
+                    await with_flood_retry(
+                        lambda: StreamBot.stop(),
+                        max_wait=min(DEFAULT_MAX_FLOOD_WAIT_SECONDS, remaining_for_work()),
+                    )
                 except (asyncio.CancelledError, *FLOOD_WAIT_ERRORS):
                     raise
                 except (KeyboardInterrupt, Exception) as exc:
@@ -356,18 +386,29 @@ async def _cleanup_services(resources: dict) -> None:
     if not await wait_for_task(shortener_task, shortener_timeout):
         logger.warning("Shortener cleanup timed out during cleanup; continuing")
     await step("database cleanup", close_database, reserve_db=True)
-    # Drain the shared close task before the loop closes.
+    # Drain the shared close task within a bounded window before the loop closes.
     if not shortener_task.done():
         shortener_task.cancel()
     close_task = cancel_shortener_close()
     pending = {shortener_task} if not shortener_task.done() else set()
-    if close_task is not None:
+    if close_task is not None and not close_task.done():
         pending.add(close_task)
     if pending:
-        await asyncio.wait(pending)
+        wait_left = remaining()
+        if wait_left > 0:
+            _, unfinished = await asyncio.wait(pending, timeout=wait_left)
+        else:
+            unfinished = pending
+        if unfinished:
+            logger.warning("Shortener close task did not finish before cleanup deadline")
+    for task in (shortener_task, close_task):
+        if task is not None and task.done() and not task.cancelled():
+            task.exception()
 
     if interrupted:
         raise KeyboardInterrupt
+    if deferred_fatal is not None:
+        raise deferred_fatal
 
 
 async def cleanup_services(resources: dict) -> None:
@@ -384,8 +425,10 @@ async def cleanup_services(resources: dict) -> None:
             interrupted = True
     try:
         cleanup_task.result()
-    except BaseException:
+    except BaseException as exc:
         if cancelled:
+            if not isinstance(exc, asyncio.CancelledError):
+                logger.error(f"Unexpected error during cancelled cleanup: {exc}", exc_info=True)
             raise asyncio.CancelledError from None
         raise
     if interrupted:
@@ -414,24 +457,33 @@ async def _connect_primary():
     return bot_info
 
 
-async def start_secondary_clients(base_report: preflight.Report, summary: dict) -> None:
+async def start_secondary_clients(
+    base_report: preflight.Report,
+    summary: dict,
+    *,
+    should_log=lambda: True,
+) -> None:
     """Start secondary clients after the port is bound; the primary serves meanwhile."""
     secondary_report = preflight.Report()
+    aborted = False
     try:
-        await initialize_clients(secondary_report)
-    except (asyncio.CancelledError, KeyboardInterrupt, GeneratorExit):
-        raise
-    except BaseException as e:
-        # A broken secondary must not take the already-serving bot down.
-        logger.error(f"   ✖ Secondary client initialization failed: {e}", exc_info=True)
-        secondary_report.add("fail", "✖ Secondary client initialization could not finish; see the log.")
-        await cleanup_abandoned_clients()
-    if secondary_report.results:
-        base_report.extend(secondary_report.results)
-        refresh_configuration_summary(summary, base_report)
-        if VERBOSE or secondary_report.warnings or secondary_report.failures:
-            # The bot is already serving, so failures need a fix and a restart, not a crash.
-            logger.info(secondary_report.render(verbose=VERBOSE, corrections=(), diagnostic=True))
+        try:
+            await initialize_clients(secondary_report)
+        except (asyncio.CancelledError, KeyboardInterrupt, GeneratorExit):
+            aborted = True
+            raise
+        except BaseException as e:
+            # A broken secondary must not take the already-serving bot down.
+            logger.error(f"   ✖ Secondary client initialization failed: {e}", exc_info=True)
+            secondary_report.add("fail", "✖ Secondary client initialization could not finish; see the log.")
+            await cleanup_abandoned_clients()
+    finally:
+        if not aborted and secondary_report.results:
+            base_report.extend(secondary_report.results)
+            refresh_configuration_summary(summary, base_report)
+            if should_log() and (VERBOSE or secondary_report.warnings or secondary_report.failures):
+                # The bot is already serving, so failures need a fix and a restart, not a crash.
+                logger.info(secondary_report.render(verbose=VERBOSE, corrections=(), diagnostic=True))
 
 
 async def check_configuration_only():
@@ -489,13 +541,20 @@ def _log_shortener_warnings(results) -> None:
             logger.warning(f"   {text.splitlines()[0]}")
 
 
-async def record_shortener_probe(prewarm: preflight.Prewarm, report, summary: dict) -> None:
+async def record_shortener_probe(
+    prewarm: preflight.Prewarm,
+    report,
+    summary: dict,
+    *,
+    should_log=lambda: True,
+) -> None:
     """Record the prewarmed shortener result without delaying startup."""
     results = await _collect_shortener_results(prewarm, report)
     if results is None:
         return
     refresh_configuration_summary(summary, report)
-    _log_shortener_warnings(results)
+    if should_log():
+        _log_shortener_warnings(results)
 
 
 async def _handle_restart_message() -> None:
@@ -573,17 +632,11 @@ async def _start_services(resources: dict):
     summary = configuration_summary(report)
     report_rendered = False
 
-    async def record_startup_shortener_probe() -> None:
-        results = await _collect_shortener_results(prewarm, report)
-        if results is None:
-            return
-        refresh_configuration_summary(summary, report)
-        if report_rendered:
-            _log_shortener_warnings(results)
-
     if shortener_pending:
         resources["background_tasks"].append(asyncio.create_task(
-            record_startup_shortener_probe(),
+            record_shortener_probe(
+                prewarm, report, summary, should_log=lambda: report_rendered
+            ),
             name="shortener_probe_task",
         ))
 
@@ -616,7 +669,7 @@ async def _start_services(resources: dict):
         raise SystemExit(1) from None
 
     resources["background_tasks"].append(asyncio.create_task(
-        start_secondary_clients(report, summary),
+        start_secondary_clients(report, summary, should_log=lambda: report_rendered),
         name="secondary_clients_task",
     ))
 

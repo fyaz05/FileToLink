@@ -275,7 +275,7 @@ async def test_a_wait_over_the_idle_budget_is_refused_with_its_value(sleeps):
 
 
 async def test_wzgram_internal_flood_waits_share_the_stream_budget(sleeps):
-    logger = logging.getLogger(custom_dl._GET_FILE_LOGGER)
+    logger = logging.getLogger("pyrogram.session.session")
 
     class WzgramLikeClient(FloodingClient):
         async def stream_media(self, target, offset=0, limit=0):
@@ -283,7 +283,11 @@ async def test_wzgram_internal_flood_waits_share_the_stream_budget(sleeps):
                 if alternate_format:
                     logger.warning("WZGram waiting for %s seconds before upload.GetFile", wait)
                 else:
-                    logger.warning(custom_dl._WZGRAM_FLOOD_WAIT_LOG, "test", wait)
+                    logger.warning(
+                        '[%s] Waiting for %s seconds before continuing (required by "upload.GetFile")',
+                        "test",
+                        wait,
+                    )
                 await asyncio.sleep(wait)
 
             await asyncio.create_task(hidden_retry(3))
@@ -301,6 +305,31 @@ async def test_wzgram_internal_flood_waits_share_the_stream_budget(sleeps):
     assert budget.retries == 1
     assert budget.total_wait == 3
     assert sleeps == [3], "the second hidden wait must be rejected before its sleep"
+
+
+async def test_session_logger_filter_charges_get_file_waits_and_ignores_others(sleeps):
+    session_logger = logging.getLogger("pyrogram.session.session")
+    assert custom_dl._charge_wzgram_internal_flood_wait in session_logger.filters
+
+    class SessionLogClient(FloodingClient):
+        async def stream_media(self, target, offset=0, limit=0):
+            session_logger.warning("Waiting for 5 seconds before messages.GetMessages")
+            session_logger.warning(
+                'Waiting for 2 seconds before continuing (required by "upload.GetFile")'
+            )
+            session_logger.warning("Waiting for inf seconds before upload.GetFile")
+            yield b"chunk"
+
+    budget = FloodBudget(max_retries=3, max_seconds=10)
+    client = SessionLogClient(1)
+
+    with pytest.raises(StreamThrottled) as caught:
+        async for _ in streamer_for(client).stream_file(media(), budget=budget):
+            pass
+
+    assert caught.value.retry_after == flood_wait.UNKNOWN_WAIT
+    assert budget.retries == 1
+    assert budget.total_wait == 2
 
 
 async def test_the_setup_deadline_caps_a_flood_before_the_first_chunk(sleeps):
@@ -672,3 +701,199 @@ async def test_exhausted_file_reference_refresh_evicts_the_cached_message(sleeps
     assert got == ["chunk-0", "chunk-1", "chunk-2", "chunk-3"]
     assert len(client.invoke_calls) == 4
     assert FileId.decode(client.stream_targets[-1].document.file_id).file_reference == b"ref-4"
+
+
+async def test_evicting_one_id_does_not_block_caching_another_id(sleeps):
+    class TwoIdClient:
+        me = None
+        is_bot = True
+        message_cache = {}
+
+        def __init__(self):
+            self.started = {1: asyncio.Event(), 2: asyncio.Event()}
+            self.release = asyncio.Event()
+
+        async def resolve_peer(self, chat_id):
+            return raw.types.InputPeerChannel(channel_id=1963752582, access_hash=1)
+
+        async def invoke(self, rpc, sleep_threshold=None):
+            msg_id = rpc.id[0].id
+            self.started[msg_id].set()
+            await self.release.wait()
+            return make_raw_channel_messages(msg_id, file_ref=f"ref-{msg_id}".encode())
+
+    client = TwoIdClient()
+    streamer = streamer_for(client)
+    first = asyncio.create_task(streamer.get_message(1, FloodBudget()))
+    second = asyncio.create_task(streamer.get_message(2, FloodBudget()))
+    await asyncio.wait_for(asyncio.gather(client.started[1].wait(), client.started[2].wait()), timeout=1)
+
+    streamer._evict_message(1)
+    client.release.set()
+    await asyncio.gather(first, second)
+
+    assert 1 not in streamer._message_cache
+    assert 2 in streamer._message_cache
+
+
+async def test_unbudgeted_get_message_deduplicates_concurrent_calls(sleeps):
+    class GatedClient:
+        me = None
+        is_bot = True
+        message_cache = {}
+
+        def __init__(self):
+            self.calls = 0
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def resolve_peer(self, chat_id):
+            return raw.types.InputPeerChannel(channel_id=1963752582, access_hash=1)
+
+        async def invoke(self, rpc, sleep_threshold=None):
+            self.calls += 1
+            self.started.set()
+            await self.release.wait()
+            return make_raw_channel_messages(rpc.id[0].id, file_ref=b"ref-1")
+
+    client = GatedClient()
+    streamer = streamer_for(client)
+    first = asyncio.create_task(streamer.get_message(42))
+    await asyncio.wait_for(client.started.wait(), timeout=1)
+    second = asyncio.create_task(streamer.get_message(42))
+    await asyncio.sleep(0)
+
+    client.release.set()
+    msg1, msg2 = await asyncio.gather(first, second)
+
+    assert msg1 is msg2
+    assert client.calls == 1
+    assert 42 not in streamer._inflight_messages
+    assert streamer._message_cache[42][1] is msg1
+
+
+async def test_eviction_drops_stale_inflight_entry_without_clobbering_newer_fetch(sleeps):
+    class SequencedClient:
+        me = None
+        is_bot = True
+        message_cache = {}
+
+        def __init__(self):
+            self.calls = 0
+            self.started = {1: asyncio.Event(), 2: asyncio.Event()}
+            self.release = {1: asyncio.Event(), 2: asyncio.Event()}
+
+        async def resolve_peer(self, chat_id):
+            return raw.types.InputPeerChannel(channel_id=1963752582, access_hash=1)
+
+        async def invoke(self, rpc, sleep_threshold=None):
+            self.calls += 1
+            call = self.calls
+            self.started[call].set()
+            await self.release[call].wait()
+            return make_raw_channel_messages(rpc.id[0].id, file_ref=f"ref-{call}".encode())
+
+    client = SequencedClient()
+    streamer = streamer_for(client)
+    stale_caller = asyncio.create_task(streamer.get_message(42))
+    await asyncio.wait_for(client.started[1].wait(), timeout=1)
+
+    streamer._evict_message(42)
+    assert 42 not in streamer._inflight_messages
+
+    fresh_caller = asyncio.create_task(streamer.get_message(42))
+    await asyncio.wait_for(client.started[2].wait(), timeout=1)
+    fresh_task = streamer._inflight_messages[42]
+
+    client.release[1].set()
+    stale_msg = await stale_caller
+    assert streamer._inflight_messages.get(42) is fresh_task
+
+    client.release[2].set()
+    fresh_msg = await fresh_caller
+
+    assert client.calls == 2
+    assert FileId.decode(stale_msg.document.file_id).file_reference == b"ref-1"
+    assert FileId.decode(fresh_msg.document.file_id).file_reference == b"ref-2"
+    assert streamer._message_cache[42][1] is fresh_msg
+    assert 42 not in streamer._inflight_messages
+
+
+async def test_cache_generations_is_bounded_and_blocks_aba_after_floor_advance(monkeypatch, sleeps):
+    monkeypatch.setattr(custom_dl, "MESSAGE_CACHE_MAX_ITEMS", 2)
+
+    class GatedClient:
+        me = None
+        is_bot = True
+        message_cache = {}
+
+        def __init__(self):
+            self.started = asyncio.Event()
+            self.release = asyncio.Event()
+
+        async def resolve_peer(self, chat_id):
+            return raw.types.InputPeerChannel(channel_id=1963752582, access_hash=1)
+
+        async def invoke(self, rpc, sleep_threshold=None):
+            msg_id = rpc.id[0].id
+            if msg_id == 1:
+                self.started.set()
+                await self.release.wait()
+            return make_raw_channel_messages(msg_id, file_ref=f"ref-{msg_id}".encode())
+
+    client = GatedClient()
+    streamer = streamer_for(client)
+
+    for idle_id in range(100, 120):
+        streamer._evict_message(idle_id)
+    assert streamer._cache_generations == {}
+
+    stale_task = asyncio.create_task(streamer.get_message(1))
+    await asyncio.wait_for(client.started.wait(), timeout=1)
+    streamer._evict_message(1)
+    for msg_id in range(2, 20):
+        await streamer.get_message(msg_id)
+        streamer._evict_message(msg_id)
+
+    assert len(streamer._cache_generations) <= custom_dl.MESSAGE_CACHE_MAX_ITEMS * 4
+    assert 1 not in streamer._cache_generations
+    assert streamer._evicted_floor >= 1
+
+    client.release.set()
+    await stale_task
+    assert 1 not in streamer._message_cache
+
+
+async def test_inflight_cleanup_retrieves_exception_after_caller_cancellation(sleeps):
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    class FailingClient:
+        me = None
+        is_bot = True
+        message_cache = {}
+
+        async def resolve_peer(self, chat_id):
+            return raw.types.InputPeerChannel(channel_id=1963752582, access_hash=1)
+
+        async def invoke(self, rpc, sleep_threshold=None):
+            started.set()
+            await release.wait()
+            raise MessageIdInvalid()
+
+    streamer = streamer_for(FailingClient())
+    caller = asyncio.create_task(streamer.get_message(42))
+    await asyncio.wait_for(started.wait(), timeout=1)
+    bg_task = streamer._inflight_messages[42]
+    caller.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+
+    release.set()
+    await asyncio.wait({bg_task}, timeout=1)
+    await asyncio.sleep(0)
+    assert bg_task.done()
+    assert not bg_task.cancelled()
+    assert isinstance(bg_task.exception(), FileNotFound)
+    assert 42 not in streamer._inflight_messages
+    assert bg_task._log_traceback is False

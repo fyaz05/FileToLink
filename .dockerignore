@@ -12,6 +12,7 @@
 **/*.session-shm
 **/*.session-wal
 Thunder/logs
+**/logs
 .venv
 venv
 __pycache__
@@ -38,7 +39,8 @@ heroku.yml
 Procfile
 README.md
 AGENTS.md
+.coderabbit.yaml
 VPS.md
 PLAN.md
 log.text
-**/source.tar.gz
+**/*.tar.gz

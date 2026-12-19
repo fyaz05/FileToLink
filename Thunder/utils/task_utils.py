@@ -26,8 +26,13 @@ async def cancel_and_join(
                 cancelled = exc
             for task in pending:
                 task.cancel()
+    fatal: BaseException | None = None
     for task in probes:
         if not task.cancelled():
-            task.exception()
+            exc = task.exception()
+            if exc is not None and not isinstance(exc, Exception) and fatal is None:
+                fatal = exc
     if cancelled is not None:
         raise cancelled
+    if fatal is not None:
+        raise fatal

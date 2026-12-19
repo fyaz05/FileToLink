@@ -1,5 +1,6 @@
 """Report storage-channel access transitions after boot."""
 import asyncio
+import math
 
 from Thunder.utils.logger import logger
 
@@ -68,10 +69,6 @@ class ChannelWatch:
                 return None
             if self._last_delivered_state == BROKEN and self._pending_state != BROKEN:
                 return None
-            if self._pending_state == BROKEN:
-                self._last_message_state = BROKEN
-                self._last_message = self._pending_message
-                return self._last_message
             return self._message(BROKEN)
 
         self.state = HEALTHY
@@ -92,8 +89,12 @@ class ChannelWatch:
 
 async def watch_channel(notify, probe, interval_seconds):
     """Poll for transitions and retry failures; caller skips non-positive intervals."""
-    if interval_seconds <= 0:
-        raise ValueError("interval_seconds must be > 0; 0 disables the watcher")
+    try:
+        is_valid_interval = math.isfinite(interval_seconds) and interval_seconds > 0
+    except OverflowError:
+        is_valid_interval = False
+    if not is_valid_interval:
+        raise ValueError("interval_seconds must be finite and > 0; 0 disables the watcher")
     watcher = ChannelWatch(probe)
     while True:
         try:

@@ -260,3 +260,33 @@ def test_a_failed_notification_is_retried_until_it_lands(monkeypatch):
     assert len(delivered) == 1
     assert "no longer create links" in delivered[0]
     assert calls["notify"] == 3
+
+
+async def test_pending_broken_retry_uses_updated_problem():
+    watcher = ChannelWatch(Probe(["first problem", "updated problem"]))
+    first = await watcher.check_once()
+    assert first is not None
+    assert "first problem" in first
+    watcher.message_undelivered()
+
+    retry = await watcher.check_once()
+    assert retry is not None
+    assert "updated problem" in retry
+    assert "first problem" not in retry
+    assert watcher.problem == "updated problem"
+    watcher.message_delivered()
+    assert await watcher.check_once() is None
+
+
+@pytest.mark.parametrize(
+    "bad_interval", [0, -1, float("nan"), float("inf"), float("-inf"), 10**400, -10**400]
+)
+async def test_watch_channel_rejects_non_positive_or_non_finite_intervals(bad_interval):
+    async def notify(_message):
+        raise AssertionError("notify must not run for an invalid interval")
+
+    async def probe():
+        raise AssertionError("probe must not run for an invalid interval")
+
+    with pytest.raises(ValueError, match="interval_seconds"):
+        await channel_watch.watch_channel(notify, probe, bad_interval)
