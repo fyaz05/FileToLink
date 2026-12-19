@@ -6,6 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, cast
 
 import pytest
 
@@ -506,3 +507,128 @@ def test_startup_run_tokens_labels_barrier_and_pipelined_unbounded():
     rows = startup.run_tokens(4, [2, 0], trials=2, seed=1, verify_modes=("overlap",))
     assert [row["label"] for row in rows] == ["barrier", "limit=2", "pipelined/unbounded"]
 
+
+
+async def test_cleanup_benchmark_closes_secondary_storage_after_cleanup_timeout(monkeypatch):
+    closed = []
+
+    class FakeStorage:
+        conn = object()
+
+    primary = SimpleNamespace(is_initialized=False, is_connected=False, storage=None)
+    secondary = SimpleNamespace(is_initialized=True, is_connected=True, storage=FakeStorage())
+
+    async def failing_cleanup_clients():
+        raise TimeoutError("timed out")
+
+    async def close_storage(client):
+        closed.append(client)
+
+    async def noop():
+        return None
+
+    rt = SimpleNamespace(
+        StreamBot=primary,
+        multi_clients={0: primary, 1: secondary},
+        cleanup_registry={1: secondary},
+        cleanup_clients=failing_cleanup_clients,
+        close_client_storage=close_storage,
+        drain_background_touch_tasks=noop,
+        db=SimpleNamespace(close=noop),
+        close_shortener=noop,
+    )
+    active = SimpleNamespace(orig_get_file=None, orig_read_ahead=None, orig_setup_acquire=None, handler=None)
+    monkeypatch.setattr(capacity, "remove_instrumentation", lambda *_args: None)
+    await capacity._cleanup_benchmark(rt, None, cast(Any, active))
+    assert closed == [secondary, primary]
+
+
+async def test_amain_prints_results_before_returning_nonzero_on_unreleased_slots(monkeypatch, capsys):
+    leaked_row = {
+        "clients": 1,
+        "streams": 2,
+        "ok": 2,
+        "statuses": {206: 2},
+        "errors": {},
+        "retry_after": {},
+        "rss_peak_mb": 100.0,
+        "rss_delta_mb": 1.0,
+        "getfile_rpc_peak": 1,
+        "read_ahead_held_peak": 0,
+        "read_ahead_waiters_peak": 0,
+        "setup_queue_peak": 0,
+        "ttfb_p50_s": 0.1,
+        "ttfb_p95_s": 0.2,
+        "ttfb_p99_s": 0.2,
+        "total_p95_s": 0.3,
+        "total_p99_s": 0.3,
+        "flood_errors": 0,
+        "flood_wait_seconds": 0.0,
+        "flood_log_waits": 0,
+        "flood_log_seconds": 0.0,
+        "slots_left": {"work": 1, "ra": 0},
+    }
+    calls = []
+
+    async def fake_run_scenario(*_args, **_kwargs):
+        calls.append(1)
+        return leaked_row
+
+    async def fake_noop(*_args, **_kwargs):
+        return None
+
+    async def fake_with_flood_retry(call, **_kwargs):
+        return await call()
+
+    class FakeSite:
+        port = 1
+
+        def __init__(self, _runner, _host, _port):
+            pass
+
+        async def start(self):
+            return None
+
+    class FakeRunner:
+        def __init__(self, _app, **_kwargs):
+            pass
+
+        async def setup(self):
+            return None
+
+    class FakeApp:
+        def add_routes(self, _routes):
+            return None
+
+    class FakeReport:
+        failures = ()
+        warnings = ()
+
+    async def fake_fetch_target(_rt, _message_id):
+        return {"secure_hash": "a" * 20, "file_size": 1024}
+
+    monkeypatch.setattr(capacity, "install_instrumentation", lambda _rt: SimpleNamespace())
+    monkeypatch.setattr(capacity, "remove_instrumentation", lambda *_args: None)
+    monkeypatch.setattr(capacity, "fetch_target", fake_fetch_target)
+    monkeypatch.setattr(capacity, "run_scenario", fake_run_scenario)
+    monkeypatch.setattr(capacity, "_cleanup_benchmark", fake_noop)
+
+    rt = SimpleNamespace(
+        pyrogram=SimpleNamespace(__version__="3.1.7"),
+        aiohttp=SimpleNamespace(__version__="3.14.5"),
+        multi_clients={0: object()},
+        StreamBot=SimpleNamespace(start=fake_noop),
+        with_flood_retry=fake_with_flood_retry,
+        preflight=SimpleNamespace(Report=FakeReport),
+        initialize_clients=fake_noop,
+        CHUNK_SIZE=1024,
+        sr=SimpleNamespace(routes=()),
+        web=SimpleNamespace(Application=FakeApp, AppRunner=FakeRunner, TCPSite=FakeSite),
+        Var=SimpleNamespace(BIN_CHANNEL=-1001, WORKERS=1),
+    )
+    args = capacity.parse_args(["--message-id", "1", "--pairs", "1:2, 1:4", "--json"])
+    rc = await capacity.amain(rt, args)
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert len(calls) == 1
+    assert '"work": 1' in out

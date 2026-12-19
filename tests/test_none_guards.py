@@ -1378,7 +1378,7 @@ async def test_a_lost_claim_with_a_failed_competing_lookup_keeps_the_copy(monkey
 
     async def fake_renew(*_args, **_kwargs):
         renewals.append(1)
-        return len(renewals) == 1
+        return False
 
     async def fake_copy(_msg):
         return stored
@@ -1389,16 +1389,21 @@ async def test_a_lost_claim_with_a_failed_competing_lookup_keeps_the_copy(monkey
     async def fake_release(*_args):
         return True
 
+    async def forbid_create(_record):
+        pytest.fail("must not write canonical record after losing claim")
+
     _clear_canonical_caches(canonical_files)
     monkeypatch.setattr(canonical_files, "_get_reusable_canonical_record", fake_reusable)
     monkeypatch.setattr(canonical_files.db, "acquire_file_ingest_claim", fake_claim)
     monkeypatch.setattr(canonical_files.db, "renew_file_ingest_claim", fake_renew)
     monkeypatch.setattr(canonical_files.db, "release_file_ingest_claim", fake_release)
+    monkeypatch.setattr(canonical_files.db, "create_file_record", forbid_create)
     monkeypatch.setattr(canonical_files, "_wait_for_other_worker_canonical_record", broken_competing)
 
     record, stored_msg, reused = await canonical_files.get_or_create_canonical_file(
         as_message(_ingest_source()), fake_copy)
 
+    assert len(renewals) == 1
     assert record is None
     assert stored_msg is stored
     assert reused is False
@@ -1634,8 +1639,8 @@ async def test_a_failed_ban_lookup_refuses_the_request_and_tells_the_user(monkey
 
 
 def test_quote_media_name_encodes_dot_segments():
-    assert bot_utils.quote_media_name(".") == "%2E"
-    assert bot_utils.quote_media_name("..") == "%2E%2E"
+    assert bot_utils.quote_media_name(".") == "_"
+    assert bot_utils.quote_media_name("..") == "_"
     assert bot_utils.quote_media_name("a/b.txt") == "a_b.txt"
 
 
@@ -2371,9 +2376,13 @@ async def test_process_batch_truncates_oversized_chat_title_in_dm_prefix(monkeyp
         from_user=User(id=5, first_name="Ada"),
     )
     await stream.process_batch(as_client(bot), as_message(msg), 1, 1, as_message(FakeStatus()), False)
+    import re
+    from urllib.parse import urlsplit
+
     assert len(bot.sent) == 1
     assert bot_utils.utf16_len(bot.sent[0]["text"]) <= 4096
-    assert "https://example.invalid/" in bot.sent[0]["text"]
+    urls = re.findall(r'https://[^\s"<>]+', bot.sent[0]["text"])
+    assert any(urlsplit(url).hostname == "example.invalid" for url in urls)
 
 
 async def test_list_authorized_chunks_batches_of_200_and_formats_names(monkeypatch):

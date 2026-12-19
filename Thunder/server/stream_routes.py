@@ -477,15 +477,20 @@ class _PreparedMedia(NamedTuple):
 
 
 def _response_content_type(raw_mime: object, normalized_mime: str) -> str:
+    safe_fallback = (
+        normalized_mime
+        if not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in normalized_mime)
+        else "application/octet-stream"
+    )
     if isinstance(raw_mime, str):
         cleaned = raw_mime.strip()
         if (
             cleaned
             and not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned)
-            and cleaned.split(";", 1)[0].strip().lower() == normalized_mime
+            and cleaned.split(";", 1)[0].strip().lower() == safe_fallback
         ):
             return cleaned
-    return normalized_mime
+    return safe_fallback
 
 
 def _prepare_media_request(

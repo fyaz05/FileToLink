@@ -210,18 +210,19 @@ class TestInlineMimePolicy:
         assert normalize_mime_type(raw) == expected
 
     @pytest.mark.parametrize(
-        ("raw", "normalized", "expected"),
+        ("raw", "expected"),
         [
-            ("VIDEO/MP4; codecs=avc1", "video/mp4", "VIDEO/MP4; codecs=avc1"),
-            ("video/mp4\r\nX-Injected: 1", "video/mp4", "video/mp4"),
-            ("video/mp4; codecs=\r\navc1", "video/mp4", "video/mp4"),
-            ("video/mp4\x7f; codecs=avc1", "video/mp4", "video/mp4"),
-            (None, "application/octet-stream", "application/octet-stream"),
+            ("VIDEO/MP4; codecs=avc1", "VIDEO/MP4; codecs=avc1"),
+            ("video/mp4\r\nX-Injected: 1", "application/octet-stream"),
+            ("video/mp4; codecs=\r\navc1", "video/mp4"),
+            ("video/mp4\x7f; codecs=avc1", "application/octet-stream"),
+            (None, "application/octet-stream"),
         ],
     )
     def test_response_content_type_preserves_params_and_rejects_controls(
-        self, raw, normalized, expected
+        self, raw, expected
     ):
+        normalized = normalize_mime_type(raw)
         assert sr._response_content_type(raw, normalized) == expected
 
     @pytest.mark.parametrize(

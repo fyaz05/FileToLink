@@ -32,7 +32,7 @@ _SENSITIVE_URI_PARAMS = (
     "tlscertificatekeyfilepassword",
 )
 _SENSITIVE_PARAM_RE = re.compile(
-    r"(?i)\b(?:" + "|".join(_SENSITIVE_URI_PARAMS) + r")\s*[:=]\s*([^&#;,]+)"
+    r"(?i)\b(?:" + "|".join(_SENSITIVE_URI_PARAMS) + r")\s*[:=]\s*([^&#;]+)"
 )
 
 logging._srcfile = None
@@ -68,12 +68,14 @@ def _database_secrets(uri: str) -> frozenset[str]:
     if not separator:
         return frozenset()
     secrets: set[str] = set()
-    # Split before "?" first so "@" in query values (e.g. ?appName=bot@prod)
-    # cannot turn a host:port authority into user:password. Fall back across
-    # "?" only when an unescaped "?" sat inside a password before "@host".
-    before_query, has_query, query = rest.partition("?")
-    userinfo, at, _host = before_query.rpartition("@")
-    if not at and has_query:
+    # Isolate the authority (before /, ?, #) first so '@' in a DB path or
+    # query value (e.g. /db@tenant or ?appName=bot@prod) never becomes userinfo.
+    # Fall back across delimiters only for an unescaped separator in a password.
+    authority = re.split(r"[/?#]", rest, maxsplit=1)[0]
+    has_query = "?" in rest
+    query = rest.partition("?")[2] if has_query else ""
+    userinfo, at, _host = authority.rpartition("@")
+    if not at and not _looks_like_mongo_host(authority):
         candidate_userinfo, candidate_at, candidate_host = rest.rpartition("@")
         if (
             candidate_at
@@ -247,6 +249,10 @@ for _candidate_dir in dict.fromkeys((LOG_DIR, _fallback_log_dir)):
         file_handler = RotatingFileHandler(
             _candidate_file, maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8"
         )
+        if os.name != "nt":
+            info = os.lstat(_candidate_file)
+            if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid():
+                os.chmod(_candidate_file, 0o600)
         file_handler.setFormatter(formatter)
         LOG_DIR = _candidate_dir
         LOG_FILE = _candidate_file

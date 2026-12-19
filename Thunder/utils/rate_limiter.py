@@ -334,8 +334,11 @@ class RateLimiter:
         if notification_msg is None:
             return
         try:
-            await notification_msg.edit_text(
-                "Request could not be processed due to Telegram rate limits. Please try again later."
+            await with_flood_retry(
+                lambda: notification_msg.edit_text(
+                    "Request could not be processed due to Telegram rate limits. Please try again later."
+                ),
+                max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
             )
         except Exception as notify_err:
             logger.debug(

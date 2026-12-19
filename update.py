@@ -70,6 +70,15 @@ UPSTREAM_REPO, _ = clean_env_str(environ.get("UPSTREAM_REPO"), "")
 UPSTREAM_BRANCH, _ = clean_env_str(environ.get("UPSTREAM_BRANCH"), "main")
 
 
+def _redact_nested(raw: str) -> str:
+    positions = [pos for sep in ("?", "#") if (pos := raw.find(sep)) != -1]
+    if not positions:
+        return raw
+    idx = min(positions)
+    sep = raw[idx]
+    return f"{_redact_nested(raw[:idx])}{sep}{_redact_query_pairs(raw[idx + 1:])}"
+
+
 def _redact_query_pairs(raw: str) -> str:
     if not raw or "=" not in raw:
         return raw
@@ -80,17 +89,21 @@ def _redact_query_pairs(raw: str) -> str:
         if "=" not in item:
             continue
         raw_key, _, _value = item.partition("=")
-        if unquote_plus(raw_key).lower() in _SENSITIVE_QUERY_KEYS:
+        if (
+            "?" not in raw_key
+            and "#" not in raw_key
+            and unquote_plus(raw_key).lower() in _SENSITIVE_QUERY_KEYS
+        ):
             parts[index] = f"{raw_key}=%2A%2A%2A"
             changed = True
+            continue
+        # Preserve route-style prefixes (#foo?token=...) and nested URLs
+        # (?next=https://x?token=...) without splitting a sensitive value.
+        updated = _redact_nested(item)
+        if updated != item:
+            parts[index] = updated
+            changed = True
     return "".join(parts) if changed else raw
-
-
-def _redact_fragment(raw: str) -> str:
-    head, sep, query = raw.partition("?")
-    if not sep:
-        return _redact_query_pairs(raw)
-    return f"{_redact_query_pairs(head)}{sep}{_redact_query_pairs(query)}"
 
 
 def _redact_url(target: str) -> str:
@@ -99,7 +112,7 @@ def _redact_url(target: str) -> str:
     base, query_sep, query = head.partition("?")
     if "://" not in base:
         redacted_query = _redact_query_pairs(query) if query_sep else query
-        redacted_fragment = _redact_fragment(fragment) if frag_sep else fragment
+        redacted_fragment = _redact_query_pairs(fragment) if frag_sep else fragment
         scp_match = _SCP_CREDENTIAL_RE.match(base)
         if scp_match:
             base = f"***@{scp_match.group(1)}"
@@ -119,7 +132,7 @@ def _redact_url(target: str) -> str:
         _auth, host = netloc.rsplit("@", 1)
         netloc = f"***@{host}"
     query = _redact_query_pairs(parsed.query)
-    fragment = _redact_fragment(parsed.fragment)
+    fragment = _redact_query_pairs(parsed.fragment)
     if netloc == parsed.netloc and query == parsed.query and fragment == parsed.fragment:
         return target
     return urlunsplit((parsed.scheme, netloc, parsed.path, query, fragment))
@@ -175,18 +188,15 @@ def _move_file(src: str, dst: str) -> None:
             except OSError:
                 pass
             raise
-        remove(src)
         if os.name != "nt":
-            try:
-                dir_fd = os.open(dst_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
-            except OSError:
-                return
+            # Sync the destination directory before removing the source so any
+            # open/fsync error fails closed and preserves src for recovery.
+            dir_fd = os.open(dst_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
             try:
                 os.fsync(dir_fd)
-            except OSError:
-                pass
             finally:
                 os.close(dir_fd)
+        remove(src)
 
 
 def _recover_config_env() -> None:

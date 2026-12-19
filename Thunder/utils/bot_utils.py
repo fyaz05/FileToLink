@@ -26,7 +26,7 @@ from Thunder.vars import Var
 def quote_media_name(file_name: str) -> str:
     raw = str(file_name).replace("/", "_")
     if raw in (".", ".."):
-        return "%2E" * len(raw)
+        return "_"
     return quote(raw, safe="")
 
 

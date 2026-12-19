@@ -666,9 +666,27 @@ async def _cleanup_benchmark(
                 file=sys.stderr,
             )
 
+    secondary_clients = [
+        client
+        for client in {
+            id(client): client
+            for source in (
+                getattr(rt, "multi_clients", {}),
+                getattr(rt, "cleanup_registry", {}),
+            )
+            for client in list(source.values())
+        }.values()
+        if client is not rt.StreamBot
+    ]
     if runner is not None:
         await step("runner", runner.cleanup)
     await step("clients", rt.cleanup_clients)
+    for client in secondary_clients:
+        if getattr(getattr(client, "storage", None), "conn", None) is not None:
+            await step(
+                "secondary storage",
+                lambda target=client: rt.close_client_storage(target),
+            )
     if getattr(rt.StreamBot, "is_initialized", False) or getattr(rt.StreamBot, "is_connected", False):
         await step("bot stop", lambda: rt.with_flood_retry(lambda: rt.StreamBot.stop()))
     await step("client storage", lambda: rt.close_client_storage(rt.StreamBot))
@@ -736,6 +754,7 @@ async def amain(rt: SimpleNamespace, args: argparse.Namespace) -> int:
             print(f"warmup: {len(warm_ids)} client(s), statuses {format_statuses(dict(METRICS.status_counts))}",
                   file=sys.stderr)
 
+        exit_code = 0
         for client_count, streams in pairs:
             if client_count > len(available_ids):
                 print(f"skip {client_count} clients: only {len(available_ids)} available",
@@ -751,7 +770,8 @@ async def amain(rt: SimpleNamespace, args: argparse.Namespace) -> int:
                   file=sys.stderr, flush=True)
             if any(row["slots_left"].values()):
                 print(f"aborting: unreleased slots {row['slots_left']}", file=sys.stderr)
-                return 1
+                exit_code = 1
+                break
 
         metadata["results"] = results
         if args.json:
@@ -759,7 +779,7 @@ async def amain(rt: SimpleNamespace, args: argparse.Namespace) -> int:
         else:
             print()
             print_markdown(results, metadata)
-        return 0
+        return exit_code
     except Exception as exc:
         print(f"benchmark failed: {type(exc).__name__}: {safe_text(str(exc))}", file=sys.stderr)
         return 1

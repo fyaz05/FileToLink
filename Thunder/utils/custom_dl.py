@@ -303,15 +303,20 @@ class ByteStreamer:
         # that resolved the target itself passes the budget it already spent from.
         budget = budget or FloodBudget()
         policy = _StreamFloodPolicy(budget, max_flood_wait, deadline)
-        token = _active_stream_flood_policy.set(policy)
         stream = self._stream_file_with_policy(
             media_ref, offset, limit, budget, max_flood_wait, deadline, policy)
-        try:
-            async with aclosing(stream):
-                async for chunk in stream:
-                    yield chunk
-        finally:
-            _active_stream_flood_policy.reset(token)
+        async with aclosing(stream):
+            while True:
+                # Reset before yield so closing the generator from another context
+                # (e.g. loop.shutdown_asyncgens on SIGTERM) never raises ValueError.
+                token = _active_stream_flood_policy.set(policy)
+                try:
+                    chunk = await anext(stream)
+                except StopAsyncIteration:
+                    return
+                finally:
+                    _active_stream_flood_policy.reset(token)
+                yield chunk
 
     async def _stream_file_with_policy(
         self,

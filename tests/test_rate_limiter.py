@@ -815,3 +815,26 @@ async def test_send_notification_caps_flood_wait(monkeypatch):
         cast(Client, Bot()), cast(Message, Msg()), "{wait_estimate}{s}", None
     )
     assert result is None
+
+
+async def test_notify_dropped_request_retries_flood_wait(limiter, monkeypatch):
+    attempts = 0
+    edits = []
+    slept = []
+
+    class Notification:
+        async def edit_text(self, text):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise FloodPremiumWait(value=1)
+            edits.append(text)
+
+    async def fake_sleep(delay):
+        slept.append(delay)
+
+    monkeypatch.setattr("Thunder.utils.flood_wait.asyncio.sleep", fake_sleep)
+    await limiter._notify_dropped_request({"kwargs": {"notification_msg": Notification()}}, Var.OWNER_ID)
+    assert attempts == 2
+    assert slept == [1]
+    assert len(edits) == 1

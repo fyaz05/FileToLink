@@ -15,9 +15,11 @@ os.environ.setdefault("BOT_TOKEN", "123456:AA" + "x" * 30)
 os.environ.setdefault("BIN_CHANNEL", "-1001234567890")
 os.environ.setdefault("OWNER_ID", "123456")
 os.environ.setdefault("DATABASE_URL", "mongodb://localhost:27017/thunder_test")
+os.environ.setdefault("NAME", "thunder_test")
 
-# Isolate logs and sessions from the repo and host config.
+# Isolate logs, sessions, and config from the repo and host.
 _test_state_dir = tempfile.mkdtemp(prefix="thunder_test_state_")
+os.environ.setdefault("CONFIG_FILE", os.path.join(_test_state_dir, "missing.env"))
 os.environ["LOG_DIR"] = os.path.join(_test_state_dir, "logs")
 os.environ["SESSION_DIR"] = os.path.join(_test_state_dir, "sessions")
 

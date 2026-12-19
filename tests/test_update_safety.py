@@ -975,6 +975,21 @@ def test_redact_url_masks_credentials_queries_and_invalid_urls():
     assert module._redact_url(
         "https://example.com/r?token=abc?def"
     ) == "https://example.com/r?token=%2A%2A%2A"
+    assert module._redact_url(
+        "https://example.test/repo.git#token=prefix?private-suffix"
+    ) == "https://example.test/repo.git#token=%2A%2A%2A"
+    assert module._redact_url(
+        "https://example.com/r#route?next=/x?token=s1"
+    ) == "https://example.com/r#route?next=/x?token=%2A%2A%2A"
+    assert module._redact_url(
+        "https://example.com/r#a=1?b=2#token=s1"
+    ) == "https://example.com/r#a=1?b=2#token=%2A%2A%2A"
+    assert module._redact_url(
+        "https://example.com/r#a=1#token=s1?suf"
+    ) == "https://example.com/r#a=1#token=%2A%2A%2A"
+    assert module._redact_url(
+        "https://example.com/r?next=https://evil.test/?token=s1"
+    ) == "https://example.com/r?next=https://evil.test/?token=%2A%2A%2A"
 
 
 def test_local_state_collision_detects_generated_ancestor(tmp_path, monkeypatch):
@@ -1188,3 +1203,59 @@ def test_run_update_handles_rollback_oserror_before_install(tmp_path, monkeypatc
     assert module._run_update("https://example.invalid/repo.git", "main") is False
     assert any("Rollback failed" in msg for msg in errors)
     assert (app / "config.env").read_text(encoding="utf-8") == "KEEP=1\n"
+
+
+def test_move_file_exdev_syncs_dir_before_removing_source_and_fails_closed(tmp_path, monkeypatch):
+    import errno
+    from types import SimpleNamespace
+
+    src = tmp_path / "src.env"
+    dst = tmp_path / "dst.env"
+    src.write_text("KEEP=1\n", encoding="utf-8")
+    module = load_update()
+    real_replace = module.replace
+    events = []
+
+    def fake_replace(a, b):
+        if a == str(src):
+            raise OSError(errno.EXDEV, "cross-device link")
+        events.append("replace")
+        return real_replace(a, b)
+
+    def fake_remove(target):
+        events.append(("remove", target))
+        raise AssertionError("remove must not run when dir fsync fails")
+
+    def fake_open(target, _flags):
+        events.append(("open", target))
+        return 123
+
+    def fake_fsync(fd):
+        if fd == 123:
+            events.append(("fsync", fd))
+            raise OSError(errno.EIO, "io error")
+        return os.fsync(fd)
+
+    def fake_close(fd):
+        events.append(("close", fd))
+
+    monkeypatch.setattr(module, "replace", fake_replace)
+    monkeypatch.setattr(module, "remove", fake_remove)
+    monkeypatch.setattr(
+        module,
+        "os",
+        SimpleNamespace(
+            name="posix",
+            fdopen=os.fdopen,
+            fsync=fake_fsync,
+            open=fake_open,
+            close=fake_close,
+            O_RDONLY=0,
+            O_DIRECTORY=0,
+        ),
+    )
+
+    with pytest.raises(OSError, match="io error"):
+        module._move_file(str(src), str(dst))
+    assert src.read_text(encoding="utf-8") == "KEEP=1\n"
+    assert events == ["replace", ("open", str(tmp_path)), ("fsync", 123), ("close", 123)]

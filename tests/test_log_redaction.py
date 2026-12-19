@@ -239,3 +239,33 @@ def test_ensure_private_dir_tree_sets_0700_on_created_dirs_only(tmp_path):
     assert stat.S_IMODE(existing.stat().st_mode) == 0o755
     assert stat.S_IMODE(child.stat().st_mode) == 0o700
     assert stat.S_IMODE(leaf.stat().st_mode) == 0o700
+
+
+def test_database_secrets_handles_at_in_path_and_comma_in_tls_password():
+    uri = (
+        "mongodb://alice:my_secret_pw@db.example:27017/db@tenant"
+        "?tlsCertificateKeyFilePassword=left,right&retryWrites=true"
+    )
+    secrets = logger_mod._database_secrets(uri)
+    assert "my_secret_pw" in secrets
+    assert "my_secret_pw@db.example:27017/db" not in secrets
+    assert "left,right" in secrets
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits are not enforced on Windows")
+def test_logger_bot_file_mode_is_0600(tmp_path):
+    import subprocess
+    import sys
+
+    log_dir = tmp_path / "logs"
+    code = (
+        "import os, stat\n"
+        f"os.environ['LOG_DIR'] = {str(log_dir)!r}\n"
+        "from Thunder.utils import logger as lg\n"
+        "lg.logger.info('probe')\n"
+        "lg.listener.stop()\n"
+        f"print(oct(stat.S_IMODE(os.stat({str(log_dir / 'bot.txt')!r}).st_mode)))\n"
+    )
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip().splitlines()[-1] == "0o600"

@@ -897,3 +897,31 @@ async def test_inflight_cleanup_retrieves_exception_after_caller_cancellation(sl
     assert isinstance(bg_task.exception(), FileNotFound)
     assert 42 not in streamer._inflight_messages
     assert bg_task._log_traceback is False
+
+
+async def test_stream_file_close_from_different_context_does_not_raise():
+    import contextvars
+    from types import SimpleNamespace
+
+    class TwoChunkStreamer(custom_dl.ByteStreamer):
+        async def _stream_file_with_policy(
+            self,
+            media_ref,
+            offset,
+            limit,
+            budget,
+            max_flood_wait,
+            deadline,
+            policy,
+        ):
+            assert custom_dl._active_stream_flood_policy.get() is policy
+            yield b"chunk-1"
+            yield b"chunk-2"
+
+    streamer = TwoChunkStreamer(cast(Client, SimpleNamespace(is_bot=True)))
+    gen = streamer.stream_file(1)
+    assert await anext(gen) == b"chunk-1"
+    assert custom_dl._active_stream_flood_policy.get() is None
+
+    other_ctx = contextvars.copy_context()
+    await asyncio.create_task(gen.aclose(), context=other_ctx)

@@ -92,10 +92,8 @@
   // ── Playback failures ────────────────────────────────────────────────────
   const PLAYER_FALLBACK_DELAY_MS = 8000;
   let playbackFailed = false;
-  let fallbackShown = false;
   let fallbackTimer = null;
   const revealFallback = () => {
-    fallbackShown = true;
     if (fallbackTimer !== null) {
       clearTimeout(fallbackTimer);
       fallbackTimer = null;
@@ -185,7 +183,7 @@
         clearTimeout(fallbackTimer);
         fallbackTimer = null;
       }
-      if (playbackFailed || fallbackShown) {
+      if (playbackFailed) {
         revealFallback();
       } else {
         player.hidden = false;
