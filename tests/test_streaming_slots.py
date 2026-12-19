@@ -4,6 +4,7 @@ Runs a real aiohttp server on localhost and drives it with a real client, so
 the assertions cover the path a user actually takes rather than a mock of it.
 """
 import asyncio
+import gzip
 from types import SimpleNamespace
 
 import aiohttp
@@ -432,16 +433,21 @@ async def test_conditional_get_respects_capacity(server):
 
 
 async def test_disposition_is_part_of_the_etag(server):
-    base, _ = server
+    base, holder = server
+    holder["canonical_record"]["mime_type"] = "video/mp4"
     root = base.rsplit("/", 1)[0]
     canonical = f"{root}/f/{'a' * 20}/video.mp4"
     async with aiohttp.ClientSession() as session:
         async with session.get(canonical) as response:
             attachment_etag = response.headers["ETag"]
+            assert response.headers["Content-Disposition"].startswith("attachment;")
+            assert "Content-Security-Policy" not in response.headers
             await response.read()
         async with session.get(f"{canonical}?disposition=inline") as response:
             inline_etag = response.headers["ETag"]
             assert response.headers["Content-Disposition"].startswith("inline;")
+            # default-src 'none' breaks Chromium's native MediaDocument playback.
+            assert response.headers["Content-Security-Policy"] == "sandbox"
             await response.read()
         # An attachment validator must not revalidate the inline representation.
         async with session.get(
@@ -449,9 +455,336 @@ async def test_disposition_is_part_of_the_etag(server):
             headers={"If-None-Match": attachment_etag},
         ) as response:
             assert response.status == 200
+            assert response.headers["Content-Security-Policy"] == sr.INLINE_MEDIA_CSP
             await response.read()
     assert attachment_etag != inline_etag
     await wait_for_release()
+
+
+@pytest.mark.parametrize(
+    "mime_type",
+    [
+        "video/mp4",
+        "audio/mpeg",
+        "image/png",
+        "VIDEO/MP4 ; codecs=avc1",
+    ],
+)
+async def test_safe_inline_media_sets_csp_on_all_responses(server, mime_type):
+    base, holder = server
+    holder["canonical_record"]["mime_type"] = mime_type
+    root = base.rsplit("/", 1)[0]
+    canonical = f"{root}/f/{'a' * 20}/video.mp4?disposition=inline"
+    async with aiohttp.ClientSession() as session:
+        async with session.get(canonical) as response:
+            assert response.status == 200
+            assert response.headers["Content-Type"] == mime_type
+            assert response.headers["Content-Disposition"].startswith("inline;")
+            assert response.headers["Content-Security-Policy"] == sr.INLINE_MEDIA_CSP
+            etag = response.headers["ETag"]
+            await response.read()
+
+        async with session.get(canonical, headers={"Range": "bytes=0-99"}) as response:
+            assert response.status == 206
+            assert response.headers["Content-Range"] == f"bytes 0-99/{FILE_SIZE}"
+            assert response.headers["Content-Disposition"].startswith("inline;")
+            assert response.headers["Content-Security-Policy"] == sr.INLINE_MEDIA_CSP
+            assert len(await response.read()) == 100
+
+        async with session.head(canonical, headers={"Range": "bytes=0-99"}) as response:
+            assert response.status == 200
+            assert "Content-Range" not in response.headers
+            assert response.headers["Content-Length"] == str(FILE_SIZE)
+            assert response.headers["Content-Disposition"].startswith("inline;")
+            assert response.headers["Content-Security-Policy"] == sr.INLINE_MEDIA_CSP
+
+        for method in ("GET", "HEAD"):
+            async with session.request(method, canonical, headers={"If-None-Match": etag}) as response:
+                assert response.status == 304
+                assert response.headers["ETag"] == etag
+                assert response.headers["Content-Security-Policy"] == sr.INLINE_MEDIA_CSP
+                assert "Content-Disposition" not in response.headers
+                assert "Content-Type" not in response.headers
+                assert "Content-Range" not in response.headers
+                assert await response.read() == b""
+    await wait_for_release()
+
+
+@pytest.mark.parametrize(
+    "mime_type",
+    [
+        "image/svg+xml",
+        "IMAGE/SVG+XML; charset=utf-8",
+        "image/x-svg+xml",
+        "video/foo+xml",
+        "text/html",
+        "application/xhtml+xml",
+        "text/xml",
+        "application/javascript",
+        "application/pdf",
+        "application/octet-stream",
+        "",
+        "   ",
+        "; charset=utf-8",
+        ";video/mp4",
+        None,
+        "video/",
+        "video/*",
+        "image/png/extra",
+        "notamime",
+    ],
+)
+async def test_unsafe_inline_request_falls_back_to_attachment(server, mime_type):
+    base, holder = server
+    holder["canonical_record"]["mime_type"] = mime_type
+    root = base.rsplit("/", 1)[0]
+    canonical = f"{root}/f/{'a' * 20}/file"
+    async with aiohttp.ClientSession() as session:
+        async with session.get(canonical) as default_resp:
+            default_etag = default_resp.headers["ETag"]
+            assert default_resp.headers["Content-Disposition"].startswith("attachment;")
+            assert "Content-Security-Policy" not in default_resp.headers
+            if mime_type in ("", "   ", "; charset=utf-8", ";video/mp4", None):
+                assert default_resp.headers["Content-Type"] == "application/octet-stream"
+            await default_resp.read()
+
+        async with session.get(f"{canonical}?disposition=inline") as inline_resp:
+            assert inline_resp.headers["ETag"] == default_etag
+            assert inline_resp.headers["Content-Disposition"].startswith("attachment;")
+            assert "Content-Security-Policy" not in inline_resp.headers
+            await inline_resp.read()
+
+        async with session.get(
+            f"{canonical}?disposition=inline",
+            headers={"If-None-Match": default_etag},
+        ) as cached_resp:
+            assert cached_resp.status == 304
+            assert cached_resp.headers["ETag"] == default_etag
+            assert "Content-Security-Policy" not in cached_resp.headers
+            assert await cached_resp.read() == b""
+    await wait_for_release()
+
+
+async def test_forced_attachment_head_and_range(server):
+    base, holder = server
+    holder["canonical_record"]["mime_type"] = "text/html"
+    root = base.rsplit("/", 1)[0]
+    canonical = f"{root}/f/{'a' * 20}/page.html?disposition=inline"
+    async with aiohttp.ClientSession() as session:
+        async with session.head(canonical) as response:
+            assert response.status == 200
+            assert response.headers["Content-Disposition"].startswith("attachment;")
+            assert "Content-Security-Policy" not in response.headers
+            assert response.headers["Content-Length"] == str(FILE_SIZE)
+
+        async with session.get(canonical, headers={"Range": "bytes=0-63"}) as response:
+            assert response.status == 206
+            assert response.headers["Content-Range"] == f"bytes 0-63/{FILE_SIZE}"
+            assert response.headers["Content-Disposition"].startswith("attachment;")
+            assert "Content-Security-Policy" not in response.headers
+            assert len(await response.read()) == 64
+    await wait_for_release()
+
+
+async def test_legacy_route_inline_preserves_content_type_and_normalizes_fallback_ext(server, monkeypatch):
+    base, holder = server
+    monkeypatch.setattr(
+        holder["streamer"],
+        "get_file_info_sync",
+        lambda _msg: {
+            "message_id": 1,
+            "file_size": FILE_SIZE,
+            "mime_type": "VIDEO/MP4; codecs=avc1",
+            "file_unique_id": "abcdef123456",
+        },
+    )
+    async with aiohttp.ClientSession() as session:
+        async with session.get(f"{base}?disposition=inline") as response:
+            assert response.status == 200
+            assert response.headers["Content-Type"] == "VIDEO/MP4; codecs=avc1"
+            assert response.headers["Content-Disposition"].startswith("inline;")
+            assert 'filename="file_abcdef12.mp4"' in response.headers["Content-Disposition"]
+            assert response.headers["Content-Security-Policy"] == sr.INLINE_MEDIA_CSP
+            await response.read()
+    await wait_for_release()
+
+
+@pytest.mark.parametrize(
+    ("header_value", "expected_status"),
+    [
+        ("*", 304),
+        (' "*" ', 200),
+        ('W/"*"', 200),
+        ('"a", "*"', 200),
+    ],
+)
+async def test_if_none_match_handles_quoted_asterisk_strictly(server, header_value, expected_status):
+    base, _ = server
+    root = base.rsplit("/", 1)[0]
+    canonical = f"{root}/f/{'a' * 20}/video.mp4"
+    async with aiohttp.ClientSession() as session:
+        async with session.get(canonical, headers={"If-None-Match": header_value}) as response:
+            assert response.status == expected_status
+            await response.read()
+    await wait_for_release()
+
+
+@pytest.mark.parametrize(
+    ("asset_name", "expected_type"),
+    [
+        ("player.js", "application/javascript; charset=utf-8"),
+        ("player.css", "text/css; charset=utf-8"),
+    ],
+)
+async def test_player_asset_negotiation_and_conditional_requests(server, asset_name, expected_type):
+    base, _ = server
+    root = base.rsplit("/", 1)[0]
+    asset_url = f"{root}/assets/{asset_name}"
+    async with aiohttp.ClientSession(auto_decompress=False) as session:
+        async with session.get(asset_url, headers={"Accept-Encoding": "identity"}) as id_resp:
+            assert id_resp.status == 200
+            identity_body = await id_resp.read()
+            id_etag = id_resp.headers["ETag"]
+            assert id_resp.headers["Content-Type"] == expected_type
+            assert "Content-Encoding" not in id_resp.headers
+            assert id_resp.headers["Cache-Control"] == sr.ASSET_CACHE_CONTROL
+            assert id_resp.headers["Vary"] == "Accept-Encoding"
+            assert id_resp.headers["X-Content-Type-Options"] == "nosniff"
+            assert identity_body
+
+        async with session.get(asset_url, headers={"Accept-Encoding": "gzip"}) as gz_resp:
+            assert gz_resp.status == 200
+            assert gz_resp.headers["Content-Type"] == expected_type
+            assert gz_resp.headers["Content-Encoding"] == "gzip"
+            gz_etag = gz_resp.headers["ETag"]
+            assert gz_etag != id_etag
+            assert gz_resp.headers["Vary"] == "Accept-Encoding"
+            assert gz_resp.headers["X-Content-Type-Options"] == "nosniff"
+            assert gzip.decompress(await gz_resp.read()) == identity_body
+
+        for encoding in (
+            "gzip;q=0",
+            "gzip; q=0.000",
+            "gzip;q=0, *;q=1",
+            "gzip;q=0.5, identity;q=1",
+            "identity;q=1, *;q=0",
+            "notgzip",
+            "br",
+        ):
+            async with session.get(asset_url, headers={"Accept-Encoding": encoding}) as resp:
+                assert resp.status == 200
+                assert "Content-Encoding" not in resp.headers
+                assert resp.headers["ETag"] == id_etag
+                assert await resp.read() == identity_body
+
+        for encoding in (
+            "x-gzip",
+            "gzip;q=0.5, br;q=1",
+            "*",
+            "*;q=0.5",
+            "gzip;q=0.5, *;q=0",
+            "identity;q=0, *;q=1",
+        ):
+            async with session.get(asset_url, headers={"Accept-Encoding": encoding}) as resp:
+                assert resp.status == 200
+                assert resp.headers["Content-Encoding"] == "gzip"
+                assert resp.headers["ETag"] == gz_etag
+                assert gzip.decompress(await resp.read()) == identity_body
+
+        for encoding in ("*;q=0", "identity;q=0", "gzip;q=0, identity;q=0"):
+            async with session.get(asset_url, headers={"Accept-Encoding": encoding}) as resp:
+                assert resp.status == 406
+                assert resp.headers["Vary"] == "Accept-Encoding"
+                await resp.read()
+
+        async with session.get(
+            asset_url,
+            headers=[("Accept-Encoding", "deflate"), ("Accept-Encoding", "gzip;q=0")],
+        ) as resp:
+            assert resp.status == 200
+            assert "Content-Encoding" not in resp.headers
+            assert resp.headers["ETag"] == id_etag
+            await resp.read()
+
+        async with session.get(
+            asset_url,
+            headers=[("Accept-Encoding", "deflate"), ("Accept-Encoding", "gzip")],
+        ) as resp:
+            assert resp.status == 200
+            assert resp.headers["Content-Encoding"] == "gzip"
+            assert resp.headers["ETag"] == gz_etag
+            await resp.read()
+
+        async with session.head(asset_url, headers={"Accept-Encoding": "identity"}) as head_resp:
+            assert head_resp.status == 200
+            assert head_resp.headers["Content-Type"] == expected_type
+            assert head_resp.headers["ETag"] == id_etag
+            assert head_resp.headers["Cache-Control"] == sr.ASSET_CACHE_CONTROL
+            assert head_resp.headers["Vary"] == "Accept-Encoding"
+            assert head_resp.headers["X-Content-Type-Options"] == "nosniff"
+            assert head_resp.headers["Content-Length"] == str(len(identity_body))
+            assert await head_resp.read() == b""
+
+        sr._asset_cache.clear()
+        for cond_headers in (
+            [("If-None-Match", gz_etag)],
+            [("If-None-Match", f'"other", , {gz_etag}')],
+            [("If-None-Match", f' , {gz_etag}')],
+            [("If-None-Match", "*")],
+            [("If-None-Match", f"W/{gz_etag}")],
+            [("If-None-Match", '"other"'), ("If-None-Match", gz_etag)],
+        ):
+            async with session.get(
+                asset_url,
+                headers=[*cond_headers, ("Accept-Encoding", "gzip")],
+            ) as resp:
+                assert resp.status == 304
+                assert resp.headers["ETag"] == gz_etag
+                assert resp.headers["Cache-Control"] == sr.ASSET_CACHE_CONTROL
+                assert resp.headers["Vary"] == "Accept-Encoding"
+                assert resp.headers["X-Content-Type-Options"] == "nosniff"
+                assert "Content-Length" not in resp.headers
+                assert await resp.read() == b""
+        assert sr._asset_cache == {}
+
+        # Validators are encoding-specific: gzip ETag must not revalidate identity and vice versa.
+        async with session.get(
+            asset_url,
+            headers={"If-None-Match": id_etag, "Accept-Encoding": "gzip"},
+        ) as mismatch_gz:
+            assert mismatch_gz.status == 200
+            assert mismatch_gz.headers["ETag"] == gz_etag
+            await mismatch_gz.read()
+
+        async with session.get(
+            asset_url,
+            headers={"If-None-Match": gz_etag, "Accept-Encoding": "identity"},
+        ) as mismatch_id:
+            assert mismatch_id.status == 200
+            assert mismatch_id.headers["ETag"] == id_etag
+            await mismatch_id.read()
+
+        async with session.head(
+            asset_url,
+            headers={"If-None-Match": id_etag, "Accept-Encoding": "identity"},
+        ) as head_304:
+            assert head_304.status == 304
+            assert head_304.headers["ETag"] == id_etag
+            assert head_304.headers["Cache-Control"] == sr.ASSET_CACHE_CONTROL
+            assert head_304.headers["Vary"] == "Accept-Encoding"
+            assert head_304.headers["X-Content-Type-Options"] == "nosniff"
+            assert "Content-Length" not in head_304.headers
+            assert await head_304.read() == b""
+
+        for cond in ('"other"', '"*"', 'W/"*"', f"{id_etag}garbage", f"garbage{id_etag}garbage"):
+            async with session.get(asset_url, headers={"If-None-Match": cond}) as miss_resp:
+                assert miss_resp.status == 200
+                await miss_resp.read()
+
+        for blocked in ("missing.js", "req.html"):
+            async with session.get(f"{root}/assets/{blocked}") as missing_resp:
+                assert missing_resp.status == 404
+                await missing_resp.read()
 
 
 async def test_unsatisfiable_range_returns_416(server):

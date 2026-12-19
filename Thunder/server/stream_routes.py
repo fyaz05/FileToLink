@@ -5,9 +5,9 @@ import gzip
 import hashlib
 import re
 import secrets
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
-from typing import NamedTuple
+from typing import Literal, NamedTuple
 from urllib.parse import quote, unquote
 
 from aiohttp import web
@@ -48,6 +48,10 @@ PATTERN_HASH_FIRST = re.compile(
 VALID_HASH_REGEX = re.compile(r'^[a-zA-Z0-9_-]+$')
 VALID_PUBLIC_HASH_REGEX = re.compile(rf'^[0-9a-f]{{{PUBLIC_HASH_LENGTH}}}$')
 VALID_DISPOSITIONS = {"inline", "attachment"}
+# Passive media token grammar without '*'; +xml subtypes are rejected in resolve_media_disposition().
+_SAFE_INLINE_MEDIA_TYPE_RE = re.compile(r"^(?:video|audio|image)/[!#$%&'+\-.^_`|~0-9a-z]+$")
+# Use sandbox alone: default-src 'none' blocks native Chromium MediaDocument playback.
+INLINE_MEDIA_CSP = "sandbox"
 
 MEDIA_CACHE_CONTROL = "public, max-age=31536000"
 MEDIA_ALLOW_HEADERS = "Range, Content-Type, If-None-Match, If-Range"
@@ -194,6 +198,27 @@ def get_content_disposition(query: Mapping[str, str]) -> str:
     return disposition if disposition in VALID_DISPOSITIONS else "attachment"
 
 
+def normalize_mime_type(mime_type: str | None) -> str:
+    """Return lowercased type/subtype without parameters, defaulting to octet-stream."""
+    if not isinstance(mime_type, str):
+        return "application/octet-stream"
+    return mime_type.split(";", 1)[0].strip(" \t").lower() or "application/octet-stream"
+
+
+def _is_safe_inline_mime(normalized: str) -> bool:
+    return bool(
+        _SAFE_INLINE_MEDIA_TYPE_RE.fullmatch(normalized)
+        and not normalized.endswith("+xml")
+    )
+
+
+def resolve_media_disposition(query: Mapping[str, str], mime_type: str | None) -> str:
+    """Honor inline only for safe passive media types; force everything else to attachment."""
+    if get_content_disposition(query) != "inline":
+        return "attachment"
+    return "inline" if _is_safe_inline_mime(normalize_mime_type(mime_type)) else "attachment"
+
+
 class RangeSelection(NamedTuple):
     """Resolved byte range; partial is True only when a Range was honored (206)."""
 
@@ -278,26 +303,111 @@ def _media_etag(unique_id: str, disposition: str) -> tuple[str, str]:
     return value, f'"{value}"'
 
 
+_ENTITY_TAG_RE = re.compile(r'(?:W/)?"([!\x23-\x7E\x80-\xff]*)"')
+_QVALUE_RE = re.compile(r"^(?:0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?)$")
+
+
 def _if_none_match_matches(request: web.Request, etag_value: str) -> bool:
-    """Weak comparison, as RFC 9110 §13.1.2 requires for If-None-Match."""
-    etags = request.if_none_match
-    if not etags:
+    """Weak comparison across all If-None-Match lines per RFC 9110 §13.1.2."""
+    raw_headers = request.headers.getall("If-None-Match", ())
+    if not raw_headers:
         return False
-    return any(tag.value == "*" or tag.value == etag_value for tag in etags)
+    combined = ", ".join(raw_headers).strip(" \t")
+    if not combined:
+        return False
+    if combined == "*":
+        return True
+
+    length = len(combined)
+    pos = 0
+    matched = False
+    while pos < length:
+        while pos < length and combined[pos] in " \t,":
+            pos += 1
+        if pos >= length:
+            break
+        match = _ENTITY_TAG_RE.match(combined, pos)
+        if match is None:
+            return False
+        candidate = match.group(1)
+        pos = match.end()
+        while pos < length and combined[pos] in " \t":
+            pos += 1
+        if pos < length:
+            if combined[pos] != ",":
+                return False
+            pos += 1
+        if candidate == etag_value:
+            matched = True
+    return matched
 
 
-def _not_modified_response(etag: str) -> web.Response:
+def _merge_qvalue(current: float | None, value: float) -> float:
+    if current == 0.0 or value == 0.0:
+        return 0.0
+    return value if current is None else max(current, value)
+
+
+def _negotiate_asset_encoding(header_values: Sequence[str]) -> Literal["gzip", "identity"] | None:
+    """Choose 'gzip' or 'identity' from Accept-Encoding, or None if both are excluded."""
+    gzip_q: float | None = None
+    identity_q: float | None = None
+    wildcard_q: float | None = None
+    for raw in header_values:
+        for item in raw.split(","):
+            parts = item.split(";")
+            coding = parts[0].strip(" \t").lower()
+            if coding not in ("gzip", "x-gzip", "identity", "*"):
+                continue
+            q = 1.0
+            valid = True
+            for param in parts[1:]:
+                key, sep, val = param.partition("=")
+                if not sep or key.strip(" \t").lower() != "q":
+                    continue
+                q_str = val.strip(" \t")
+                if not _QVALUE_RE.fullmatch(q_str):
+                    valid = False
+                    break
+                q = float(q_str)
+            if not valid:
+                continue
+            if coding == "*":
+                wildcard_q = _merge_qvalue(wildcard_q, q)
+            elif coding == "identity":
+                identity_q = _merge_qvalue(identity_q, q)
+            else:
+                gzip_q = _merge_qvalue(gzip_q, q)
+
+    eff_gzip = gzip_q if gzip_q is not None else (wildcard_q if wildcard_q is not None else 0.0)
+    identity_explicit = identity_q is not None or wildcard_q is not None
+    eff_identity = (
+        identity_q if identity_q is not None else (wildcard_q if wildcard_q is not None else 1.0)
+    )
+    if eff_gzip == 0.0 and eff_identity == 0.0:
+        return None
+    if eff_gzip > 0.0:
+        return "identity" if identity_explicit and eff_identity > eff_gzip else "gzip"
+    return "identity"
+
+
+def _read_and_compress_asset(path: Path) -> tuple[bytes, bytes]:
+    raw = path.read_bytes()
+    return raw, gzip.compress(raw, 6)
+
+
+def _not_modified_response(etag: str, *, csp: str | None = None) -> web.Response:
     # No body and no representation headers: aiohttp keeps whatever is set
     # explicitly on a 304, so do not reuse the media header dict.
-    return web.Response(
-        status=304,
-        headers={
-            "ETag": etag,
-            "Cache-Control": MEDIA_CACHE_CONTROL,
-            "Access-Control-Allow-Origin": "*",
-            "Access-Control-Expose-Headers": MEDIA_EXPOSE_HEADERS,
-        },
-    )
+    headers = {
+        "ETag": etag,
+        "Cache-Control": MEDIA_CACHE_CONTROL,
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Expose-Headers": MEDIA_EXPOSE_HEADERS,
+    }
+    if csp:
+        headers["Content-Security-Policy"] = csp
+    return web.Response(status=304, headers=headers)
 
 
 def build_content_disposition(disposition: str, filename: str) -> str:
@@ -325,16 +435,27 @@ async def _serve_media_response(
     if file_size <= 0:
         raise FileNotFound("File size is reported as zero or unavailable.")
 
-    disposition = get_content_disposition(request.query)
+    raw_mime = file_info.get("mime_type")
+    if isinstance(raw_mime, str) and raw_mime.split(";", 1)[0].strip():
+        mime_type = raw_mime
+        normalized_mime = normalize_mime_type(raw_mime)
+    else:
+        mime_type = normalized_mime = "application/octet-stream"
+    disposition = (
+        "inline"
+        if get_content_disposition(request.query) == "inline"
+        and _is_safe_inline_mime(normalized_mime)
+        else "attachment"
+    )
     etag_value, etag = _media_etag(unique_id, disposition)
+    csp = INLINE_MEDIA_CSP if disposition == "inline" else None
 
     # If-None-Match is evaluated before Range (RFC 9110 §13.2.2), so a
     # matching validator wins even over a malformed or unsatisfiable Range.
     if _if_none_match_matches(request, etag_value):
-        return _not_modified_response(etag)
+        return _not_modified_response(etag, csp=csp)
 
-    mime_type = file_info.get('mime_type') or 'application/octet-stream'
-    filename = _resolve_filename(file_info, mime_type, unique_id)
+    filename = _resolve_filename(file_info, normalized_mime, unique_id)
     # Range handling is GET-only (RFC 9110 §14.2): HEAD always describes the
     # full representation and never carries Content-Range.
     range_header = "" if request.method == "HEAD" else request.headers.get("Range", "")
@@ -361,6 +482,8 @@ async def _serve_media_response(
         "X-Content-Type-Options": "nosniff"
     }
 
+    if csp:
+        headers["Content-Security-Policy"] = csp
     if selection.partial:
         headers["Content-Range"] = f"bytes {start}-{end}/{file_size}"
 
@@ -494,28 +617,22 @@ async def player_asset(request: web.Request):
 
     path = PLAYER_ASSET_DIR / file_name
     try:
-        stat = path.stat()
+        stat = await asyncio.to_thread(path.stat)
     except OSError as e:
         logger.error(f"Player asset missing: {file_name} - {e}")
         raise web.HTTPNotFound(text="Asset not found") from e
 
-    # mtime+size is enough to revalidate a build-time asset.
-    etag = f'"{stat.st_mtime_ns:x}-{stat.st_size:x}"'
-    if etag in request.headers.get("If-None-Match", ""):
-        return web.Response(status=304, headers={"ETag": etag, "Cache-Control": ASSET_CACHE_CONTROL})
-
-    # Cache raw/gzipped bytes per ETag; assets are small and bounded.
-    cached = _asset_cache.get(file_name)
-    if cached is None or cached[0] != etag:
-        try:
-            raw = path.read_bytes()
-        except OSError as e:
-            logger.error(f"Player asset missing: {file_name} - {e}")
-            raise web.HTTPNotFound(text="Asset not found") from e
-        cached = (etag, raw, gzip.compress(raw, 6))
-        _asset_cache[file_name] = cached
-    _, body, compressed = cached
-
+    encoding = _negotiate_asset_encoding(request.headers.getall("Accept-Encoding", ()))
+    if encoding is None:
+        raise web.HTTPNotAcceptable(
+            text="Not Acceptable",
+            headers={"Vary": "Accept-Encoding"},
+        )
+    use_gzip = encoding == "gzip"
+    # Distinct strong ETags per encoding (RFC 9110 §8.8.3.3); cache stays keyed by source version.
+    base_etag = f"{stat.st_mtime_ns:x}-{stat.st_size:x}"
+    etag_value = f"{base_etag}-gz" if use_gzip else base_etag
+    etag = f'"{etag_value}"'
     common = {
         "Cache-Control": ASSET_CACHE_CONTROL,
         "ETag": etag,
@@ -523,22 +640,29 @@ async def player_asset(request: web.Request):
         # Gzip is negotiated per response, so the caches must not mix the two.
         "Vary": "Accept-Encoding",
     }
-    if "gzip" in request.headers.get("Accept-Encoding", "").lower():
-        response = web.Response(
-            body=compressed,
-            # charset= is passed separately, so the media type must not carry it.
-            content_type=content_type.split(";", 1)[0],
-            charset="utf-8",
-            headers={**common, "Content-Encoding": "gzip"},
-        )
-    else:
-        response = web.Response(
-            body=body,
-            content_type=content_type.split(";", 1)[0],
-            charset="utf-8",
-            headers=common,
-        )
-    return response
+    if _if_none_match_matches(request, etag_value):
+        return web.Response(status=304, headers=common)
+
+    # Cache raw/gzipped bytes per source ETag; assets are small and bounded.
+    cached = _asset_cache.get(file_name)
+    if cached is None or cached[0] != base_etag:
+        try:
+            raw, compressed = await asyncio.to_thread(_read_and_compress_asset, path)
+        except OSError as e:
+            logger.error(f"Player asset missing: {file_name} - {e}")
+            raise web.HTTPNotFound(text="Asset not found") from e
+        cached = (base_etag, raw, compressed)
+        _asset_cache[file_name] = cached
+    _, body, compressed = cached
+
+    headers = {**common, "Content-Encoding": "gzip"} if use_gzip else common
+    return web.Response(
+        body=compressed if use_gzip else body,
+        # charset= is passed separately, so the media type must not carry it.
+        content_type=content_type.split(";", 1)[0],
+        charset="utf-8",
+        headers=headers,
+    )
 
 
 @routes.get("/", allow_head=True)
