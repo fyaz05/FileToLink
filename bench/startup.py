@@ -8,6 +8,7 @@ import heapq
 import json
 import math
 import random
+from collections import deque
 from dataclasses import dataclass
 from typing import Any
 
@@ -59,14 +60,14 @@ def simulate_bounded(trial: Trial, limit: int, verify_mode: str = "overlap") -> 
     count = len(trial.connect)
     capacity = count if limit <= 0 else min(limit, count)
     verify_times = trial.verify(verify_mode)
-    waiting = list(range(count))
+    waiting = deque(range(count))
     active: list[tuple[float, int]] = []  # (connect_end, client index)
     ready: list[float] = []
     verify_spans: list[tuple[float, float]] = []
     peak_connects = 0
 
     for _ in range(capacity):
-        index = waiting.pop(0)
+        index = waiting.popleft()
         heapq.heappush(active, (trial.connect[index], index))
         peak_connects = max(peak_connects, len(active))
 
@@ -81,7 +82,7 @@ def simulate_bounded(trial: Trial, limit: int, verify_mode: str = "overlap") -> 
             verify_spans.append((end, verify_end))
             ready.append(verify_end)
             if waiting:
-                next_index = waiting.pop(0)
+                next_index = waiting.popleft()
                 heapq.heappush(active, (when + trial.connect[next_index], next_index))
                 peak_connects = max(peak_connects, len(active))
 
@@ -118,7 +119,7 @@ def run_tokens(tokens: int, limits: list[int], trials: int, seed: int,
     for mode in verify_modes:
         current = [simulate_unbounded(sample, mode) for sample in samples]
         rows.append({
-            "label": "unbounded",
+            "label": "barrier",
             "limit": None,
             "verify": mode,
             "first_ready_p95": percentile([r["first_ready"] for r in current], 95),
@@ -131,9 +132,9 @@ def run_tokens(tokens: int, limits: list[int], trials: int, seed: int,
             if limit >= tokens:
                 continue  # same as unbounded for this token count
             bounded = [simulate_bounded(sample, limit, mode) for sample in samples]
-            label = "unbounded" if limit <= 0 else str(limit)
+            label = "pipelined/unbounded" if limit <= 0 else f"limit={limit}"
             rows.append({
-                "label": f"limit={label}",
+                "label": label,
                 "limit": limit,
                 "verify": mode,
                 "first_ready_p95": percentile([r["first_ready"] for r in bounded], 95),
@@ -186,14 +187,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--tokens must be comma-separated positive whole numbers")
     if args.trials <= 0:
         parser.error("--trials must be a positive whole number")
+    try:
+        limits = [int(value) for value in args.limits.split(",") if value.strip()]
+    except ValueError:
+        parser.error("--limits must be comma-separated non-negative whole numbers")
+    if not limits or any(value < 0 for value in limits):
+        parser.error("--limits must be comma-separated non-negative whole numbers")
     args.token_counts = token_counts
+    args.limits_list = limits
     args.verify_modes = ("serial", "overlap") if args.verify == "both" else (args.verify,)
     return args
 
 
 def main() -> None:
     args = parse_args()
-    limits = [int(value) for value in args.limits.split(",") if value.strip()]
+    limits = args.limits_list
     by_tokens = [(tokens, run_tokens(tokens, limits, args.trials, args.seed, args.verify_modes))
                  for tokens in args.token_counts]
     if args.json:

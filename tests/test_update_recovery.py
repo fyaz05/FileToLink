@@ -472,3 +472,160 @@ def test_a_stale_file_where_the_rollback_copy_goes_does_not_stop_the_update():
     finally:
         force_rmtree(deploy_root)
         force_rmtree(upstream_root)
+
+
+def test_bootstrap_checkout_appeared_skips_rollback_and_drop(tmp_path, monkeypatch):
+    app = tmp_path / "app"
+    app.mkdir()
+    monkeypatch.chdir(app)
+    module = load_update()
+    (app / ".git").mkdir()
+    calls = []
+    monkeypatch.setattr(module, "_preflight", lambda _repo, _branch: module._BOOTSTRAP)
+    monkeypatch.setattr(module, "_take_snapshot", lambda: True)
+    monkeypatch.setattr(module, "_rollback", lambda *args: calls.append("rollback"))
+    monkeypatch.setattr(module, "_drop_checkout", lambda: calls.append("drop"))
+
+    assert module._run_update("https://example.invalid/repo.git", "main") is False
+    assert calls == []
+    assert (app / ".git").is_dir()
+
+
+def test_bootstrap_success_skips_redundant_apply_upstream(tmp_path, monkeypatch):
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "config.env").write_text("KEEP=1\n", encoding="utf-8")
+    monkeypatch.chdir(app)
+    module = load_update()
+    apply_calls = []
+
+    class Head:
+        returncode = 0
+        stdout = b"a" * 40 + b"\n"
+        stderr = b""
+
+    monkeypatch.setattr(module, "_preflight", lambda _repo, _branch: module._BOOTSTRAP)
+    monkeypatch.setattr(module, "_take_snapshot", lambda: True)
+    monkeypatch.setattr(module, "_bootstrap_checkout", lambda _repo, _branch: True)
+    monkeypatch.setattr(module, "_git", lambda *args, **kwargs: Head())
+    monkeypatch.setattr(module, "_apply_upstream", lambda *args: apply_calls.append(args))
+    monkeypatch.setattr(module, "_install_requirements", lambda: (True, False))
+    monkeypatch.setattr(module, "_validate", lambda: True)
+    monkeypatch.setattr(module, "_clear_bootstrap_marker", lambda: True)
+    monkeypatch.setattr(module, "_stale_sessions", list)
+
+    assert module._run_update("https://example.invalid/repo.git", "main") is True
+    assert apply_calls == []
+    assert (app / "config.env").read_text(encoding="utf-8") == "KEEP=1\n"
+
+
+def test_apply_upstream_unmutated_failure_skips_rollback(tmp_path, monkeypatch):
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "config.env").write_text("KEEP=1\n", encoding="utf-8")
+    monkeypatch.chdir(app)
+    module = load_update()
+    rollback_calls = []
+
+    class Head:
+        returncode = 0
+        stdout = b"a" * 40 + b"\n"
+        stderr = b""
+
+    monkeypatch.setattr(module, "_preflight", lambda _repo, _branch: True)
+    monkeypatch.setattr(module, "_git", lambda *args, **kwargs: Head())
+    monkeypatch.setattr(module, "_take_snapshot", lambda: True)
+    monkeypatch.setattr(module, "_apply_upstream", lambda _repo, _branch, **_kwargs: (False, False))
+    monkeypatch.setattr(module, "_rollback", lambda *args: rollback_calls.append(args))
+
+    assert module._run_update("https://example.invalid/repo.git", "main") is False
+    assert rollback_calls == []
+    assert (app / "config.env").read_text(encoding="utf-8") == "KEEP=1\n"
+    assert not (tmp_path / ".config.env.thunder.tmp").exists()
+
+
+@pytest.mark.parametrize("tracked_path", ["config.env", "config.env/sub"])
+def test_update_refuses_tracked_config_env_while_backed_up(tracked_path):
+    upstream_root, bare = make_upstream()
+    deploy_root, app = make_deployment()
+    try:
+        src = upstream_root / "src"
+        target = src / tracked_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("upstream config\n", encoding="utf-8")
+        for command in (
+            ["git", "add", "-f", tracked_path],
+            ["git", "commit", "-qm", "track config.env"],
+            ["git", "push", "-q", str(bare), "HEAD:main"],
+        ):
+            subprocess.run(command, cwd=src, check=True, capture_output=True, timeout=120)
+        before = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=app).strip()
+
+        result = run_update(app, bare)
+
+        assert result.returncode == 1, (result.stdout + result.stderr)[-800:]
+        assert "local-only path config.env" in result.stdout + result.stderr
+        assert (app / "config.env").read_text(encoding="utf-8") == "KEEP_ME=1\n"
+        after = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=app).strip()
+        assert after == before
+        assert not (app / "UPSTREAM_MARKER.txt").exists()
+    finally:
+        force_rmtree(deploy_root)
+        force_rmtree(upstream_root)
+
+
+def test_clear_bootstrap_marker_failure_keeps_healthy_checkout(tmp_path, monkeypatch):
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / ".git").mkdir()
+    (app / "config.env").write_text("KEEP=1\n", encoding="utf-8")
+    marker = tmp_path / ".thunder-bootstrap"
+    marker.write_text("pending\n", encoding="utf-8")
+    monkeypatch.chdir(app)
+    module = load_update()
+    monkeypatch.delenv("SELF_UPDATE_ENABLED", raising=False)
+    monkeypatch.delenv("DYNO", raising=False)
+    errors = []
+    monkeypatch.setattr(module.logger, "error", errors.append)
+
+    class Head:
+        returncode = 0
+        stdout = b"a" * 40 + b"\n"
+        stderr = b""
+
+    monkeypatch.setattr(module, "_preflight", lambda _repo, _branch: module._BOOTSTRAP)
+    monkeypatch.setattr(module, "_take_snapshot", lambda: True)
+    monkeypatch.setattr(module, "_bootstrap_checkout", lambda _repo, _branch: True)
+    monkeypatch.setattr(module, "_git", lambda *args, **kwargs: Head())
+    monkeypatch.setattr(module, "_install_requirements", lambda: (True, False))
+    monkeypatch.setattr(module, "_validate", lambda: True)
+    monkeypatch.setattr(module, "_clear_bootstrap_marker", lambda: False)
+    monkeypatch.setattr(module, "_stale_sessions", list)
+
+    assert module._run_update("https://example.invalid/repo.git", "main") is True
+    assert any("bootstrap marker" in msg for msg in errors)
+
+
+def test_preflight_keeps_healthy_checkout_with_stale_bootstrap_marker(tmp_path, monkeypatch):
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / ".git").mkdir()
+    (tmp_path / ".thunder-bootstrap").write_text("pending\n", encoding="utf-8")
+    monkeypatch.chdir(app)
+    module = load_update()
+    monkeypatch.delenv("SELF_UPDATE_ENABLED", raising=False)
+    monkeypatch.delenv("DYNO", raising=False)
+    dropped = []
+    monkeypatch.setattr(module, "_drop_checkout", lambda: dropped.append(True))
+    monkeypatch.setattr(module, "_clear_bootstrap_marker", lambda: False)
+
+    class OK:
+        returncode = 0
+        stdout = b""
+        stderr = b""
+
+    monkeypatch.setattr(module, "_git", lambda *args, **kwargs: OK())
+    assert module._preflight("https://example.invalid/repo.git", "main") is True
+    assert dropped == []
+    assert (app / ".git").is_dir()
+

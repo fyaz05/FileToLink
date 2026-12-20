@@ -1,10 +1,25 @@
 """DATABASE_URL credentials must never reach a log line, message or traceback."""
 import logging
+import os
+import stat
 import sys
+from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
+
+from Thunder.utils import logger as logger_mod
 from Thunder.utils.logger import RedactingFormatter, redact_secrets
 
 URI = "mongodb://alice:s3cretpass@db.example:27017/thunder"
+
+
+def clear_secret_env(monkeypatch):
+    for key in ("DATABASE_URL", "BOT_TOKEN", "API_HASH", "URL_SHORTENER_API_KEY", "CONFIG_ENV_B64"):
+        monkeypatch.delenv(key, raising=False)
+    for key in list(logger_mod.os.environ):
+        if key.startswith("MULTI_TOKEN"):
+            monkeypatch.delenv(key, raising=False)
 
 
 def test_redacts_credentials_from_plain_text(monkeypatch):
@@ -82,3 +97,212 @@ def test_formatter_redacts_credentials_from_tracebacks(monkeypatch):
     text = formatter.format(record)
     assert "s3cretpass" not in text
     assert "RuntimeError" in text
+
+
+@pytest.mark.parametrize("password", ["pa/ssword", "pa?ssword"])
+def test_redacts_password_with_unescaped_delimiter_before_at(monkeypatch, password):
+    clear_secret_env(monkeypatch)
+    uri = f"mongodb://alice:{password}@db.example:27017/thunder"
+    monkeypatch.setenv("DATABASE_URL", uri)
+    text = redact_secrets(f"failed: {uri} ({password})")
+    assert password not in text
+    assert "alice" not in text
+    assert "db.example" in text
+
+
+@pytest.mark.parametrize(
+    ("param", "raw_value", "decoded_value"),
+    [
+        ("session_token", "sess%2Btok%2F1", "sess+tok/1"),
+        ("aws_session_token", "aws+tok%3D2", "aws tok=2"),
+        ("tlscertificatekeyfilepassword", "key%40pass%21", "key@pass!"),
+    ],
+)
+def test_redacts_sensitive_query_params_raw_and_decoded(monkeypatch, param, raw_value, decoded_value):
+    clear_secret_env(monkeypatch)
+    uri = f"mongodb://db.example:27017/thunder?{param}={raw_value}&appName=thunder"
+    monkeypatch.setenv("DATABASE_URL", uri)
+    text = redact_secrets(f"uri={uri} decoded={decoded_value}")
+    assert raw_value not in text
+    assert decoded_value not in text
+    assert "appName=thunder" in text
+
+
+@pytest.mark.parametrize(
+    ("env_key", "raw_value", "cleaned_value"),
+    [
+        ("BOT_TOKEN", '"123456:AA' + "x" * 20 + '" # note', "123456:AA" + "x" * 20),
+        ("API_HASH", '"0123456789abcdef"', "0123456789abcdef"),
+        ("MULTI_TOKEN1", '"654321:BB' + "y" * 20 + '"', "654321:BB" + "y" * 20),
+        ("URL_SHORTENER_API_KEY", '"short-key-value"', "short-key-value"),
+        ("CONFIG_ENV_B64", '"Y29uZmlnLXNlY3JldA=="', "Y29uZmlnLXNlY3JldA=="),
+    ],
+)
+def test_redacts_non_database_secrets(monkeypatch, env_key, raw_value, cleaned_value):
+    clear_secret_env(monkeypatch)
+    monkeypatch.setenv(env_key, raw_value)
+    text = redact_secrets(f"raw={raw_value} cleaned={cleaned_value}")
+    assert raw_value not in text
+    assert cleaned_value not in text
+
+
+def test_short_non_database_secret_is_token_bounded(monkeypatch):
+    clear_secret_env(monkeypatch)
+    monkeypatch.setenv("URL_SHORTENER_API_KEY", "x9z")
+    assert redact_secrets("key x9z here") == "key *** here"
+    assert redact_secrets("key=x9z;") == "key=***;"
+    assert redact_secrets("prefixx9zsuffix") == "prefixx9zsuffix"
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "mongodb://db.example:27017/thunder?appName=bot@prod",
+        "mongodb://host/db?appName=foo:1@bar",
+        "mongodb://db.example:27017/thunder?appName=foo:1@bar.example",
+    ],
+)
+def test_credential_less_uri_with_at_in_query_is_not_redacted(monkeypatch, uri):
+    clear_secret_env(monkeypatch)
+    monkeypatch.setenv("DATABASE_URL", uri)
+    assert redact_secrets(f"failed for {uri}") == f"failed for {uri}"
+
+
+def test_ensure_private_dir_tree_creates_missing_without_chmodding_existing(tmp_path, monkeypatch):
+    existing = tmp_path / "existing"
+    existing.mkdir()
+    child = existing / "child"
+    leaf = child / "leaf"
+    chmod_calls: list[tuple[Path, int]] = []
+    monkeypatch.setattr(
+        logger_mod,
+        "os",
+        SimpleNamespace(
+            name="posix",
+            chmod=lambda path, mode: chmod_calls.append((Path(path), mode)),
+            lstat=lambda _path: SimpleNamespace(st_mode=stat.S_IFDIR | 0o700, st_uid=1000),
+            getuid=lambda: 1000,
+        ),
+    )
+
+    logger_mod._ensure_private_dir_tree(leaf)
+    assert leaf.is_dir()
+    assert chmod_calls == [(child, 0o700), (leaf, 0o700)]
+
+    logger_mod._ensure_private_dir_tree(existing)
+    assert chmod_calls == [(child, 0o700), (leaf, 0o700)]
+
+
+def test_ensure_private_dir_tree_rejects_dangling_symlink(tmp_path):
+    dangling = tmp_path / "dangling"
+    try:
+        dangling.symlink_to(tmp_path / "missing-target")
+    except OSError as exc:
+        pytest.skip(f"symlinks unavailable: {exc}")
+    with pytest.raises(OSError, match="dangling symlink"):
+        logger_mod._ensure_private_dir_tree(dangling)
+    with pytest.raises(OSError, match="dangling symlink"):
+        logger_mod._ensure_private_dir_tree(dangling / "nested")
+
+
+def test_ensure_private_dir_tree_rejects_foreign_or_symlink_dir_before_chmod(tmp_path, monkeypatch):
+    for mode, uid in (
+        (stat.S_IFLNK | 0o777, 1000),
+        (stat.S_IFDIR | 0o700, 999),
+    ):
+        target = tmp_path / f"dir-{uid}-{stat.S_IFMT(mode)}"
+        chmod_calls: list[tuple[Path, int]] = []
+        monkeypatch.setattr(
+            logger_mod,
+            "os",
+            SimpleNamespace(
+                name="posix",
+                chmod=lambda path, m, calls=chmod_calls: calls.append((Path(path), m)),
+                lstat=lambda _path, m=mode, u=uid: SimpleNamespace(st_mode=m, st_uid=u),
+                getuid=lambda: 1000,
+            ),
+        )
+        with pytest.raises(OSError, match="not a directory owned by current user"):
+            logger_mod._ensure_private_dir_tree(target)
+        assert chmod_calls == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits are not enforced on Windows")
+def test_ensure_private_dir_tree_sets_0700_on_created_dirs_only(tmp_path):
+    existing = tmp_path / "existing"
+    existing.mkdir(mode=0o755)
+    os.chmod(existing, 0o755)
+    child = existing / "child"
+    leaf = child / "leaf"
+
+    logger_mod._ensure_private_dir_tree(leaf)
+    assert stat.S_IMODE(existing.stat().st_mode) == 0o755
+    assert stat.S_IMODE(child.stat().st_mode) == 0o700
+    assert stat.S_IMODE(leaf.stat().st_mode) == 0o700
+
+
+def test_database_secrets_handles_at_in_path_and_comma_in_tls_password():
+    uri = (
+        "mongodb://alice:my_secret_pw@db.example:27017/db@tenant"
+        "?tlsCertificateKeyFilePassword=left,right&retryWrites=true"
+    )
+    secrets = logger_mod._database_secrets(uri)
+    assert "my_secret_pw" in secrets
+    assert "my_secret_pw@db.example:27017/db" not in secrets
+    assert "left,right" in secrets
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits are not enforced on Windows")
+def test_logger_bot_file_mode_is_0600(tmp_path):
+    import subprocess
+    import sys
+
+    log_dir = tmp_path / "logs"
+    code = (
+        "import os, stat\n"
+        f"os.environ['LOG_DIR'] = {str(log_dir)!r}\n"
+        "from Thunder.utils import logger as lg\n"
+        "lg.logger.info('probe')\n"
+        "lg.listener.stop()\n"
+        f"print(oct(stat.S_IMODE(os.stat({str(log_dir / 'bot.txt')!r}).st_mode)))\n"
+    )
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip().splitlines()[-1] == "0o600"
+
+
+def test_database_secrets_recovers_dotted_password_before_raw_hash():
+    uri = "mongodb://alice:pa.ss#word@db.example:27017/thunder"
+    secrets = logger_mod._database_secrets(uri)
+    assert "pa.ss#word" in secrets
+
+
+def test_file_handler_discarded_when_post_open_setup_fails(tmp_path):
+    import subprocess
+    import sys
+
+    log_dir = tmp_path / "logs"
+    missing_tmp = tmp_path / "missing_parent" / "tmp"
+    code = (
+        "import os, tempfile\n"
+        "from logging.handlers import RotatingFileHandler\n"
+        f"os.environ['LOG_DIR'] = {str(log_dir)!r}\n"
+        f"tempfile.gettempdir = lambda: {str(missing_tmp)!r}\n"
+        "closed = []\n"
+        "orig_close = RotatingFileHandler.close\n"
+        "def spy_close(self):\n"
+        "    closed.append(self)\n"
+        "    return orig_close(self)\n"
+        "def fail_set_formatter(self, _fmt):\n"
+        "    raise OSError('formatter setup failed')\n"
+        "RotatingFileHandler.close = spy_close\n"
+        "RotatingFileHandler.setFormatter = fail_set_formatter\n"
+        "import Thunder.utils.logger as lg\n"
+        "assert lg.file_handler is None\n"
+        "assert len(closed) >= 1\n"
+        "lg.listener.stop()\n"
+        "print('OK')\n"
+    )
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "OK" in res.stdout

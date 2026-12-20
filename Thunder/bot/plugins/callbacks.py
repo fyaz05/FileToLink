@@ -6,7 +6,7 @@ was sent by the bot.
 
 
 from pyrogram import Client, filters
-from pyrogram.errors import MessageDeleteForbidden, MessageNotModified
+from pyrogram.errors import MessageDeleteForbidden, MessageNotModified, QueryIdInvalid
 from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from Thunder.bot import StreamBot
@@ -151,6 +151,9 @@ async def close_panel_callback(client: Client, callback_query: CallbackQuery):
 
 @StreamBot.on_callback_query(filters.regex(r"^cancel_"))
 async def cancel_broadcast(client: Client, callback_query: CallbackQuery):
+    if not await owner_only(client, callback_query):
+        return
+    answered = False
     try:
         data = callback_query.data
         if not isinstance(data, str) or "_" not in data:
@@ -159,17 +162,31 @@ async def cancel_broadcast(client: Client, callback_query: CallbackQuery):
         if broadcast_id in broadcast_ids:
             message = _message(callback_query)
             broadcast_ids[broadcast_id]["cancelled"] = True
+            answered = True
+            try:
+                await with_flood_retry(lambda: callback_query.answer())
+            except QueryIdInvalid:
+                logger.debug(f"Callback query expired while cancelling broadcast {broadcast_id}.")
+            except Exception as answer_err:
+                logger.error(
+                    f"Failed to acknowledge cancel callback for broadcast {broadcast_id}: {answer_err}",
+                    exc_info=True,
+                )
             await with_flood_retry(lambda: message.edit_text(
                 MSG_BROADCAST_CANCEL.format(broadcast_id=broadcast_id)
             ))
         else:
+            answered = True
             await with_flood_retry(lambda: callback_query.answer(
-                MSG_BROADCAST_CANCEL.format(broadcast_id=broadcast_id),
+                f"Broadcast {broadcast_id} is no longer active.",
                 show_alert=True
             ))
+    except MessageNotModified:
+        pass
     except Exception as e:
         logger.error(f"Error in cancel broadcast callback: {e}", exc_info=True)
-        await _answer_error(callback_query)
+        if not answered:
+            await _answer_error(callback_query)
 
 @StreamBot.on_callback_query()
 async def fallback_callback(client: Client, callback_query: CallbackQuery):

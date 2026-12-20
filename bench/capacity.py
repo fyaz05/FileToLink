@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from urllib.parse import unquote_plus, urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -38,13 +39,36 @@ type Outcome = tuple[int, int, float | None, float, str | None, str | None]
 
 
 def _secret_values() -> list[str]:
-    secrets = []
+    secrets: set[str] = set()
     for key, value in os.environ.items():
         if key in _SECRET_ENV_KEYS or key.startswith("MULTI_TOKEN"):
-            value = value.strip()
-            if len(value) >= 4:
-                secrets.append(value)
-    return sorted(set(secrets), key=len, reverse=True)
+            cleaned = value.strip()
+            if len(cleaned) >= 4:
+                secrets.add(cleaned)
+            if key == "DATABASE_URL" and cleaned:
+                try:
+                    parsed = urlsplit(cleaned)
+                    if parsed.username:
+                        for part in (parsed.username, unquote_plus(parsed.username)):
+                            if len(part) >= 4:
+                                secrets.add(part)
+                    if parsed.password:
+                        for part in (parsed.password, unquote_plus(parsed.password)):
+                            if len(part) >= 4:
+                                secrets.add(part)
+                    for item in re.split(r"[&;]", parsed.query):
+                        if "=" not in item:
+                            continue
+                        raw_key, _, raw_val = item.partition("=")
+                        if unquote_plus(raw_key).lower() in {
+                            "session_token", "aws_session_token", "tlscertificatekeyfilepassword"
+                        }:
+                            for part in (raw_val, unquote_plus(raw_val)):
+                                if len(part) >= 4:
+                                    secrets.add(part)
+                except ValueError:
+                    pass
+    return sorted(secrets, key=len, reverse=True)
 
 
 def safe_text(text: str) -> str:
@@ -71,14 +95,14 @@ class Metrics:
     status_counts: Counter[int] = field(default_factory=Counter)
 
     def reset_run(self, baseline_mb: float) -> None:
-        self.rpc_peak = 0
+        self.rpc_peak = self.rpc_active
         self.flood_errors = 0
         self.flood_wait_seconds = 0.0
         self.flood_log_waits = 0
         self.flood_log_seconds = 0.0
         self.ra_held_peak = self.ra_held
-        self.ra_waiters_peak = 0
-        self.setup_waiters_peak = 0
+        self.ra_waiters_peak = self.ra_waiters
+        self.setup_waiters_peak = self.setup_waiters
         self.rss_peak_mb = baseline_mb
         self.status_counts = Counter()
 
@@ -127,7 +151,7 @@ def _tracked_read_ahead_release(self: Any) -> None:
     before = self._held
     active.read_ahead_release(self)
     if before and self._held < before:
-        METRICS.ra_held -= 1
+        METRICS.ra_held = max(0, METRICS.ra_held - 1)
 
 
 async def _tracked_session_invoke(self: Any, query: Any, *args: Any, **kwargs: Any) -> Any:
@@ -202,7 +226,7 @@ def _tracked_stream_file(
 
 
 class _FloodLogHandler(logging.Handler):
-    _wait = re.compile(r"waiting for\s+([0-9.]+)\s+seconds", re.IGNORECASE)
+    _wait = re.compile(r"waiting for\s+([0-9]+(?:\.[0-9]+)?(?:e[+-]?[0-9]+)?)\s+seconds", re.IGNORECASE)
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
@@ -319,9 +343,9 @@ def _new_loop() -> asyncio.AbstractEventLoop:
     for name in ("uvloop", "winloop"):
         try:
             backend = importlib.import_module(name)
+            return backend.new_event_loop()
         except (ImportError, OSError, RuntimeError):
             continue
-        return backend.new_event_loop()
     return asyncio.new_event_loop()
 
 
@@ -449,6 +473,7 @@ async def request_stream(
     url: str,
     byte_range: str,
     start_barrier: asyncio.Event,
+    expected_bytes: int | None = None,
 ) -> Outcome:
     await start_barrier.wait()
     started = time.monotonic()
@@ -458,8 +483,8 @@ async def request_stream(
     try:
         async with session.get(url, headers={"Range": byte_range}) as response:
             status = response.status
+            retry_after = response.headers.get("Retry-After")
             if status not in (200, 206):
-                retry_after = response.headers.get("Retry-After")
                 await response.read()
                 return status, 0, None, time.monotonic() - started, None, retry_after
             async for chunk in response.content.iter_chunked(65536):
@@ -468,7 +493,13 @@ async def request_stream(
                         first_byte_at = time.monotonic() - started
                     received += len(chunk)
             total = time.monotonic() - started
-            return status, received, first_byte_at, total, None, None
+            error = None
+            if expected_bytes is not None:
+                if received < expected_bytes:
+                    error = f"ShortRead:{received}/{expected_bytes}"
+                elif received > expected_bytes:
+                    error = f"LengthMismatch:{received}/{expected_bytes}"
+            return status, received, first_byte_at, total, error, retry_after
     except Exception as exc:
         return status, received, first_byte_at, time.monotonic() - started, type(exc).__name__, None
 
@@ -510,9 +541,10 @@ async def run_scenario(
                 start_chunk = (index * clamped_chunks) % (max_start + 1) if max_start else 0
                 start = start_chunk * chunk_size
                 end = min(file_size - 1, start + clamped_chunks * chunk_size - 1)
+                expected_bytes = end - start + 1
                 byte_range = f"bytes={start}-{end}"
                 tasks.append(asyncio.create_task(
-                    request_stream(session, url, byte_range, barrier),
+                    request_stream(session, url, byte_range, barrier, expected_bytes=expected_bytes),
                     name=f"bench_stream_{index}",
                 ))
             barrier.set()
@@ -585,22 +617,27 @@ def print_markdown(results: list[dict[str, Any]], meta: dict[str, Any]) -> None:
           f"message {meta['message_id']} ({meta['file_size']} bytes), "
           f"{meta['chunks_per_stream']} chunk(s)/stream, clients available {meta['clients_available']}")
     print()
-    print("| clients | streams | 2xx | statuses | Retry-After | RSS peak MB | RSS +MB | GetFile RPC peak | "
-          "RA held peak | RA waiters peak | setup queue peak | TTFB p50 s | TTFB p95 s | "
-          "TTFB p99 s | total p95 s | total p99 s | flood errors | flood log waits |")
-    print("| ---: | ---: | ---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | "
-          "---: | ---: | ---: | ---: | ---: |")
+    print("| clients | streams | 2xx | statuses | errors | Retry-After | RSS peak MB | RSS +MB | "
+          "GetFile RPC peak | RA held peak | RA waiters peak | setup queue peak | TTFB p50 s | "
+          "TTFB p95 s | TTFB p99 s | total p95 s | total p99 s | flood errors | flood s | "
+          "flood log waits | flood log s | slots left |")
+    print("| ---: | ---: | ---: | :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | "
+          "---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |")
     for row in results:
+        errors_str = ", ".join(f"{k}:{v}" for k, v in sorted(row.get("errors", {}).items())) or "-"
+        leftovers = row.get("slots_left", {})
+        left_str = ", ".join(f"{k}:{v}" for k, v in leftovers.items() if v) or "0"
         print(
             f"| {row['clients']} | {row['streams']} | {row['ok']} | "
-            f"{format_statuses(row['statuses'])} | "
+            f"{format_statuses(row['statuses'])} | {errors_str} | "
             f"{format_retry_after(row.get('retry_after', {}))} | {row['rss_peak_mb']:.1f} | "
             f"{row['rss_delta_mb']:.1f} | {row['getfile_rpc_peak']} | "
             f"{row['read_ahead_held_peak']} | {row['read_ahead_waiters_peak']} | "
             f"{row['setup_queue_peak']} | {format_seconds(row['ttfb_p50_s'])} | "
             f"{format_seconds(row['ttfb_p95_s'])} | {format_seconds(row['ttfb_p99_s'])} | "
             f"{format_seconds(row['total_p95_s'])} | {format_seconds(row['total_p99_s'])} | "
-            f"{row['flood_errors']} | {row['flood_log_waits']} |"
+            f"{row['flood_errors']} | {row.get('flood_wait_seconds', 0.0):.1f} | "
+            f"{row['flood_log_waits']} | {row.get('flood_log_seconds', 0.0):.1f} | {left_str} |"
         )
 
 
@@ -622,16 +659,34 @@ async def _cleanup_benchmark(
 ) -> None:
     async def step(label: str, action: Callable[[], Awaitable[Any]]) -> None:
         try:
-            await action()
+            await asyncio.wait_for(action(), timeout=15.0)
         except Exception as exc:
             print(
                 f"cleanup {label} failed: {type(exc).__name__}: {safe_text(str(exc))}",
                 file=sys.stderr,
             )
 
+    secondary_clients = [
+        client
+        for client in {
+            id(client): client
+            for source in (
+                getattr(rt, "multi_clients", {}),
+                getattr(rt, "cleanup_registry", {}),
+            )
+            for client in list(source.values())
+        }.values()
+        if client is not rt.StreamBot
+    ]
     if runner is not None:
         await step("runner", runner.cleanup)
     await step("clients", rt.cleanup_clients)
+    for client in secondary_clients:
+        if getattr(getattr(client, "storage", None), "conn", None) is not None:
+            await step(
+                "secondary storage",
+                lambda target=client: rt.close_client_storage(target),
+            )
     if getattr(rt.StreamBot, "is_initialized", False) or getattr(rt.StreamBot, "is_connected", False):
         await step("bot stop", lambda: rt.with_flood_retry(lambda: rt.StreamBot.stop()))
     await step("client storage", lambda: rt.close_client_storage(rt.StreamBot))
@@ -688,12 +743,7 @@ async def amain(rt: SimpleNamespace, args: argparse.Namespace) -> int:
         await site.start()
         base_url = f"http://127.0.0.1:{site.port}"
 
-        if args.pairs:
-            pairs = parse_pairs(args.pairs)
-        else:
-            client_counts = [int(v) for v in args.clients.split(",") if v.strip()]
-            stream_counts = [int(v) for v in args.streams.split(",") if v.strip()]
-            pairs = [(c, s) for c in client_counts for s in stream_counts]
+        pairs = args.pair_list
 
         if args.warmup:
             warm_ids = available_ids[:max(1, min(len(available_ids), args.warmup_clients))]
@@ -704,6 +754,7 @@ async def amain(rt: SimpleNamespace, args: argparse.Namespace) -> int:
             print(f"warmup: {len(warm_ids)} client(s), statuses {format_statuses(dict(METRICS.status_counts))}",
                   file=sys.stderr)
 
+        exit_code = 0
         for client_count, streams in pairs:
             if client_count > len(available_ids):
                 print(f"skip {client_count} clients: only {len(available_ids)} available",
@@ -717,6 +768,10 @@ async def amain(rt: SimpleNamespace, args: argparse.Namespace) -> int:
                   f"statuses={format_statuses(row['statuses'])} "
                   f"ttfb_p95={format_seconds(row['ttfb_p95_s'])}s",
                   file=sys.stderr, flush=True)
+            if any(row["slots_left"].values()):
+                print(f"aborting: unreleased slots {row['slots_left']}", file=sys.stderr)
+                exit_code = 1
+                break
 
         metadata["results"] = results
         if args.json:
@@ -724,7 +779,7 @@ async def amain(rt: SimpleNamespace, args: argparse.Namespace) -> int:
         else:
             print()
             print_markdown(results, metadata)
-        return 0
+        return exit_code
     except Exception as exc:
         print(f"benchmark failed: {type(exc).__name__}: {safe_text(str(exc))}", file=sys.stderr)
         return 1
@@ -748,6 +803,29 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--warmup-clients", type=int, default=8)
     parser.add_argument("--json", action="store_true", help="emit JSON instead of Markdown")
     args = parser.parse_args(argv)
+    if args.chunks < 1:
+        parser.error("--chunks must be >= 1")
+    if args.warmup_clients < 1:
+        parser.error("--warmup-clients must be >= 1")
+    if args.pairs:
+        try:
+            pairs = parse_pairs(args.pairs)
+        except ValueError:
+            parser.error("--pairs must be comma-separated positive clients:streams pairs")
+        if not pairs or any(c < 1 or s < 1 for c, s in pairs):
+            parser.error("--pairs must be comma-separated positive clients:streams pairs")
+        args.pair_list = pairs
+    else:
+        try:
+            client_counts = [int(v) for v in args.clients.split(",") if v.strip()]
+            stream_counts = [int(v) for v in args.streams.split(",") if v.strip()]
+        except ValueError:
+            parser.error("--clients and --streams must be comma-separated positive integers")
+        if not client_counts or any(c < 1 for c in client_counts):
+            parser.error("--clients must be comma-separated positive integers")
+        if not stream_counts or any(s < 1 for s in stream_counts):
+            parser.error("--streams must be comma-separated positive integers")
+        args.pair_list = [(c, s) for c in client_counts for s in stream_counts]
     if args.message_id is None:
         raw_message_id = os.getenv("BENCH_MESSAGE_ID", "0").strip() or "0"
         try:

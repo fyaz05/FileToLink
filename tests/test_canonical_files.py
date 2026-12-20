@@ -6,6 +6,8 @@ from typing import cast
 
 import bson
 import pytest
+from pymongo.errors import DuplicateKeyError
+from pyrogram.errors import InternalServerError, ServiceUnavailable
 from pyrogram.types import Message
 
 from Thunder.utils import canonical_files
@@ -39,6 +41,9 @@ def clean_canonical_cache():
         canonical_files._cache_by_hash.clear()
         canonical_files._cache_by_message_id.clear()
         canonical_files._pending_touches.clear()
+        if canonical_files._flush_task is not None:
+            canonical_files._flush_task.cancel()
+            canonical_files._flush_task = None
 
     clear()
     yield
@@ -255,3 +260,212 @@ async def test_older_incoming_record_repopulates_missing_hash_cache(monkeypatch)
     assert second is new
     assert canonical_files._cache_by_hash[HASH] == (original_ts, new)
     assert canonical_files._cache_by_message_id.get(77) is None
+
+
+async def test_pending_touches_flush_fifo(monkeypatch):
+    calls = []
+
+    async def fake_touch(public_hash, *, reused=False):
+        calls.append((public_hash, reused))
+
+    monkeypatch.setattr(canonical_files.db, "touch_file_record", fake_touch)
+    for public_hash, reused in (("h1", False), ("h2", True), ("h3", False), ("h1", True)):
+        canonical_files.schedule_touch_file_record({"public_hash": public_hash}, reused=reused)
+
+    await canonical_files.drain_background_touch_tasks()
+
+    assert calls == [("h1", True), ("h2", True), ("h3", False)]
+    assert canonical_files._pending_touches == {}
+
+
+async def test_flush_pending_touches_cancelled_mid_flush_keeps_remaining_items(monkeypatch):
+    calls = []
+    started = asyncio.Event()
+
+    async def slow_touch(public_hash, *, reused=False):
+        calls.append((public_hash, reused))
+        if public_hash == "h1":
+            started.set()
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(canonical_files, "_FLUSH_DELAY_SECONDS", 0)
+    monkeypatch.setattr(canonical_files.db, "touch_file_record", slow_touch)
+    canonical_files._pending_touches.update({"h1": True, "h2": False})
+
+    task = asyncio.create_task(canonical_files._flush_pending_touches())
+    canonical_files._flush_task = task
+    await asyncio.wait_for(started.wait(), timeout=1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert calls == [("h1", True)]
+    assert list(canonical_files._pending_touches.items()) == [("h2", False), ("h1", True)]
+    assert canonical_files._flush_task is None
+
+
+def make_media_message(message_id: int = 10, *, on_delete=None):
+    async def delete():
+        if on_delete is not None:
+            on_delete()
+
+    return SimpleNamespace(
+        id=message_id,
+        chat=SimpleNamespace(id=20),
+        delete=delete,
+        document=SimpleNamespace(
+            file_unique_id=UID,
+            file_size=1234,
+            file_name="video.mp4",
+            mime_type="video/mp4",
+        ),
+        audio=None,
+        photo=None,
+        sticker=None,
+        animation=None,
+        video=None,
+        voice=None,
+        video_note=None,
+    )
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        InternalServerError("tg error"),
+        ServiceUnavailable("tg down"),
+        OSError("network reset"),
+    ],
+)
+async def test_transient_validation_error_preserves_cached_record_without_recopy(monkeypatch, error):
+    record = make_record(message_id=77)
+    canonical_files._remember(record)
+
+    async def failing_fetch(*_args, **_kwargs):
+        raise error
+
+    async def forbid_copy(_msg):
+        raise AssertionError("must not re-copy when canonical validation is unconfirmed")
+
+    monkeypatch.setattr(canonical_files, "fetch_message", failing_fetch)
+    source = cast(Message, make_media_message(10))
+
+    assert await canonical_files.get_or_create_canonical_file(source, forbid_copy) == (None, None, True)
+    assert canonical_files._cache_by_unique_id[UID][1] is record
+    assert canonical_files._cache_by_hash[HASH][1] is record
+
+
+async def test_duplicate_key_preserves_stored_message_when_competing_record_unconfirmed(monkeypatch):
+    deleted = []
+    source = cast(Message, make_media_message(10))
+    stored = cast(Message, make_media_message(99, on_delete=lambda: deleted.append(True)))
+
+    async def missing(*_args, **_kwargs):
+        return None
+
+    async def acquire(_uid, ttl_seconds):
+        return True, "token-1"
+
+    async def renew(_uid, _token, ttl_seconds):
+        return True
+
+    async def release(_uid, _token):
+        return None
+
+    async def inactive(_uid):
+        return False
+
+    async def duplicate(_record):
+        raise DuplicateKeyError("duplicate")
+
+    async def fake_copy(_msg):
+        return stored
+
+    monkeypatch.setattr(canonical_files.db, "get_file_by_unique_id", missing)
+    monkeypatch.setattr(canonical_files.db, "acquire_file_ingest_claim", acquire)
+    monkeypatch.setattr(canonical_files.db, "renew_file_ingest_claim", renew)
+    monkeypatch.setattr(canonical_files.db, "release_file_ingest_claim", release)
+    monkeypatch.setattr(canonical_files.db, "is_file_ingest_claim_active", inactive)
+    monkeypatch.setattr(canonical_files.db, "create_file_record", duplicate)
+
+    result = await canonical_files.get_or_create_canonical_file(source, fake_copy)
+
+    assert result == (None, stored, False)
+    assert deleted == []
+
+
+async def test_flush_pending_touches_cancelled_while_sleeping_propagates_without_flushing(monkeypatch):
+    calls = []
+
+    async def record_touch(public_hash, *, reused=False):
+        calls.append((public_hash, reused))
+
+    monkeypatch.setattr(canonical_files, "_FLUSH_DELAY_SECONDS", 60)
+    monkeypatch.setattr(canonical_files.db, "touch_file_record", record_touch)
+    canonical_files._pending_touches.update({"h1": True, "h2": False})
+
+    task = asyncio.create_task(canonical_files._flush_pending_touches())
+    canonical_files._flush_task = task
+    await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert calls == []
+    assert list(canonical_files._pending_touches.items()) == [("h1", True), ("h2", False)]
+    assert canonical_files._flush_task is None
+
+
+@pytest.mark.parametrize("delete_error", [None, RuntimeError("delete failed")])
+async def test_duplicate_key_deletes_stored_message_when_competing_record_confirmed(
+    monkeypatch, delete_error
+):
+    deleted = []
+    competing = make_record(message_id=77)
+    lookups = 0
+
+    def on_delete():
+        deleted.append(True)
+        if delete_error is not None:
+            raise delete_error
+
+    source = cast(Message, make_media_message(10))
+    stored = cast(Message, make_media_message(99, on_delete=on_delete))
+    valid_msg_ns = make_media_message(77)
+    valid_msg_ns.media = valid_msg_ns.document
+    valid_msg = cast(Message, valid_msg_ns)
+
+    async def get_record(*_args, **_kwargs):
+        nonlocal lookups
+        lookups += 1
+        return None if lookups <= 2 else competing
+
+    async def acquire(_uid, ttl_seconds):
+        return True, "token-1"
+
+    async def renew(_uid, _token, ttl_seconds):
+        return True
+
+    async def release(_uid, _token):
+        return None
+
+    async def duplicate(_record):
+        raise DuplicateKeyError("duplicate")
+
+    async def fake_copy(_msg):
+        return stored
+
+    async def fake_fetch(*_args, **_kwargs):
+        return valid_msg
+
+    monkeypatch.setattr(canonical_files.db, "get_file_by_unique_id", get_record)
+    monkeypatch.setattr(canonical_files.db, "acquire_file_ingest_claim", acquire)
+    monkeypatch.setattr(canonical_files.db, "renew_file_ingest_claim", renew)
+    monkeypatch.setattr(canonical_files.db, "release_file_ingest_claim", release)
+    monkeypatch.setattr(canonical_files.db, "create_file_record", duplicate)
+    monkeypatch.setattr(canonical_files, "fetch_message", fake_fetch)
+
+    result = await canonical_files.get_or_create_canonical_file(source, fake_copy)
+
+    assert result == (competing, None, True)
+    assert deleted == [True]

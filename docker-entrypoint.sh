@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" && pwd)"
+HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" && pwd)" || exit 1
 
 # Restrict runtime artifacts (logs, SQLite sessions) to the container UID.
 umask 0077

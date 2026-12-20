@@ -3,9 +3,12 @@
 The token system is disabled by default in production, so these tests drive
 it with an enabled instance and a stubbed database.
 """
+import time
+
 import pytest
 
 from Thunder.utils import tokens
+from Thunder.utils.rate_limiter import rate_limiter
 from Thunder.vars import Var
 
 USER = 555
@@ -81,6 +84,39 @@ class TestAuthorization:
         assert await tokens.authorize(USER, authorized_by=Var.OWNER_ID) is True
         assert calls, "must upsert"
         assert calls[0][2] is True, "must upsert"
+
+    async def test_authorize_invalidates_rate_limiter_auth_cache(self, token_enabled, monkeypatch):
+        now = time.time()
+        monkeypatch.setattr(rate_limiter, "auth_cache", {USER: (False, now), OTHER: (True, now)})
+
+        async def update_one(query, update, upsert=False):
+            return None
+
+        monkeypatch.setattr(tokens.db.authorized_users_col, "update_one", update_one)
+        assert await tokens.authorize(USER, authorized_by=Var.OWNER_ID) is True
+        assert USER not in rate_limiter.auth_cache
+        assert OTHER in rate_limiter.auth_cache
+
+    @pytest.mark.parametrize("deleted_count", [1, 0])
+    async def test_deauthorize_invalidates_rate_limiter_auth_cache(
+        self, token_enabled, monkeypatch, deleted_count
+    ):
+        now = time.time()
+        monkeypatch.setattr(rate_limiter, "auth_cache", {USER: (True, now), OTHER: (True, now)})
+
+        class Result:
+            def __init__(self, count: int) -> None:
+                self.deleted_count = count
+
+        result = Result(deleted_count)
+
+        async def delete_one(query):
+            return result
+
+        monkeypatch.setattr(tokens.db.authorized_users_col, "delete_one", delete_one)
+        assert await tokens.deauthorize(USER) is (deleted_count > 0)
+        assert USER not in rate_limiter.auth_cache
+        assert OTHER in rate_limiter.auth_cache
 
     async def test_deauthorize_reports_whether_anything_was_removed(
             self, token_enabled, monkeypatch):

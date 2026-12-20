@@ -67,7 +67,10 @@ def test_nothing_publishes_before_the_tests_pass():
         push = step.get("with", {}).get("push")
         if push in (None, "false", False):
             continue
-        gated = PUSH_EVENT in str(push) or PUSH_EVENT in str(step.get("if", ""))
+        gated = (
+            str(step.get("if", "")).strip() == PUSH_EVENT
+            or str(push).strip() == f"${{{{ {PUSH_EVENT} }}}}"
+        )
         assert gated, f"a publish is not gated on a push event: {step.get('name')}"
 
 

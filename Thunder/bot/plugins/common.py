@@ -1,7 +1,7 @@
 """User commands: /start /help /about /dc /ping."""
 
 import time
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 
 from pyrogram import Client, filters
 from pyrogram.errors import MessageNotModified
@@ -48,6 +48,7 @@ from Thunder.utils.messages import (
     MSG_TOKEN_INVALID,
     MSG_WELCOME,
 )
+from Thunder.utils.tokens import _utcnow
 from Thunder.vars import Var
 
 
@@ -66,33 +67,37 @@ async def start_command(bot: Client, msg: Message):
         if payload == "start":
             pass
         else:
+            now = _utcnow()
+            exp = now + timedelta(hours=Var.TOKEN_TTL_HOURS)
+            if user is not None:
+                activated = await db.token_col.find_one_and_update(
+                    {
+                        "token": payload,
+                        "user_id": user.id,
+                        "activated": False,
+                        "expires_at": {"$gt": now},
+                    },
+                    {"$set": {"activated": True, "created_at": now, "expires_at": exp}},
+                )
+                if activated:
+                    hrs = round((exp - now).total_seconds() / 3600, 1)
+                    return await with_flood_retry(
+                        lambda: msg.reply_text(text=MSG_TOKEN_ACTIVATED.format(duration_hours=hrs)))
+
             token = await db.token_col.find_one({"token": payload})
             if token:
-                if user is None or token["user_id"] != user.id:
+                if user is None or token.get("user_id") != user.id:
                     return await with_flood_retry(lambda: msg.reply_text(text=MSG_TOKEN_FAILED.format(
                         reason="This activation link is not for your account.",
-                        error_id=str(int(time.time()))[-8:]
                     )))
-
                 if token.get("activated"):
                     return await with_flood_retry(lambda: msg.reply_text(text=MSG_TOKEN_FAILED.format(
                         reason="Token has already been activated.",
-                        error_id=str(int(time.time()))[-8:]
                     )))
-
-                now = datetime.now(UTC).replace(tzinfo=None)
-                exp = now + timedelta(hours=Var.TOKEN_TTL_HOURS)
-
-                await db.token_col.update_one(
-                    {"token": payload, "user_id": user.id},
-                    {"$set": {"activated": True, "created_at": now, "expires_at": exp}}
-                )
-
-                hrs = round((exp - now).total_seconds() / 3600, 1)
-                return await with_flood_retry(
-                    lambda: msg.reply_text(text=MSG_TOKEN_ACTIVATED.format(duration_hours=hrs)))
-            else:
-                return await with_flood_retry(lambda: msg.reply_text(text=MSG_TOKEN_INVALID))
+                return await with_flood_retry(lambda: msg.reply_text(text=MSG_TOKEN_FAILED.format(
+                    reason="Token has expired.",
+                )))
+            return await with_flood_retry(lambda: msg.reply_text(text=MSG_TOKEN_INVALID))
 
     txt = MSG_WELCOME.format(user_name=user.first_name if user else "Unknown")
     link, title = await get_force_info(bot)
@@ -229,9 +234,9 @@ async def ping_command(bot: Client, msg: Message):
         return
     if not await force_channel_check(bot, msg):
         return
-    start = time.time()
+    start = time.monotonic()
     sent = await with_flood_retry(lambda: msg.reply_text(text=MSG_PING_START))
-    end = time.time()
+    end = time.monotonic()
     ms = (end - start) * 1000
 
     btns = [

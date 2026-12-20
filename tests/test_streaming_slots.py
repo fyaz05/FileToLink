@@ -830,6 +830,58 @@ async def test_if_range_controls_range_processing(server):
             assert response.status == 200
             assert len(body) == FILE_SIZE
 
+        for if_range_headers in (
+            [("Range", "bytes=0-99"), ("If-Range", etag), ("If-Range", etag)],
+            [("Range", "bytes=0-99"), ("If-Range", etag), ("If-Range", '"other"')],
+        ):
+            async with session.get(canonical, headers=if_range_headers) as response:
+                body = await response.read()
+                assert response.status == 200
+                assert "Content-Range" not in response.headers
+                assert len(body) == FILE_SIZE
+
+
+async def test_multiple_range_headers_fall_back_to_full_response(server):
+    base, _ = server
+    async with aiohttp.ClientSession() as session:
+        async with session.get(
+            base,
+            headers=[("Range", "bytes=0-10"), ("Range", "bytes=bad")],
+        ) as response:
+            body = await response.read()
+            assert response.status == 200
+            assert "Content-Range" not in response.headers
+            assert len(body) == FILE_SIZE
+    await wait_for_release()
+
+
+async def test_status_is_not_cached(server):
+    base, _ = server
+    root = base.rsplit("/", 1)[0]
+    async with aiohttp.ClientSession() as session:
+        for method in ("GET", "HEAD"):
+            async with session.request(method, f"{root}/status") as response:
+                assert response.status == 200
+                assert response.headers["Cache-Control"] == "no-store"
+                await response.read()
+
+
+async def test_media_responses_omit_connection_keep_alive(server):
+    base, _ = server
+    root = base.rsplit("/", 1)[0]
+    canonical = f"{root}/f/{'a' * 20}/video.mp4"
+    async with aiohttp.ClientSession() as session:
+        for method, url, headers in (
+            ("GET", base, {}),
+            ("HEAD", base, {}),
+            ("GET", canonical, {"Range": "bytes=0-99"}),
+        ):
+            async with session.request(method, url, headers=headers) as response:
+                assert response.status in (200, 206)
+                assert response.headers.get("Connection", "").lower() != "keep-alive"
+                await response.read()
+    await wait_for_release()
+
 
 async def test_head_with_range_matches_plain_head_headers(server):
     base, _ = server
@@ -1068,6 +1120,106 @@ async def test_write_disconnect_does_not_log_a_server_error(server, monkeypatch,
     assert work_loads[0] == 0
     assert not [record for record in caplog.records
                 if record.levelno >= 40 and "Error handling request" in record.getMessage()]
+
+
+@pytest.mark.parametrize("method_name", ["prepare", "write"])
+async def test_client_write_timeout_does_not_return_503(server, monkeypatch, caplog, method_name):
+    base, _ = server
+    statuses = []
+
+    async def timed_out_op(self, *args, **kwargs):
+        raise TimeoutError("slow client")
+
+    monkeypatch.setattr(web.StreamResponse, method_name, timed_out_op)
+    caplog.set_level("WARNING")
+    async with aiohttp.ClientSession() as session:
+        async def fetch():
+            async with session.get(base) as response:
+                statuses.append(response.status)
+                await response.read()
+
+        with pytest.raises(aiohttp.ClientError):
+            await fetch()
+    await wait_for_release()
+    assert 503 not in statuses
+    assert work_loads[0] == 0
+    assert not any("timed out during setup" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.parametrize(
+    ("method", "op_name"),
+    [("GET", "prepare"), ("HEAD", "prepare"), ("HEAD", "write_eof")],
+)
+async def test_first_header_write_timeout_aborts_without_truncated_200(
+    server, monkeypatch, caplog, method, op_name
+):
+    base, _ = server
+    original = getattr(web.StreamResponse, op_name)
+    calls = 0
+
+    async def fail_first(self, *args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise TimeoutError("slow client")
+        return await original(self, *args, **kwargs)
+
+    monkeypatch.setattr(web.StreamResponse, op_name, fail_first)
+    caplog.set_level("WARNING")
+    host_port, path = base.removeprefix("http://").split("/", 1)
+    host, port = host_port.rsplit(":", 1)
+    reader, writer = await asyncio.open_connection(host, int(port))
+    try:
+        writer.write(
+            f"{method} /{path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n".encode()
+        )
+        await writer.drain()
+        try:
+            raw = await asyncio.wait_for(reader.read(), timeout=2)
+        except ConnectionResetError:
+            raw = b""
+    finally:
+        writer.close()
+        await writer.wait_closed()
+    await wait_for_release()
+    assert calls == 1
+    if op_name == "prepare":
+        assert raw == b""
+    else:
+        # Real prepare() already wrote HEAD headers; aborting skips finish_response()'s retry.
+        assert b" 500 " not in raw
+        assert b" 503 " not in raw
+    assert work_loads[0] == 0
+    assert not any("Error handling request" in record.getMessage() for record in caplog.records)
+    assert not any("timed out during setup" in record.getMessage() for record in caplog.records)
+
+
+async def test_replaced_streamer_does_not_decrement_new_workload(server):
+    base, holder = server
+    streamer = FakeStreamer("hold")
+    holder["streamer"] = streamer
+    sr.streamers[0] = streamer
+
+    async def fetch(session):
+        async with session.get(base) as response:
+            return response.status, len(await response.read())
+
+    async with aiohttp.ClientSession() as session:
+        task = asyncio.create_task(fetch(session))
+        try:
+            await asyncio.wait_for(streamer.entered.wait(), 2)
+            assert work_loads[0] == 1
+            sr.streamers[0] = FakeStreamer("ok")
+            streamer.release.set()
+            status, length = await asyncio.wait_for(task, 5)
+            assert (status, length) == (200, FILE_SIZE)
+            assert work_loads[0] == 1
+        finally:
+            streamer.release.set()
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+            work_loads[0] = 0
 
 
 async def test_short_transfer_aborts_and_releases_slot(server):

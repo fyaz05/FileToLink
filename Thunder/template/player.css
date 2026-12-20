@@ -669,7 +669,8 @@ media-airplay-button {
 }
 /* The hidden attribute loses to the display above without this. */
 .non-media[hidden],
-.player-fallback[hidden] {
+.player-fallback[hidden],
+movi-player[hidden] {
   display: none !important;
 }
 

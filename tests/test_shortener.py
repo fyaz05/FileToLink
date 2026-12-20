@@ -296,6 +296,18 @@ class TestShortUrl:
         assert await system.initialize() is False
         assert await system.short_url(ORIGINAL) == ORIGINAL
 
+    async def test_begin_close_clears_ready_and_plugin(self):
+        system, _session = make_system(GenericShortenerPlugin, FakeResponse())
+        assert system.ready is True
+        assert system.plugin is not None
+
+        system.begin_close()
+
+        assert system._closed is True
+        assert system.ready is False
+        assert system.plugin is None
+        assert await system.short_url(ORIGINAL) == ORIGINAL
+
     async def test_close_waits_for_in_flight_request(self):
         started = asyncio.Event()
         release = asyncio.Event()
@@ -441,6 +453,67 @@ class TestModuleSystem:
 
         assert await shortener.shorten(ORIGINAL) == ORIGINAL
         assert created == []
+
+
+class TestLinkValidation:
+    @pytest.mark.parametrize("host", [
+        "0.0.0.0",
+        "::",
+        "169.254.169.254",
+        "fe80::1",
+        "224.0.0.1",
+        "ff02::1",
+        "::ffff:0.0.0.0",
+        "::ffff:169.254.169.254",
+    ])
+    def test_valid_link_host_rejects_unspecified_link_local_and_multicast(self, host):
+        assert shortener._valid_link_host(host) is False
+
+    @pytest.mark.parametrize(("host", "normalized"), [
+        ("127.0.0.1", "http://127.0.0.1/x"),
+        ("::1", "https://[::1]/x"),
+    ])
+    def test_valid_link_host_preserves_loopback(self, host, normalized):
+        assert shortener._valid_link_host(host) is True
+        assert shortener._normalize_link(normalized) == normalized
+
+    @pytest.mark.parametrize("raw", [
+        "https://sh.example/a\x00b",
+        "https://sh.example/a\x1fb",
+        "https://sh.example/a\x7fb",
+        "https://sh.example/\u200bx",
+        "https://sh.example/\u200cx",
+        "https://sh.example/\u200dx",
+        "https://sh.example/\ufeffx",
+        "https://sh.example:0/x",
+        "http://127.0.0.1:0/x",
+    ])
+    def test_normalize_link_rejects_controls_zero_width_and_port_zero(self, raw):
+        assert shortener._normalize_link(raw) == ""
+
+    @pytest.mark.parametrize("site", [
+        "https://sh.example\\@evil.com",
+        "sh.example\\path",
+        "https://sh.example:0",
+        "sh.example:0/base",
+        "https://0.0.0.0/api",
+        "https://[::]/api",
+        "https://169.254.169.254/latest",
+        "https://[fe80::1]/api",
+        "https://224.0.0.1/api",
+        "https://[::ffff:169.254.169.254]/api",
+        "https://sh.example/a b",
+        "https://sh.example/\x00",
+        "https://sh.example/\x7f",
+        "https://sh.example/\u200b",
+        "https://sh.example/\ufeff",
+    ])
+    def test_extract_origin_rejects_unsafe_hosts_and_chars(self, site):
+        assert shortener._extract_origin(site) == ""
+
+    def test_extract_origin_accepts_valid_domain_and_loopback(self):
+        assert shortener._extract_origin("https://sh.example/base/") == "https://sh.example/base"
+        assert shortener._extract_origin("http://127.0.0.1:8080/base/") == "https://127.0.0.1:8080/base"
 
 
 class TestBuildLinks:
@@ -694,3 +767,8 @@ class TestPlugins:
         with caplog.at_level("ERROR"):
             assert await system.short_url(ORIGINAL) == ORIGINAL
         assert key not in caplog.text
+
+
+def test_extract_origin_allows_single_label_while_normalize_link_rejects_it():
+    assert shortener._extract_origin("shortener") == "https://shortener"
+    assert shortener._normalize_link("https://shortener/abc") == ""

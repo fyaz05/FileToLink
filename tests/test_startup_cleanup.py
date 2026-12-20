@@ -2070,3 +2070,199 @@ from Thunder.utils.logger import listener
 listener.stop()
 entry.LOOP.close()
 ''')
+
+
+def test_heroku_cleanup_caps_fit_inside_work_budget():
+    env = os.environ.copy()
+    env["DYNO"] = "web.1"
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import Thunder.__main__ as entry; "
+                "work = entry.CLEANUP_BUDGET_SECONDS - entry.DB_CLOSE_RESERVE_SECONDS "
+                "- entry.SHORTENER_CLOSE_SECONDS; "
+                "total = (entry.WEB_SHUTDOWN_TIMEOUT * 2) + entry.REQUEST_DRAIN_SECONDS "
+                "+ (entry.REQUEST_CANCEL_SECONDS * 3); "
+                "assert entry.REQUEST_CANCEL_SECONDS <= 2; "
+                "assert total <= work, (total, work); "
+                "print('CLEANUP_OK')"
+            ),
+        ],
+        cwd=REPO,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "CLEANUP_OK" in result.stdout
+
+
+def test_cleanup_consumes_shortener_task_exception_and_skips_wait_when_exhausted():
+    run_probe(r'''
+import asyncio
+import Thunder.__main__ as entry
+
+wait_calls = []
+exception_reads = []
+real_wait = entry.asyncio.wait
+
+class DoneErrorTask:
+    def __init__(self, name):
+        self.name = name
+
+    def done(self):
+        return True
+
+    def cancelled(self):
+        return False
+
+    def exception(self):
+        exception_reads.append(self.name)
+        return RuntimeError(f"{self.name} boom")
+
+async def noop():
+    return None
+
+def spy_wait(tasks, *args, **kwargs):
+    wait_calls.append(kwargs.get("timeout"))
+    return real_wait(tasks, *args, **kwargs)
+
+entry.CLEANUP_BUDGET_SECONDS = 0
+entry.DB_CLOSE_RESERVE_SECONDS = 0
+entry.SHORTENER_CLOSE_SECONDS = 0
+entry.StreamBot = type("Client", (), {"is_initialized": False, "is_connected": False})()
+entry.rate_limiter.shutdown = noop
+entry.cleanup_clients = noop
+entry.drain_background_touch_tasks = noop
+entry.db.close = noop
+entry.begin_close_shortener = lambda: None
+entry.cancel_shortener_close = lambda: DoneErrorTask("close_task")
+entry.asyncio.wait = spy_wait
+
+class ShortenerFatal(BaseException):
+    pass
+
+async def failing_shortener():
+    raise ShortenerFatal(7)
+
+entry._close_shortener_cleanup = failing_shortener
+
+async def main():
+    await entry.cleanup_services({"app_runner": None, "background_tasks": []})
+    assert wait_calls == [], wait_calls
+    assert "close_task" in exception_reads, exception_reads
+
+    exception_reads.clear()
+    wait_calls.clear()
+    entry.CLEANUP_BUDGET_SECONDS = 2
+    entry.SHORTENER_CLOSE_SECONDS = 0.5
+    entry.DB_CLOSE_RESERVE_SECONDS = 0.5
+    await entry.cleanup_services({"app_runner": None, "background_tasks": []})
+    assert "close_task" in exception_reads, exception_reads
+    print("CLEANUP_OK")
+
+entry.LOOP.run_until_complete(main())
+from Thunder.utils.logger import listener
+listener.stop()
+entry.LOOP.close()
+''')
+
+
+def test_start_secondary_clients_abort_does_not_mutate_report_or_summary():
+    run_probe(r'''
+import asyncio
+import Thunder.__main__ as entry
+from Thunder.utils import preflight
+
+logs = []
+
+for exc_cls in (asyncio.CancelledError, KeyboardInterrupt):
+    async def abort_secondaries(report, _exc=exc_cls):
+        report.add(preflight.FAIL, "partial failure")
+        raise _exc()
+
+    entry.initialize_clients = abort_secondaries
+    entry.logger.info = lambda text: logs.append(text)
+    base_report = preflight.Report()
+    base_report.add(preflight.OK, "BOT_TOKEN verified")
+    summary = {
+        "ready": True,
+        "degraded": False,
+        "passed": 1,
+        "warnings": 0,
+        "failures": 0,
+        "indexes_ok": None,
+    }
+    try:
+        entry.LOOP.run_until_complete(entry.start_secondary_clients(base_report, summary))
+    except exc_cls:
+        pass
+    else:
+        raise AssertionError(f"{exc_cls.__name__} should propagate")
+    assert len(base_report.results) == 1, base_report.results
+    assert summary["failures"] == 0, summary
+    assert logs == [], logs
+
+from Thunder.utils.logger import listener
+listener.stop()
+entry.LOOP.close()
+print("CLEANUP_OK")
+''')
+
+
+def test_cleanup_defers_other_task_fatal_error_until_after_database_close():
+    run_probe(r'''
+import asyncio
+import Thunder.__main__ as entry
+
+calls = []
+
+class WorkerFatal(BaseException):
+    pass
+
+async def exiting_worker():
+    try:
+        await asyncio.Event().wait()
+    except asyncio.CancelledError:
+        calls.append("worker_exit")
+        raise WorkerFatal(2)
+
+async def shutdown():
+    calls.append("limiter")
+
+async def cleanup_clients():
+    calls.append("clients")
+
+async def drain():
+    calls.append("touches")
+
+async def close():
+    calls.append("database")
+
+entry.StreamBot = type("Client", (), {"is_initialized": False, "is_connected": False})()
+entry.rate_limiter.shutdown = shutdown
+entry.cleanup_clients = cleanup_clients
+entry.drain_background_touch_tasks = drain
+entry.db.close = close
+entry.logger.error = lambda *args, **kwargs: None
+
+async def main():
+    task = asyncio.create_task(exiting_worker(), name="exiting_task")
+    await asyncio.sleep(0)
+    try:
+        await entry.cleanup_services({"app_runner": None, "background_tasks": [task]})
+    except WorkerFatal as exc:
+        assert exc.args == (2,), exc.args
+    else:
+        raise AssertionError("WorkerFatal should be re-raised after teardown")
+    assert calls == ["limiter", "worker_exit", "clients", "touches", "database"], calls
+    print("CLEANUP_OK")
+
+entry.LOOP.run_until_complete(main())
+from Thunder.utils.logger import listener
+listener.stop()
+entry.LOOP.close()
+''')

@@ -133,3 +133,31 @@ def test_no_runtime_code_still_calls_client_get_messages():
                     and node.func.attr == "get_messages"):
                 offenders.append(f"{path}:{node.lineno}")
     assert offenders == []
+
+
+async def test_fetch_messages_fails_fast_when_deadline_expired():
+    from Thunder.utils.flood_wait import Deadline
+
+    class Untouchable:
+        async def resolve_peer(self, chat_id):
+            raise AssertionError("must not resolve a peer after deadline expired")
+
+        async def invoke(self, rpc, sleep_threshold=None):
+            raise AssertionError("must not invoke after deadline expired")
+
+    with pytest.raises(TimeoutError):
+        await fetch_messages(
+            cast(Client, Untouchable()), -100123, [1], deadline=Deadline(0.0))
+
+
+async def test_fetch_messages_chunks_requests_at_200_ids():
+    fake = RecordingClient(channel_messages(1))
+    ids = list(range(1, 406))
+    messages = await fetch_messages(cast(Client, fake), -100123, ids)
+    assert len(fake.invokes) == 3
+    assert [[m.id for m in rpc.id] for rpc, _ in fake.invokes] == [
+        ids[:200],
+        ids[200:400],
+        ids[400:],
+    ]
+    assert len(messages) == 3

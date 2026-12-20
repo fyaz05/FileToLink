@@ -9,6 +9,7 @@ venv/
 !config_sample.env
 # Local operational files containing credentials or scratch notes.
 VPS.md
+vps.md
 PLAN.md
 log.text
 source.tar.gz
@@ -21,6 +22,7 @@ Thunder/logs/
 *.session-journal
 *.session-shm
 *.session-wal
+*.session.lock
 build/
 develop-eggs/
 dist/

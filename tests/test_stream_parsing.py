@@ -134,6 +134,19 @@ class TestParseRangeHeader:
         with pytest.raises(web.HTTPBadRequest):
             parse_range_header("bytes=-", 1000)
 
+    @pytest.mark.parametrize(
+        "header",
+        ["bytes=0-1,abc-def", "bytes=0-1,-", "bytes=, ", "bytes=bad,0-1"],
+    )
+    def test_rejects_malformed_multi_range_parts(self, header):
+        with pytest.raises(web.HTTPBadRequest) as exc:
+            parse_range_header(header, 1000)
+        assert exc.value.status == 400
+        assert exc.value.headers["X-Content-Type-Options"] == "nosniff"
+
+    def test_ignores_empty_range_list_members(self):
+        assert parse_range_header("bytes=0-1, ", 1000) == sr.RangeSelection(0, 999, False)
+
 
 class TestBuildContentDisposition:
     def test_ascii_name_appears_in_both_forms(self):
@@ -153,6 +166,21 @@ class TestBuildContentDisposition:
 
     def test_empty_name_falls_back(self):
         header = build_content_disposition("attachment", "\r\n")
+        assert 'filename="file"' in header
+        assert "filename*=UTF-8''file" in header
+
+    def test_strips_ascii_c1_and_bidi_controls(self):
+        blocked = "".join(
+            chr(cp)
+            for cp in (*range(0x20), 0x7F, *range(0x80, 0xA0), *range(0x202A, 0x202F), *range(0x2066, 0x206A))
+        )
+        header = build_content_disposition("attachment", f"a{blocked}.mp4")
+        assert 'filename="a.mp4"' in header
+        assert "filename*=UTF-8''a.mp4" in header
+
+    @pytest.mark.parametrize("bad_name", [None, 123, b"clip.mp4"])
+    def test_non_string_name_falls_back(self, bad_name):
+        header = build_content_disposition("attachment", bad_name)
         assert 'filename="file"' in header
         assert "filename*=UTF-8''file" in header
 
@@ -183,6 +211,22 @@ class TestInlineMimePolicy:
     )
     def test_normalize_mime_type(self, raw, expected):
         assert normalize_mime_type(raw) == expected
+
+    @pytest.mark.parametrize(
+        ("raw", "expected"),
+        [
+            ("VIDEO/MP4; codecs=avc1", "VIDEO/MP4; codecs=avc1"),
+            ("video/mp4\r\nX-Injected: 1", "application/octet-stream"),
+            ("video/mp4; codecs=\r\navc1", "video/mp4"),
+            ("video/mp4\x7f; codecs=avc1", "application/octet-stream"),
+            (None, "application/octet-stream"),
+        ],
+    )
+    def test_response_content_type_preserves_params_and_rejects_controls(
+        self, raw, expected
+    ):
+        normalized = normalize_mime_type(raw)
+        assert sr._response_content_type(raw, normalized) == expected
 
     @pytest.mark.parametrize(
         "mime_type",
@@ -270,6 +314,11 @@ class TestConditionalAndEncodingParsing:
             (["gzip;q=1, gzip;q=0"], "identity"),
             (["gzip;q=1.5"], "identity"),
             (["gzip;q=0.0001"], "identity"),
+            (["gzip;q=0.5;q=1"], "identity"),
+            (["gzip;q=1;q=0"], "identity"),
+            (["gzip;q=0.5;q=0.5"], "identity"),
+            (["*;q=0;q=1"], "identity"),
+            (["identity;q=0;q=0.5"], "identity"),
             (["notgzip"], "identity"),
             (["br, deflate"], "identity"),
             (["deflate", "gzip;q=0"], "identity"),

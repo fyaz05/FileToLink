@@ -162,7 +162,7 @@ base64-encoded `config.env` via `CONFIG_ENV_B64` (direct env vars still win).
 | `GLOBAL_RATE_LIMIT` | Global limiting | `False` |
 | `MAX_GLOBAL_REQUESTS_PER_MINUTE` | Global limit | `4` |
 | `SELF_UPDATE_ENABLED` | Allow self-update; container images and Heroku dynos disable it | `True` (`False` in the image) |
-| `UPSTREAM_REPO` | Git repo to self-update from; a missing checkout is initialised from it on first update | `https://github.com/fyaz05/FileToLink` |
+| `UPSTREAM_REPO` | Git repo to self-update from; a missing checkout is initialised from it on first update | `""` (`https://github.com/fyaz05/FileToLink` in `config_sample.env`) |
 | `UPSTREAM_BRANCH` | Branch `UPSTREAM_REPO` updates from | `main` |
 | `CONFIG_FILE` | Custom path to a `config.env` file | `config.env` (or `/etc/secrets/config.env`) |
 | `CONFIG_ENV_B64` | Base64-encoded `config.env` payload (direct env vars win) | *(empty)* |
@@ -518,7 +518,7 @@ Deploy a branch or your own fork. Manual steps below.
 7. A dyno restart keeps the current image: there is no `.git`, so self-update is
    skipped. Push updated code and redeploy.
 
-> **Heroku:** HTTPS via `FQDN=app.herokuapp.com` + `HAS_SSL=True`; `PORT` is injected, `USER`/`EXPOSE` ignored, UID is non-root. `SIGTERM`→`SIGKILL` is ~30s (R12): cleanup caps (~25s +1s DB) reduce risk, not eliminate it. `/tmp/thunder` is ephemeral. See [Configuration](#configuration).
+> **Heroku:** HTTPS via `FQDN=app.herokuapp.com` + `HAS_SSL=True`; `PORT` is injected, `USER`/`EXPOSE` ignored, UID is non-root. `SIGTERM`→`SIGKILL` is ~30s (R12): cleanup caps (~25s total incl. 2s DB + 2s shortener reserves) reduce risk, not eliminate it. `/tmp/thunder` is ephemeral. See [Configuration](#configuration).
 
 ## Reverse Proxy Setup
 

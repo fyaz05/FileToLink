@@ -1,6 +1,8 @@
 """Environment configuration, validated at import."""
 
 
+import ipaddress
+
 from Thunder.utils.config_values import (
     CORRECTIONS,
     PROBLEMS,
@@ -11,16 +13,38 @@ from Thunder.utils.config_values import (
     is_valid_host,
     mongo_uri_problem,
     normalise_host,
+    parse_int,
     str_env,
     str_token_env,
 )
-from Thunder.utils.logger import logger
-from Thunder.utils.public_host import (
-    is_bind_address,
-    platform_host_source,
-    resolve_public_host,
-)
+from Thunder.utils.logger import logger, redact_secrets
+from Thunder.utils.public_host import resolve_public_host_source
 from Thunder.utils.tuning import auto_env_int, auto_stream_cap
+
+_MAX_TIMEOUT_SECONDS = 86_400 * 365
+_MAX_TOKEN_TTL_HOURS = 8_760 * 10
+
+
+def _sanitize_host_for_error(raw: str) -> str:
+    """Strip any userinfo segment and redact configured secrets before echoing a host."""
+    sanitized = raw
+    if "@" in raw:
+        scheme, sep, rest = raw.partition("://")
+        if sep and "@" not in scheme:
+            _auth, _at, host_part = rest.rpartition("@")
+            sanitized = f"{scheme}://***@{host_part}"
+        else:
+            _auth, _at, host_part = raw.rpartition("@")
+            sanitized = f"***@{host_part}"
+    return redact_secrets(sanitized)
+
+
+def _format_url_host(host: str) -> str:
+    try:
+        ipaddress.IPv6Address(host)
+    except ValueError:
+        return host
+    return f"[{host}]"
 
 
 class Var:
@@ -40,13 +64,17 @@ class Var:
         char if char.isalnum() or char in "-_" else "_"
         for char in NAME.strip()
     ) or "Thunder"
+    if len(DATABASE_NAME.encode("utf-8")) >= 64:
+        PROBLEMS.append("NAME must produce a database name shorter than 64 UTF-8 bytes")
 
-    SLEEP_THRESHOLD: int = int_env("SLEEP_THRESHOLD", 600, minimum=0)
+    SLEEP_THRESHOLD: int = int_env("SLEEP_THRESHOLD", 600, minimum=0, maximum=_MAX_TIMEOUT_SECONDS)
     WORKERS: int = int_env("WORKERS", 8, minimum=1)
     # Bounds peer resolution, message fetch and the first media chunk.
-    OPERATION_SETUP_DEADLINE: int = int_env("OPERATION_SETUP_DEADLINE", 360, minimum=1)
+    OPERATION_SETUP_DEADLINE: int = int_env(
+        "OPERATION_SETUP_DEADLINE", 360, minimum=1, maximum=_MAX_TIMEOUT_SECONDS)
     # Aborts a stream that makes no progress; not a total-download cap.
-    STREAM_IDLE_TIMEOUT: int = int_env("STREAM_IDLE_TIMEOUT", 60, minimum=1)
+    STREAM_IDLE_TIMEOUT: int = int_env(
+        "STREAM_IDLE_TIMEOUT", 60, minimum=1, maximum=_MAX_TIMEOUT_SECONDS)
     # Process-wide active stream cap; auto scales with token count; 0 disables it.
     MAX_CONCURRENT_STREAMS_TOTAL: int = auto_env_int(
         "MAX_CONCURRENT_STREAMS_TOTAL", auto_stream_cap(), minimum=0)
@@ -61,34 +89,45 @@ class Var:
 
     PORT: int = int_env("PORT", 8080, minimum=1, maximum=65535)
     BIND_ADDRESS: str = str_env("BIND_ADDRESS", "0.0.0.0")
-    PING_INTERVAL: int = int_env("PING_INTERVAL", 840, minimum=1)
+    _bind_candidate: str = BIND_ADDRESS
+    _bind_valid = False
+    if _bind_candidate and "%" not in _bind_candidate and not any(char.isspace() for char in _bind_candidate):
+        try:
+            ipaddress.ip_address(_bind_candidate)
+        except ValueError:
+            _bind_valid = (
+                not set(_bind_candidate).intersection("/\\?#@:")
+                and is_valid_host(_bind_candidate)
+            )
+        else:
+            _bind_valid = True
+    if not _bind_valid:
+        PROBLEMS.append(
+            f"BIND_ADDRESS {_sanitize_host_for_error(BIND_ADDRESS)!r} "
+            "must be a valid host or IP address without a port"
+        )
+    PING_INTERVAL: int = int_env("PING_INTERVAL", 840, minimum=1, maximum=_MAX_TIMEOUT_SECONDS)
     # 0 disables the post-boot channel watcher.
-    CHANNEL_WATCH_INTERVAL: int = int_env("CHANNEL_WATCH_INTERVAL", 3600, minimum=0)
+    CHANNEL_WATCH_INTERVAL: int = int_env(
+        "CHANNEL_WATCH_INTERVAL", 3600, minimum=0, maximum=_MAX_TIMEOUT_SECONDS)
     NO_PORT: bool = bool_env("NO_PORT", True)
 
     OWNER_ID: int = int_env("OWNER_ID", 0, minimum=0)
 
     _fqdn_raw: str = str_env("FQDN")
     _fqdn_host, _fqdn_port, _fqdn_notes = normalise_host(_fqdn_raw)
-    FQDN: str
-    FQDN_PORT: int | None
-    FQDN, FQDN_PORT = resolve_public_host(_fqdn_host, _fqdn_port, BIND_ADDRESS)
+    FQDN, FQDN_PORT, _platform_name, _platform_raw, platform_used = resolve_public_host_source(
+        _fqdn_host, _fqdn_port, BIND_ADDRESS
+    )
     HAS_SSL: bool = bool_env("HAS_SSL", True)
     PROTOCOL: str = "https" if HAS_SSL else "http"
     # An explicit FQDN port is public and wins over the bind port.
     _public_port: int | None = FQDN_PORT or (None if NO_PORT else PORT)
     PORT_SEGMENT: str = f":{_public_port}" if _public_port else ""
-    URL: str = f"{PROTOCOL}://{FQDN}{PORT_SEGMENT}/"
+    URL: str = f"{PROTOCOL}://{_format_url_host(FQDN)}{PORT_SEGMENT}/"
 
     if _fqdn_notes:
         CORRECTIONS.append(f"FQDN ({', '.join(_fqdn_notes)})")
-
-    # Report invalid resolved hosts; bind addresses may lose to platform values.
-    _platform_name, _platform_raw = platform_host_source()
-    _platform_host = normalise_host(_platform_raw)[0] if _platform_raw else ""
-    platform_used = bool(_platform_host) and (
-        not _fqdn_host or is_bind_address(_fqdn_host)
-    )
 
     configured_invalid = bool(_fqdn_raw) and (
         not _fqdn_host or (FQDN == _fqdn_host and not is_valid_host(_fqdn_host))
@@ -96,12 +135,13 @@ class Var:
     platform_invalid = bool(platform_used and FQDN and not is_valid_host(FQDN))
     if configured_invalid:
         PROBLEMS.append(
-            f"FQDN {_fqdn_raw!r} is not a valid host or host:port. "
+            f"FQDN {_sanitize_host_for_error(_fqdn_raw)!r} is not a valid host or host:port. "
             "Use a host name or bracketed IPv6 address with an optional numeric "
             "port (1–65535), without a path.")
     if platform_invalid:
         PROBLEMS.append(
-            f"{_platform_name or 'platform host'} {_platform_raw!r} is not a valid host or host:port. "
+            f"{_platform_name or 'platform host'} {_sanitize_host_for_error(_platform_raw or '')!r} "
+            "is not a valid host or host:port. "
             "Use a host name or bracketed IPv6 address with an optional numeric "
             "port (1–65535), without a path.")
 
@@ -132,20 +172,16 @@ class Var:
     if force_channel_env:
         # Invalid optional config disables the feature with a warning.
         try:
-            FORCE_CHANNEL_ID = int(force_channel_env)
+            FORCE_CHANNEL_ID = parse_int(force_channel_env, maximum=-1)
         except ValueError:
             FORCE_CHANNEL_ID = None
-        else:
-            # Zero/positive IDs do not name a channel.
-            if not FORCE_CHANNEL_ID or FORCE_CHANNEL_ID > 0:
-                FORCE_CHANNEL_ID = None
         if FORCE_CHANNEL_ID is None:
             FORCE_CHANNEL_PROBLEM = (
                 f"FORCE_CHANNEL_ID must be a channel id such as -1001234567890, "
                 f"not {force_channel_env!r}. Force-subscribe is off until it is fixed.")
 
     TOKEN_ENABLED: bool = bool_env("TOKEN_ENABLED", False)
-    TOKEN_TTL_HOURS: int = int_env("TOKEN_TTL_HOURS", 24, minimum=1)
+    TOKEN_TTL_HOURS: int = int_env("TOKEN_TTL_HOURS", 24, minimum=1, maximum=_MAX_TOKEN_TTL_HOURS)
 
     SHORTEN_ENABLED: bool = bool_env("SHORTEN_ENABLED", False)
     SHORTEN_MEDIA_LINKS: bool = bool_env("SHORTEN_MEDIA_LINKS", False)

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" && pwd)"
+HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" && pwd)" || exit 1
 
 for candidate in "$HERE/.venv/bin/python" "$HERE/.venv/Scripts/python.exe" \
                  "$HERE/venv/bin/python" "$HERE/venv/Scripts/python.exe"; do
@@ -31,14 +31,21 @@ fi
 update_enabled="${SELF_UPDATE_ENABLED:-1}"
 update_enabled="${update_enabled#"${update_enabled%%[![:space:]]*}"}"
 update_enabled="${update_enabled%"${update_enabled##*[![:space:]]}"}"
-while [[ "$update_enabled" == [\"\']* ]]; do update_enabled="${update_enabled#?}"; done
-while [[ "$update_enabled" == *[\"\'] ]]; do update_enabled="${update_enabled%?}"; done
-case "${update_enabled:-1}" in
+if [ -z "$update_enabled" ]; then
+    update_enabled="1"
+else
+    if { [[ "$update_enabled" == \"*\" ]] || [[ "$update_enabled" == \'*\' ]]; } && [ "${#update_enabled}" -ge 2 ]; then
+        update_enabled="${update_enabled:1:${#update_enabled}-2}"
+    fi
+    update_enabled="${update_enabled#"${update_enabled%%[![:space:]]*}"}"
+    update_enabled="${update_enabled%"${update_enabled##*[![:space:]]}"}"
+fi
+case "$update_enabled" in
     1|[Tt]|[Tt][Rr][Uu][Ee]|[Yy]|[Yy][Ee][Ss]|[Oo][Nn]|[Ee][Nn][Aa][Bb][Ll][Ee][Dd]) ;;
     *) update_enabled=0 ;;
 esac
 # update.py handles a missing checkout itself (it bootstraps from UPSTREAM_REPO).
-if [ "$update_enabled" != "0" ]; then
+if [ -z "${DYNO:-}" ] && [ "$update_enabled" != "0" ]; then
     "$PYTHON" update.py
     update_status=$?
     if [ "$update_status" -eq 2 ]; then

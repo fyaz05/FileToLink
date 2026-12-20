@@ -29,13 +29,19 @@ def is_git_ignored(repo: Path, relative: str) -> bool:
 
 
 def test_dockerignore_excludes_local_operational_secrets():
-    patterns = {
+    raw_lines = [
         line.strip()
         for line in (REPO / ".dockerignore").read_text(encoding="utf-8").splitlines()
         if line.strip() and not line.lstrip().startswith("#")
-    }
-    for name in ("VPS.md", "PLAN.md", "log.text", "**/source.tar.gz", "bench", "tests"):
+    ]
+    patterns = set(raw_lines)
+    for name in (
+        "VPS.md", "vps.md", "PLAN.md", "log.text", "**/*.tar.gz",
+        "**/*.session.lock", "**/logs", ".coderabbit.yaml", "bench", "tests",
+    ):
         assert name in patterns, f"{name} must not enter the image build context"
+    negations = [line for line in raw_lines if line.startswith("!")]
+    assert negations == ["!config_sample.env"], f"unexpected .dockerignore negations: {negations}"
 
 
 def test_gitignore_keeps_generated_env_files_out_of_a_self_update_commit():
@@ -57,6 +63,10 @@ def test_gitignore_keeps_generated_env_files_out_of_a_self_update_commit():
 
         (tmp / "VPS.md").write_text("ssh deploy@example.invalid\n")
         assert is_git_ignored(tmp, "VPS.md"), "VPS.md carries an SSH credential"
+        (tmp / "vps.md").write_text("ssh deploy@example.invalid\n")
+        assert is_git_ignored(tmp, "vps.md"), "vps.md carries an SSH credential"
+        (tmp / "Web Streamer.session.lock").write_text("")
+        assert is_git_ignored(tmp, "Web Streamer.session.lock"), "session locks must not be committed"
 
         (tmp / "source.tar.gz").write_bytes(b"deployment archive\n")
         assert is_git_ignored(tmp, "source.tar.gz"), "deployment archives can carry secrets"

@@ -1,27 +1,29 @@
 import errno
 import importlib.util
 import os
+import re
 
 try:
     import fcntl
 except ImportError:
     fcntl = None
 from fnmatch import fnmatch
-from os import chdir, chmod, environ, listdir, path, remove, replace, rmdir, stat
+from os import chdir, chmod, environ, listdir, path, remove, replace, rmdir
 from pathlib import Path, PurePath
-from shutil import copy2, copytree, ignore_patterns, rmtree, which
+from shutil import copytree, ignore_patterns, rmtree, which
 from sqlite3 import connect as sqlite_connect
-from stat import S_IWRITE
+from stat import S_ISLNK, S_IWRITE
 from subprocess import DEVNULL, TimeoutExpired, run as srun
 from sys import executable, exit
-from tempfile import TemporaryDirectory
-from urllib.parse import urlsplit, urlunsplit
+from tempfile import TemporaryDirectory, mkstemp
+from urllib.parse import unquote_plus, urlsplit, urlunsplit
 
 from Thunder.utils.config_values import clean_env_str, load_config_env, parse_bool_env
 from Thunder.utils.logger import logger
 
 # Rollback state lives beside the tree, so replacing the tree cannot overwrite it.
 _BOOTSTRAP = "bootstrap"
+_CHECKOUT_APPEARED = "checkout_appeared"
 _BACKUP = path.join("..", "thunder_rollback")
 _REBOOTSTRAP = path.join("..", ".thunder-rebootstrap")
 _BOOTSTRAP_MARKER = path.join("..", ".thunder-bootstrap")
@@ -51,26 +53,99 @@ _GIT_LOCATION_VARS = (
 # Thunder/logs, whose log file is open while this runs.
 _SKIP = (
     ".git", ".venv", "venv", "*.env", "*.tar.gz", "logs", "log.text",
-    "VPS.md", "PLAN.md", "__pycache__", "*.session", "*.session-journal",
-    "*.session-shm", "*.session-wal",
+    "VPS.md", "vps.md", "PLAN.md", "__pycache__", "*.session", "*.session-journal",
+    "*.session-shm", "*.session-wal", "*.session.lock",
 )
 
-load_config_env()
+_SENSITIVE_QUERY_KEYS = frozenset({
+    "token", "access_token", "private_token", "oauth_token", "auth",
+    "key", "api_key", "apikey", "secret", "password", "passwd", "sig", "signature",
+})
+_SCP_CREDENTIAL_RE = re.compile(
+    r"^[^/\\\s:@]+:[^/\s]*@(\[[^\]]+\](?:[:/].*)?|[^/\s:@\[\]]+(?:[:/].*)?)$"
+)
+_NON_SLASH_CREDENTIAL_PREFIX_RE = re.compile(r"^[^/\\\s:@]+:[^/\s]*@")
 
 UPSTREAM_REPO, _ = clean_env_str(environ.get("UPSTREAM_REPO"), "")
 UPSTREAM_BRANCH, _ = clean_env_str(environ.get("UPSTREAM_BRANCH"), "main")
 
 
+_MAX_REDACT_DEPTH = 32
+
+
+class _RedactionTooDeep(Exception):
+    """Raised when nested query/fragment separators exceed _MAX_REDACT_DEPTH."""
+
+
+def _redact_nested(raw: str, depth: int) -> str:
+    if depth >= _MAX_REDACT_DEPTH:
+        raise _RedactionTooDeep
+    positions = [pos for sep in ("?", "#") if (pos := raw.find(sep)) != -1]
+    if not positions:
+        return raw
+    idx = min(positions)
+    sep = raw[idx]
+    return f"{_redact_nested(raw[:idx], depth + 1)}{sep}{_redact_query_pairs(raw[idx + 1:], depth + 1)}"
+
+
+def _redact_query_pairs(raw: str, depth: int = 0) -> str:
+    if depth >= _MAX_REDACT_DEPTH:
+        raise _RedactionTooDeep
+    if not raw or "=" not in raw:
+        return raw
+    parts = re.split(r"([&;])", raw)
+    changed = False
+    for index in range(0, len(parts), 2):
+        item = parts[index]
+        if "=" not in item:
+            continue
+        raw_key, _, _value = item.partition("=")
+        if (
+            "?" not in raw_key
+            and "#" not in raw_key
+            and unquote_plus(raw_key).lower() in _SENSITIVE_QUERY_KEYS
+        ):
+            parts[index] = f"{raw_key}=%2A%2A%2A"
+            changed = True
+            continue
+        # Keep #foo?token=... and ?next=...?token=... without splitting a sensitive value.
+        updated = _redact_nested(item, depth + 1)
+        if updated != item:
+            parts[index] = updated
+            changed = True
+    return "".join(parts) if changed else raw
+
+
 def _redact_url(target: str) -> str:
-    """Mask embedded credentials in remote URLs before logging."""
+    """Mask embedded credentials and sensitive query/fragment parameters before logging."""
     try:
+        head, frag_sep, fragment = target.partition("#")
+        base, query_sep, query = head.partition("?")
+        if "://" not in base:
+            redacted_query = _redact_query_pairs(query) if query_sep else query
+            redacted_fragment = _redact_query_pairs(fragment) if frag_sep else fragment
+            scp_match = _SCP_CREDENTIAL_RE.match(base)
+            if scp_match:
+                base = f"***@{scp_match.group(1)}"
+            elif _NON_SLASH_CREDENTIAL_PREFIX_RE.match(base):
+                return "<redacted-url>"
+            if scp_match or redacted_query != query or redacted_fragment != fragment:
+                return f"{base}{query_sep}{redacted_query}{frag_sep}{redacted_fragment}"
+            return target
         parsed = urlsplit(target)
-    except ValueError:
-        return target
-    if not parsed.scheme or "@" not in parsed.netloc:
-        return target
-    _auth, host = parsed.netloc.rsplit("@", 1)
-    return urlunsplit((parsed.scheme, f"***@{host}", parsed.path, parsed.query, parsed.fragment))
+        if not parsed.scheme:
+            return target
+        netloc = parsed.netloc
+        if "@" in netloc:
+            _auth, host = netloc.rsplit("@", 1)
+            netloc = f"***@{host}"
+        query = _redact_query_pairs(parsed.query)
+        fragment = _redact_query_pairs(parsed.fragment)
+        if netloc == parsed.netloc and query == parsed.query and fragment == parsed.fragment:
+            return target
+        return urlunsplit((parsed.scheme, netloc, parsed.path, query, fragment))
+    except (ValueError, _RedactionTooDeep):
+        return "<redacted-url>"
 
 
 def _git_env() -> dict[str, str]:
@@ -90,6 +165,17 @@ def _reject_symlink(target: str) -> None:
         raise OSError(f"Refusing symlink target: {target}")
 
 
+def _open_nofollow(target: str, flags: int, mode: int = 0o600) -> int:
+    _reject_symlink(target)
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    return os.open(target, flags | nofollow, mode)
+
+
+def _touch_marker(target: str) -> None:
+    fd = _open_nofollow(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.close(fd)
+
+
 def _move_file(src: str, dst: str) -> None:
     _reject_symlink(dst)
     try:
@@ -97,7 +183,28 @@ def _move_file(src: str, dst: str) -> None:
     except OSError as exc:
         if exc.errno != errno.EXDEV:
             raise
-        copy2(src, dst)
+        dst_dir = path.dirname(dst) or "."
+        fd, tmp_dst = mkstemp(dir=dst_dir, prefix=f".{path.basename(dst)}.tmp.")
+        try:
+            with os.fdopen(fd, "wb") as out_handle, open(src, "rb") as in_handle:
+                while chunk := in_handle.read(65536):
+                    out_handle.write(chunk)
+                out_handle.flush()
+                os.fsync(out_handle.fileno())
+            replace(tmp_dst, dst)
+        except BaseException:
+            try:
+                remove(tmp_dst)
+            except OSError:
+                pass
+            raise
+        if os.name != "nt":
+            # Sync dst_dir before removing src so errors fail closed.
+            dir_fd = os.open(dst_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
         remove(src)
 
 
@@ -127,11 +234,18 @@ def _generated_relative(relative: str) -> bool:
 def _on_rmtree_error(func, target, exc):
     # Windows refuses to delete a read-only file, and copytree preserves that bit,
     # so a read-only file anywhere in the tree blocks the rollback cleanup. Clear
-    # the bit and retry once.
-    try:
-        chmod(target, stat(target).st_mode | S_IWRITE)
-    except OSError:
-        pass
+    # the bit and retry once; never chmod symlinks or junctions.
+    is_junction = hasattr(path, "isjunction") and path.isjunction(target)
+    if not is_junction:
+        try:
+            st = os.lstat(target)
+        except OSError:
+            st = None
+        if st is not None and not S_ISLNK(st.st_mode):
+            try:
+                chmod(target, st.st_mode | S_IWRITE)
+            except OSError:
+                pass
     func(target)
 
 
@@ -188,22 +302,23 @@ def _preflight(repo: str, branch: str) -> bool | str | None:
             pass
         return _BOOTSTRAP
 
-    if path.exists(_BOOTSTRAP_MARKER):
-        logger.warning("Rebuilding the checkout left by an interrupted bootstrap.")
-        _drop_checkout()
-        if path.lexists(".git"):
-            logger.error("Could not remove the interrupted checkout; retry on the next start.")
-            return False
-        return _BOOTSTRAP
-
     try:
         head = _git("rev-parse", "--verify", "--quiet", "HEAD")
     except OSError as e:
         logger.error(f"Could not inspect the checkout: {e}.")
         return False
     if head.returncode != 0:
+        if path.exists(_BOOTSTRAP_MARKER):
+            logger.warning("Rebuilding the checkout left by an interrupted bootstrap.")
+            _drop_checkout()
+            if path.lexists(".git"):
+                logger.error("Could not remove the interrupted checkout; retry on the next start.")
+                return False
+            return _BOOTSTRAP
         logger.error("The checkout has no commits and no bootstrap was in progress; refusing to replace it.")
         return False
+    if path.exists(_BOOTSTRAP_MARKER):
+        _clear_bootstrap_marker()
 
     try:
         status = _git("status", "--porcelain")
@@ -305,7 +420,7 @@ def _rollback(head: str = "") -> None:
     logger.error("Update failed; rolled back to the previous working code.")
 
 
-def _local_state_collision() -> str | None:
+def _local_state_collision(protected: set[str] | frozenset[str] | None = None) -> str | None:
     try:
         tracked = _git("ls-tree", "-r", "-z", "--name-only", "FETCH_HEAD",
                        timeout=_GIT_NETWORK_TIMEOUT)
@@ -318,79 +433,95 @@ def _local_state_collision() -> str | None:
     if tracked.returncode != 0:
         logger.error("Could not inspect the upstream tree.")
         return None
+    protected_paths = frozenset(protected or ())
     for raw in (tracked.stdout or b"").split(b"\0"):
         if not raw:
             continue
         relative = os.fsdecode(raw)
-        if relative == "config_sample.env" or not path.lexists(relative):
+        if relative == "config_sample.env":
             continue
-        if _generated_relative(relative):
+        if relative in protected_paths:
             return relative
-        # An upstream file can replace a local directory holding generated state.
-        if path.isdir(relative) and not path.islink(relative):
-            for root, _dirs, files in os.walk(relative):
-                for name in files + _dirs:
-                    candidate = path.join(root, name)
-                    if _generated_relative(path.relpath(candidate)):
-                        return candidate
+        if path.lexists(relative):
+            if _generated_relative(relative):
+                return relative
+            # An upstream file can replace a local directory holding generated state.
+            if path.isdir(relative) and not path.islink(relative):
+                for root, _dirs, files in os.walk(relative):
+                    for name in files + _dirs:
+                        candidate = path.join(root, name)
+                        if _generated_relative(path.relpath(candidate)):
+                            return candidate
+        for ancestor in PurePath(relative).parents:
+            ancestor_str = str(ancestor)
+            if ancestor_str in ("", "."):
+                continue
+            if ancestor_str in protected_paths or (
+                path.lexists(ancestor_str) and _generated_relative(ancestor_str)
+            ):
+                return ancestor_str
     return ""
 
 
-def _apply_upstream(repo: str, branch: str) -> bool:
-    """Fast-forward the current branch without replacing history or local state."""
+def _apply_upstream(
+    repo: str, branch: str, protected: set[str] | frozenset[str] | None = None
+) -> tuple[bool, bool]:
+    """Fast-forward the current branch; return (success, working_tree_mutated)."""
     safe_repo = _redact_url(repo)
     try:
         fetched = _git("fetch", "--quiet", "--", repo, branch,
                        timeout=_GIT_NETWORK_TIMEOUT)
     except TimeoutExpired:
         logger.error(f"Could not fetch {safe_repo} (timed out after {_GIT_NETWORK_TIMEOUT}s).")
-        return False
+        return False, False
     except OSError as e:
         logger.error(f"Could not fetch {safe_repo}: {e}.")
-        return False
+        return False, False
     if fetched.returncode != 0:
         logger.error("git fetch failed.")
-        return False
+        return False, False
 
     try:
         ancestor = _git("merge-base", "--is-ancestor", "HEAD", "FETCH_HEAD")
     except OSError as e:
         logger.error(f"Could not compare local and upstream history: {e}.")
-        return False
+        return False, False
     if ancestor.returncode != 0:
         logger.error(
             "Upstream would discard local commits or replace unrelated history. "
             "Rebase or merge those commits first; nothing has been changed.")
-        return False
+        return False, False
 
-    collision = _local_state_collision()
+    collision = _local_state_collision(protected=protected)
     if collision is None:
-        return False
+        return False, False
     if collision:
         logger.error(
             f"Upstream tracks local-only path {collision}; refusing to overwrite "
             "local state. Nothing has been changed.")
-        return False
+        return False, False
 
     try:
         result = _git("reset", "--hard", "--quiet", "FETCH_HEAD")
     except OSError as e:
         logger.error(f"Could not run git: {e}.")
-        return False
+        return False, False
     if result.returncode != 0:
         logger.error("git reset failed.")
-        return False
+        return False, True
 
-    return True
+    return True, True
 
 
-def _clear_bootstrap_marker() -> None:
+def _clear_bootstrap_marker() -> bool:
     try:
         remove(_BOOTSTRAP_MARKER)
+        return True
     except FileNotFoundError:
-        pass
+        return True
     except OSError as e:
         logger.error(f"Could not clear the bootstrap marker: {e}")
+        return False
 
 
 def _drop_checkout() -> None:
@@ -406,25 +537,23 @@ def _drop_checkout() -> None:
         logger.error(f"Could not remove the bootstrap checkout: {e}")
         # Marker lets the next run recover a stale index.
         try:
-            with open(_REBOOTSTRAP, "w", encoding="utf-8"):
-                pass
+            _touch_marker(_REBOOTSTRAP)
         except OSError:
             pass
         return
     _clear_bootstrap_marker()
 
 
-def _bootstrap_checkout(repo: str, branch: str) -> bool:
+def _bootstrap_checkout(repo: str, branch: str) -> bool | str:
     """Give a source-only deployment a git checkout at the upstream commit."""
     marked = False
     ok = False
     try:
         if path.lexists(".git"):
             logger.error("A git checkout appeared during bootstrap; refusing to replace it.")
-            return False
+            return _CHECKOUT_APPEARED
         try:
-            with open(_BOOTSTRAP_MARKER, "w", encoding="utf-8"):
-                pass
+            _touch_marker(_BOOTSTRAP_MARKER)
         except OSError as e:
             logger.error(f"Could not record the bootstrap state: {e}")
             return False
@@ -483,24 +612,24 @@ def _install_requirements() -> tuple[bool, bool]:
         pip_available = importlib.util.find_spec("pip") is not None
     except (ImportError, ValueError, OSError):
         pip_available = False
-    uv_available = which("uv") is not None
-    if not pip_available and not uv_available:
+    uv_path = which("uv")
+    if not pip_available and not uv_path:
         logger.error(
             "No package installer is available (pip module and uv are both missing); "
             "update aborted. Nothing in the environment was changed.")
         return False, False
 
-    # A running command may have changed packages; the digest cannot see that.
-    attempts = (
-        [executable, "-m", "pip", "install", "-q", "-r", "requirements.txt"],
-        ["uv", "pip", "install", "--python", executable, "-q", "-r", "requirements.txt"],
-    )
+    attempts: list[tuple[bool, list[str]]] = [
+        (pip_available, [executable, "-m", "pip", "install", "-q", "-r", "requirements.txt"]),
+    ]
+    if uv_path:
+        attempts.append(
+            (True, [uv_path, "pip", "install", "--python", executable, "-q", "-r", "requirements.txt"])
+        )
     last_error = ""
     command_ran = False
-    for command in attempts:
-        if command[0] == "uv" and not uv_available:
-            continue
-        if command[0] != "uv" and not pip_available:
+    for available, command in attempts:
+        if not available:
             continue
         try:
             result = srun(command, capture_output=True, stdin=DEVNULL, timeout=_INSTALL_TIMEOUT)
@@ -545,14 +674,16 @@ _PROBE_ENV = {
 _PROBE_PASS_ENV = (
     "PATH", "SYSTEMROOT", "COMSPEC", "PATHEXT", "WINDIR", "TMP", "TEMP", "TMPDIR",
     "HOME", "USERPROFILE", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "VIRTUAL_ENV",
-    "PYTHONPATH", "PYTHONHOME", "SSL_CERT_FILE", "SSL_CERT_DIR", "LOG_DIR",
-    "SESSION_DIR",
+    "PYTHONPATH", "PYTHONHOME", "SSL_CERT_FILE", "SSL_CERT_DIR",
 )
 
 
-def _probe_env() -> dict[str, str]:
+def _probe_env(state_dir: str | None = None) -> dict[str, str]:
     env = {key: environ[key] for key in _PROBE_PASS_ENV if key in environ}
     env.update(_PROBE_ENV)
+    if state_dir is not None:
+        env["LOG_DIR"] = path.join(state_dir, "logs")
+        env["SESSION_DIR"] = path.join(state_dir, "sessions")
     return env
 
 
@@ -583,15 +714,16 @@ def _validate() -> bool:
     try:
         # The startup chain, not just the package: import __main__ before bot
         # to match production loop creation order.
-        probe = srun(
-            [executable, "-c",
-             "from pyrogram import Client, filters, enums; "
-             "import warpcrypto, Thunder, Thunder.__main__, Thunder.bot"],
-            capture_output=True,
-            stdin=DEVNULL,
-            env=_probe_env(),
-            timeout=_VALIDATE_TIMEOUT,
-        )
+        with TemporaryDirectory(prefix="thunder-validate-", ignore_cleanup_errors=True) as state_dir:
+            probe = srun(
+                [executable, "-c",
+                 "from pyrogram import Client, filters, enums; "
+                 "import warpcrypto, Thunder, Thunder.__main__, Thunder.bot"],
+                capture_output=True,
+                stdin=DEVNULL,
+                env=_probe_env(state_dir),
+                timeout=_VALIDATE_TIMEOUT,
+            )
     except TimeoutExpired:
         logger.error(f"The application import probe timed out after {_VALIDATE_TIMEOUT}s.")
         return False
@@ -637,7 +769,7 @@ def _stale_sessions() -> list[str]:
             continue
         try:
             with open(session_path, "rb") as handle:
-                if handle.read(15) == b"SQLite format 3":
+                if handle.read(16) == b"SQLite format 3\x00":
                     sqlite_candidates.append(session_path)
         except Exception:
             continue
@@ -707,7 +839,7 @@ def _stale_sessions() -> list[str]:
 def _acquire_lock() -> int | None:
     """Hold an OS-backed lock for the whole update; never unlink a held lock."""
     try:
-        fd = os.open(_LOCK, os.O_CREAT | os.O_RDWR, 0o600)
+        fd = _open_nofollow(_LOCK, os.O_CREAT | os.O_RDWR, 0o600)
     except OSError as e:
         logger.error(f"Could not create the update lock: {e}")
         return None
@@ -745,14 +877,20 @@ def _release_lock(fd: int) -> None:
 
 
 def _run_update(repo: str, branch: str) -> bool | str | None:
+    def rollback_bootstrap() -> None:
+        _rollback("")
+        _drop_checkout()
+
     preflight = _preflight(repo, branch)
     bootstrapped = False
     if preflight == _BOOTSTRAP:
         if not _take_snapshot():
             return False
-        if not _bootstrap_checkout(repo, branch):
-            _rollback("")
-            _drop_checkout()
+        bootstrap_result = _bootstrap_checkout(repo, branch)
+        if bootstrap_result == _CHECKOUT_APPEARED:
+            return False
+        if bootstrap_result is not True:
+            rollback_bootstrap()
             return False
         bootstrapped = True
         preflight = True
@@ -765,15 +903,13 @@ def _run_update(repo: str, branch: str) -> bool | str | None:
     except OSError as e:
         logger.error(f"Could not record the current Git commit: {e}.")
         if bootstrapped:
-            _rollback("")
-            _drop_checkout()
+            rollback_bootstrap()
         return False
     head = (original.stdout or b"").decode("utf-8", "replace").strip()
     if original.returncode != 0 or not head:
         logger.error("Could not record the current Git commit.")
         if bootstrapped:
-            _rollback("")
-            _drop_checkout()
+            rollback_bootstrap()
         return False
 
     if not bootstrapped and not _take_snapshot():
@@ -783,21 +919,27 @@ def _run_update(repo: str, branch: str) -> bool | str | None:
     # is untracked in a user's checkout. The name is fixed, not per-process, so a
     # leftover from a killed run can be recovered later.
     if path.exists(_CONFIG_BACKUP) and not path.islink(_CONFIG_BACKUP):
-        remove(_CONFIG_BACKUP)
+        try:
+            remove(_CONFIG_BACKUP)
+        except OSError as e:
+            logger.error(f"Could not clear stale config backup {_CONFIG_BACKUP} ({e}).")
+            if bootstrapped:
+                rollback_bootstrap()
+            return False
     if path.islink("config.env"):
         logger.error("config.env is a symlink; refusing to replace it with a backup.")
         if bootstrapped:
-            _rollback("")
-            _drop_checkout()
+            rollback_bootstrap()
         return False
+    config_backed_up = False
     if path.exists("config.env"):
         try:
             _move_file("config.env", _CONFIG_BACKUP)
+            config_backed_up = True
         except OSError as e:
             logger.error(f"Could not protect config.env before update ({e}).")
             if bootstrapped:
-                _rollback("")
-                _drop_checkout()
+                rollback_bootstrap()
             return False
 
     def restore():
@@ -809,7 +951,12 @@ def _run_update(repo: str, branch: str) -> bool | str | None:
 
     installed = False
     try:
-        ok = _apply_upstream(repo, branch)
+        if bootstrapped:
+            ok, mutated = True, True
+        else:
+            ok, mutated = _apply_upstream(
+                repo, branch, protected={"config.env"} if config_backed_up else None
+            )
         if ok:
             ok, installed = _install_requirements()
         if ok:
@@ -818,11 +965,21 @@ def _run_update(repo: str, branch: str) -> bool | str | None:
             if installed:
                 # The except below owns the only rollback, so this cannot run twice.
                 raise DependencyUpdateError("validation failed after dependency changes")
-            restore()
+            if mutated:
+                try:
+                    restore()
+                except OSError as e:
+                    logger.error(
+                        f"Rollback failed after update error; backup kept at {_CONFIG_BACKUP}: {e}",
+                        exc_info=True,
+                    )
             return False
 
-        if bootstrapped:
-            _clear_bootstrap_marker()
+        if bootstrapped and not _clear_bootstrap_marker():
+            logger.error(
+                "Update succeeded, but the bootstrap marker could not be removed; "
+                f"delete {_BOOTSTRAP_MARKER} manually if needed."
+            )
         logger.info("Successfully updated with Latest Updates!")
 
         # Advisory: never turns a good update into a failed one.
@@ -853,10 +1010,30 @@ def _run_update(repo: str, branch: str) -> bool | str | None:
                 )
 
 
+def _pending_config_recovery() -> bool:
+    return (
+        not path.lexists("config.env")
+        and path.exists(_CONFIG_BACKUP)
+        and not path.islink(_CONFIG_BACKUP)
+    )
+
+
 def main() -> int:
     app_dir = Path(__file__).resolve().parent
     if Path.cwd().resolve() != app_dir:
         chdir(app_dir)
+    if not _pending_config_recovery():
+        enabled, _ = parse_bool_env(environ.get("SELF_UPDATE_ENABLED"), True)
+        if enabled is not True:
+            logger.info(
+                "Self-update is disabled by SELF_UPDATE_ENABLED. In containers, "
+                "rebuild and redeploy to update; nothing has been changed.")
+            return 0
+        if environ.get("DYNO"):
+            logger.info(
+                "Heroku dynos run released images, so self-update is disabled. "
+                "Rebuild and redeploy to update; nothing has been changed.")
+            return 0
     try:
         lock = _acquire_lock()
     except UpdateBusyError:

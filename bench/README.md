@@ -9,7 +9,7 @@ python bench/capacity.py --message-id <id from BIN_CHANNEL> --chunks 4 --warmup 
   --pairs "1:1,1:8,1:16,4:4,4:8,4:16,4:32,8:8,8:16,8:32,8:64"
 ```
 
-`capacity.py` drives the real aiohttp routes and Telegram clients against one streamable message. It records RSS, `GetFile` RPCs, read-ahead slots/waiters, setup queue, p50/p95/p99 latency, statuses, `Retry-After`, FloodWait counts and leftover slots. Logs and sessions use a temp directory; secrets are redacted.
+`capacity.py` drives the real aiohttp routes (`/<hash><id>/bench`) and Telegram clients against one streamable message with `sock_read=30` (total `60s`). It records RSS, `GetFile` RPCs, read-ahead slots/waiters, setup queue, p50/p95/p99 latency, statuses, errors, `Retry-After`, FloodWait counts/seconds and leftover slots. Logs and sessions use a temp directory; secrets are redacted.
 
 Current defaults: `MAX_CONCURRENT_STREAMS_TOTAL=max(16, N)`, `WZGRAM_MAX_READ_AHEAD=max(64, 16 × N)`, `MAX_CONCURRENT_CLIENT_STARTUPS=4`. `MAX_CONCURRENT_STREAMS_TOTAL=0` disables the global cap; wzgram `rate_limits` stays unset (`None`). Overflow returns `429 + Retry-After: 2`; per-client saturation (8 streams) returns `503 + Retry-After: 2`.
 
@@ -31,7 +31,7 @@ Python 3.15.2, wzgram 3.1.7, aiohttp 3.14.5, message 83833 (104,281,184 bytes), 
 | 8 | 32 | 16 | 206:16, 429:16 | 429:2 | 157.8 | 55.1 | 64 | 49 | 1 | 16 | 3.22 | 4.53 | 4.53 | 7.94 | 7.94 | 0 | 0 |
 | 8 | 64 | 16 | 206:16, 429:48 | 429:2 | 156.1 | 54.9 | 64 | 49 | 1 | 16 | 3.88 | 5.94 | 5.94 | 13.31 | 13.31 | 0 | 0 |
 
-With 16 admitted streams: read-ahead peaks at 49 (<64), setup at 16, GetFile RPCs at 64, no timeouts, all slots released, no FloodWait. TTFB p95 at 16 streams is 3.52-12.39 s (single-run network variance).
+With 16 admitted streams: read-ahead peaks at 49 (<64), setup at 16, GetFile RPCs at 64, no timeouts, all slots released, no FloodWait. `RA waiters peak` shows 1 because the sample-point check runs before acquiring an uncontested lock under `asyncio.Semaphore` race windows; actual throughput stayed unblocked. TTFB p95 at 16 streams is 3.52-12.39 s (single-run network variance).
 
 ## Secondary startup simulation
 
@@ -60,6 +60,6 @@ Overlap cuts first-secondary-ready p95 ~25% in this model.
 - Short 4-chunk streams use ~3 read-ahead slots; long streams use ~15 (5 sessions × 3 workers). 8 long streams held ~121 slots: RA 64 → 97 waiters, RA 96 → 69, RA 128+ → 0.
 - At 8 clients, 64 offered streams, 4 chunks, RA 64: cap 16/20/24 gave ~65/65/70 MiB/s with 0 waiters; cap 32/48/0 gave ~70/66/59 MiB/s with 40/102/135 waiters.
 - 16+ concurrent long streams saw temporary FloodWait/`ClientPayloadError`; cap 8 stayed clean (not a Telegram per-IP limit).
-- Live sweeps produced zero FloodWait errors and zero flood log waits, so wzgram client-side `rate_limits` stays unset (`None`).
+- Short 4-chunk sweeps produced zero FloodWait errors and zero flood log waits, whereas 16+ concurrent long streams saw temporary FloodWait/`ClientPayloadError` (not a Telegram per-IP limit); wzgram client-side `rate_limits` stays unset (`None`).
 
 Defaults scale with configured token count `N`: `MAX_CONCURRENT_STREAMS_TOTAL=max(16, N)` and `WZGRAM_MAX_READ_AHEAD=max(64, 16 × N)`, keeping the measured `16`/`64` floor for small deployments and using all tokens above 16.

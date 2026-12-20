@@ -124,6 +124,9 @@ async def authorize(user_id: int, authorized_by: int) -> bool:
             {"$set": auth_data},
             upsert=True
         )
+        from Thunder.utils.rate_limiter import rate_limiter
+
+        rate_limiter.invalidate_auth_cache(user_id)
         return True
     except Exception as e:
         logger.error(f"Error in authorize for user {user_id}: {e}", exc_info=True)
@@ -132,6 +135,9 @@ async def authorize(user_id: int, authorized_by: int) -> bool:
 async def deauthorize(user_id: int) -> bool:
     try:
         result = await db.authorized_users_col.delete_one({"user_id": user_id})
+        from Thunder.utils.rate_limiter import rate_limiter
+
+        rate_limiter.invalidate_auth_cache(user_id)
         return result.deleted_count > 0
     except Exception as e:
         logger.error(f"Error in deauthorize for user {user_id}: {e}", exc_info=True)

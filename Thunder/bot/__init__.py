@@ -7,28 +7,17 @@ from pathlib import Path
 from pyrogram import Client
 
 from Thunder.utils.config_values import clean_env_str
-from Thunder.utils.logger import logger, prepare_private_fallback_dir
+from Thunder.utils.logger import logger, prepare_private_fallback_dir, probe_writable_dir
 from Thunder.vars import Var
-
-
-def _probe_writable_dir(target: Path) -> None:
-    target.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=target):
-        pass
-
-
-def _private_fallback_dir(target: Path) -> None:
-    prepare_private_fallback_dir(target, Path(tempfile.gettempdir()))
-
 
 _session_dir_raw, _ = clean_env_str(os.getenv("SESSION_DIR"), ".")
 SESSION_DIR = Path(_session_dir_raw)
 try:
-    _probe_writable_dir(SESSION_DIR)
+    probe_writable_dir(SESSION_DIR)
 except OSError as exc:
     _fallback_session_dir = Path(tempfile.gettempdir()) / "thunder" / "sessions"
     try:
-        _private_fallback_dir(_fallback_session_dir)
+        prepare_private_fallback_dir(_fallback_session_dir, Path(tempfile.gettempdir()))
         logger.warning(
             "SESSION_DIR %s is not writable (%s); using %s",
             SESSION_DIR,

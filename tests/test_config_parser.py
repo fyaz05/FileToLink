@@ -6,6 +6,7 @@ from Thunder.utils.preflight import token_bot_id
 
 
 def parse(monkeypatch, values):
+    monkeypatch.setenv("BOT_TOKEN", "999000:ZZ" + "p" * 30)
     for key in list(os.environ):
         if key.startswith("MULTI_TOKEN"):
             monkeypatch.delenv(key, raising=False)
@@ -106,3 +107,42 @@ def test_a_comment_only_value_is_reported(monkeypatch):
         tokens, warnings = parse(monkeypatch, {"MULTI_TOKEN1": value})
         assert tokens == {}, value
         assert warnings == ["MULTI_TOKEN1 had no token after cleanup; set the bare token."], value
+
+
+def test_unicode_digits_are_ignored_in_suggested_key_names(monkeypatch):
+    bare = "123456:AA" + "x" * 30
+    tokens, warnings = parse(monkeypatch, {
+        "MULTI_TOKEN_²": bare,
+        "MULTI_TOKEN_٢": bare,
+        "MULTI_TOKEN_²3": bare,
+    })
+    assert tokens == {}
+    assert sorted(warnings) == [
+        "MULTI_TOKEN_² is invalid and ignored. Rename it to MULTI_TOKEN1.",
+        "MULTI_TOKEN_²3 is invalid and ignored. Rename it to MULTI_TOKEN3.",
+        "MULTI_TOKEN_٢ is invalid and ignored. Rename it to MULTI_TOKEN1.",
+    ]
+
+
+def test_huge_slot_digit_count_warns_without_crashing(monkeypatch):
+    huge_key = "MULTI_TOKEN" + "1" * 5000
+    valid = "123456:AA" + "x" * 30
+    tokens, warnings = parse(monkeypatch, {
+        huge_key: valid,
+        "MULTI_TOKEN1": valid,
+    })
+    assert tokens == {1: ("MULTI_TOKEN1", valid)}
+    assert warnings == [f"{huge_key} is invalid and ignored. Rename it to MULTI_TOKEN1."]
+
+
+def test_duplicate_warning_fires_when_multi_token_matches_cleaned_bot_token(monkeypatch):
+    shared = "123456:AA" + "x" * 30
+    for key in list(os.environ):
+        if key.startswith("MULTI_TOKEN"):
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("BOT_TOKEN", f'"{shared}" # primary bot')
+    monkeypatch.setenv("MULTI_TOKEN1", f"'{shared}'")
+    parser = TokenParser()
+    tokens = parser.parse_from_env()
+    assert tokens == {1: ("MULTI_TOKEN1", shared)}
+    assert parser.warnings == ["Duplicate MULTI_TOKEN values count one bot twice. Remove the duplicate."]

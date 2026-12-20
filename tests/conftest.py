@@ -15,9 +15,11 @@ os.environ.setdefault("BOT_TOKEN", "123456:AA" + "x" * 30)
 os.environ.setdefault("BIN_CHANNEL", "-1001234567890")
 os.environ.setdefault("OWNER_ID", "123456")
 os.environ.setdefault("DATABASE_URL", "mongodb://localhost:27017/thunder_test")
+os.environ.setdefault("NAME", "thunder_test")
 
-# Isolate logs and sessions from the repo and host config.
+# Isolate logs, sessions, and config from the repo and host.
 _test_state_dir = tempfile.mkdtemp(prefix="thunder_test_state_")
+os.environ.setdefault("CONFIG_FILE", os.path.join(_test_state_dir, "missing.env"))
 os.environ["LOG_DIR"] = os.path.join(_test_state_dir, "logs")
 os.environ["SESSION_DIR"] = os.path.join(_test_state_dir, "sessions")
 
@@ -42,25 +44,19 @@ atexit.register(_cleanup_test_state_dir)
 @pytest.fixture(autouse=True)
 def clean_workloads():
     """Every test starts and ends with empty workload and selection state."""
-    from Thunder.bot import (
-        cleanup_registry,
-        client_bot_ids,
-        client_keys,
-        multi_clients,
-        work_loads,
-    )
-
     def reset_state():
-        work_loads.clear()
-        multi_clients.clear()
-        cleanup_registry.clear()
-        client_keys.clear()
-        client_bot_ids.clear()
+        bot_mod = sys.modules.get("Thunder.bot")
+        if bot_mod is not None:
+            bot_mod.work_loads.clear()
+            bot_mod.multi_clients.clear()
+            bot_mod.cleanup_registry.clear()
+            bot_mod.client_keys.clear()
+            bot_mod.client_bot_ids.clear()
+            bot_mod.work_loads[0] = 0
         stream_routes = sys.modules.get("Thunder.server.stream_routes")
         if stream_routes is not None:
             stream_routes.streamers.clear()
             stream_routes.reset_selection_state()
-        work_loads[0] = 0
 
     reset_state()
     yield

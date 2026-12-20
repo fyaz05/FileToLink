@@ -4,6 +4,7 @@ import asyncio
 import html
 import os
 import shutil
+import signal
 import stat
 import sys
 import time
@@ -21,10 +22,10 @@ from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from Thunder import __version__, uptime_seconds
 from Thunder.bot import StreamBot, client_bot_ids, client_keys, multi_clients, work_loads
-from Thunder.utils.bot_utils import get_user, reply
+from Thunder.utils.bot_utils import get_user, reply, utf16_len
 from Thunder.utils.broadcast import broadcast_message
 from Thunder.utils.database import db
-from Thunder.utils.flood_wait import with_flood_retry
+from Thunder.utils.flood_wait import DEFAULT_MAX_FLOOD_WAIT_SECONDS, with_flood_retry
 from Thunder.utils.human_readable import humanbytes
 from Thunder.utils.logger import LOG_FILE, listener, logger
 from Thunder.utils.messages import (
@@ -111,7 +112,7 @@ def _chunk_telegram_text(text: str) -> list[str]:
     current_length = 0
     for char in text:
         # Telegram's limit is measured in UTF-16 code units, not Python code points.
-        char_length = escaped_lengths.get(char, 2 if ord(char) > 0xFFFF else 1)
+        char_length = escaped_lengths.get(char) or utf16_len(char)
         if current and current_length + char_length > capacity:
             chunks.append("".join(current))
             current = []
@@ -123,7 +124,7 @@ def _chunk_telegram_text(text: str) -> list[str]:
     return chunks
 
 
-async def _run_secondary_client_checks(report) -> None:
+async def _run_secondary_client_checks(report, sample_id: int | None = None) -> None:
     """Check independent clients concurrently while preserving report order."""
     from Thunder.utils import preflight
 
@@ -137,7 +138,12 @@ async def _run_secondary_client_checks(report) -> None:
         client_id, client, key = entry
         try:
             return await preflight.check_secondary_client(
-                client, key, Var.BIN_CHANNEL, client_bot_ids.get(client_id))
+                client,
+                key,
+                Var.BIN_CHANNEL,
+                client_bot_ids.get(client_id),
+                sample_message_id=sample_id,
+            )
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -146,7 +152,7 @@ async def _run_secondary_client_checks(report) -> None:
 
     outcomes = await asyncio.gather(*(check(entry) for entry in entries), return_exceptions=True)
     for outcome in outcomes:
-        if isinstance(outcome, asyncio.CancelledError):
+        if isinstance(outcome, BaseException) and not isinstance(outcome, Exception):
             raise outcome
         if isinstance(outcome, BaseException):
             logger.error("A secondary configuration check raised unexpectedly", exc_info=outcome)
@@ -176,8 +182,10 @@ async def _deliver_doctor_report(status_msg, message, rendered: str) -> None:
                     await _send_with_flood_retry(
                         partial(message.reply_text, text, parse_mode=ParseMode.HTML)
                     )
-                except Exception:
-                    pass
+                except Exception as fallback_exc:
+                    logger.warning(
+                        f"Doctor report fallback reply failed: {type(fallback_exc).__name__}: {fallback_exc}"
+                    )
 
 
 @StreamBot.on_message(filters.command("users") & owner_filter)
@@ -340,7 +348,7 @@ def _exec_restart() -> None:
             os.execv(bash, ["bash", str(script), *extra_args])
         _flush_for_exec()
         os.execv(sys.executable, [sys.executable, "-m", "Thunder", *extra_args])
-    except OSError:
+    except Exception:
         if previous_cwd is not None:
             try:
                 os.chdir(previous_cwd)
@@ -372,9 +380,10 @@ async def restart_bot(client: Client, message: Message):
 
     try:
         _exec_restart()
-    except OSError as e:
+    except Exception as e:
         if getattr(listener, "_thread", None) is None:
             listener.start()
+        await db.delete_restart_message(msg.id)
         logger.error(f"Could not restart the bot: {e}", exc_info=True)
         await reply(message, text=MSG_ERROR_GENERIC)
 
@@ -437,6 +446,11 @@ async def deauthorize_command(client: Client, message: Message):
         await reply(message, text=MSG_ERROR_GENERIC)
 
 
+def _format_user_display_name(tg_user: Any) -> str:
+    raw = f"@{tg_user.username}" if tg_user.username else tg_user.first_name or "Unknown"
+    return _escape_markdown(raw)
+
+
 @StreamBot.on_message(filters.command("listauth") & owner_filter)
 async def list_authorized_command(client: Client, message: Message):
     users = await list_allowed()
@@ -444,16 +458,36 @@ async def list_authorized_command(client: Client, message: Message):
         return await reply(
             message, text=MSG_NO_AUTH_USERS)
 
+    user_ids = [user["user_id"] for user in users]
+    resolved_users: dict[int, Any] = {}
+    for start in range(0, len(user_ids), 200):
+        batch = user_ids[start:start + 200]
+        try:
+            fetched = await with_flood_retry(
+                partial(client.get_users, batch),
+                max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
+            )
+            items = fetched if isinstance(fetched, list) else [fetched]
+            for tg_user in items:
+                uid = getattr(tg_user, "id", None)
+                if uid is not None:
+                    resolved_users[uid] = tg_user
+        except Exception:
+            logger.error("Failed to batch-fetch authorized Telegram users", exc_info=True)
+
     text = MSG_ADMIN_AUTH_LIST_HEADER
     for i, user in enumerate(users, 1):
+        tg_user = resolved_users.get(user["user_id"])
         display_name = "Unknown"
-        try:
-            tg_user = await get_user(client, user["user_id"])
-            if tg_user is not None:
-                raw_display_name = f"@{tg_user.username}" if tg_user.username else tg_user.first_name or "Unknown"
-                display_name = _escape_markdown(raw_display_name)
-        except Exception:
-            logger.error("Failed to fetch tg_user for user_id=%s", user["user_id"], exc_info=True)
+        if tg_user is not None:
+            display_name = _format_user_display_name(tg_user)
+        else:
+            try:
+                single = await get_user(client, user["user_id"])
+                if single is not None:
+                    display_name = _format_user_display_name(single)
+            except Exception:
+                logger.error("Failed to fetch tg_user for user_id=%s", user["user_id"], exc_info=True)
 
         text += MSG_AUTH_USER_INFO.format(
             i=i,
@@ -554,66 +588,159 @@ async def unban_command(client: Client, message: Message):
         await reply(message, text=MSG_ERROR_GENERIC)
 
 
+_SHELL_TIMEOUT_SECONDS = 120
+_SHELL_WAIT_TIMEOUT_SECONDS = 5
+_SHELL_MAX_OUTPUT_BYTES = 1024 * 1024
+
+
 def _shell_caption(command: str, limit: int = 1024) -> str:
-    """Keep document captions within Telegram's limit without splitting HTML entities."""
+    """Keep document captions within Telegram's UTF-16 limit without splitting HTML entities."""
     caption = MSG_SHELL_OUTPUT.format(command=html.escape(command))
-    if len(caption) <= limit:
+    if utf16_len(caption) <= limit:
         return caption
-    budget = max(0, limit - len(MSG_SHELL_OUTPUT.format(command="...")))
+    ellipsis = MSG_SHELL_OUTPUT.format(command="...")
+    ellipsis_len = utf16_len(ellipsis)
+    if ellipsis_len > limit:
+        return "..."[:max(0, limit)]
+    budget = limit - ellipsis_len
     snippet = command[:budget]
     while snippet:
         candidate = MSG_SHELL_OUTPUT.format(command=html.escape(f"{snippet}..."))
-        if len(candidate) <= limit:
+        candidate_len = utf16_len(candidate)
+        if candidate_len <= limit:
             return candidate
-        snippet = snippet[: len(snippet) - max(1, (len(candidate) - limit + 3) // 4)]
-    return MSG_SHELL_OUTPUT.format(command="...")[:limit]
+        snippet = snippet[: len(snippet) - max(1, (candidate_len - limit + 3) // 4)]
+    return ellipsis
+
+
+async def _read_stream_capped(stream: asyncio.StreamReader | None, limit: int) -> bytes:
+    if stream is None:
+        return b""
+    chunks: list[bytes] = []
+    total = 0
+    truncated = False
+    while True:
+        chunk = await stream.read(65536)
+        if not chunk:
+            break
+        remaining = limit - total
+        if remaining > 0:
+            chunks.append(chunk[:remaining])
+            total += min(len(chunk), remaining)
+        if len(chunk) > remaining:
+            truncated = True
+    if truncated:
+        chunks.append(b"\n...[output truncated]")
+    return b"".join(chunks)
+
+
+def _kill_shell_process(process: Any) -> None:
+    if os.name == "posix":
+        killpg = getattr(os, "killpg", None)
+        sigkill = getattr(signal, "SIGKILL", None)
+        pid = getattr(process, "pid", None)
+        if callable(killpg) and sigkill is not None and pid is not None:
+            try:
+                killpg(pid, sigkill)
+                return
+            except ProcessLookupError:
+                return
+    if hasattr(process, "kill"):
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
+
+
+async def _terminate_shell_process(process: Any) -> None:
+    _kill_shell_process(process)
+    wait = getattr(process, "wait", None)
+    if not callable(wait):
+        return
+    wait_task = asyncio.ensure_future(wait())
+    try:
+        await asyncio.wait({wait_task}, timeout=_SHELL_WAIT_TIMEOUT_SECONDS)
+    except asyncio.CancelledError:
+        raise
+    finally:
+        if not wait_task.done():
+            wait_task.cancel()
+        elif not wait_task.cancelled():
+            wait_task.exception()
 
 
 @StreamBot.on_message(filters.command("shell") & owner_filter)
 async def run_shell_command(client: Client, message: Message):
-    args = message.command or []
-    if len(args) < 2:
-        return await reply(
-            message, text=MSG_SHELL_USAGE, parse_mode=ParseMode.HTML)
-
-    command = " ".join(args[1:])
+    raw_text = getattr(message, "text", None) or ""
+    parts = raw_text.split(maxsplit=1)
+    if len(parts) < 2 or not parts[1].strip():
+        args = message.command or []
+        if len(args) < 2:
+            return await reply(
+                message, text=MSG_SHELL_USAGE, parse_mode=ParseMode.HTML)
+        command = " ".join(args[1:])
+    else:
+        command = parts[1].strip()
     status_msg = await reply(
         message,
         text=MSG_SHELL_EXECUTING.format(command=html.escape(command)),
         parse_mode=ParseMode.HTML,
     )
 
+    process = None
     try:
-        process = await asyncio.create_subprocess_shell(
-            command,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE
-        )
-
-        stdout, stderr = await process.communicate()
+        spawn_kwargs: dict[str, Any] = {
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.PIPE,
+        }
+        if os.name == "posix":
+            spawn_kwargs["start_new_session"] = True
+        process = await asyncio.create_subprocess_shell(command, **spawn_kwargs)
+        try:
+            async with asyncio.timeout(_SHELL_TIMEOUT_SECONDS):
+                stdout_pipe = getattr(process, "stdout", None)
+                stderr_pipe = getattr(process, "stderr", None)
+                if stdout_pipe is not None and stderr_pipe is not None:
+                    stdout, stderr = await asyncio.gather(
+                        _read_stream_capped(stdout_pipe, _SHELL_MAX_OUTPUT_BYTES),
+                        _read_stream_capped(stderr_pipe, _SHELL_MAX_OUTPUT_BYTES),
+                    )
+                    await process.wait()
+                else:
+                    stdout, stderr = await process.communicate()
+        except TimeoutError:
+            await _terminate_shell_process(process)
+            raise TimeoutError(f"Command timed out after {_SHELL_TIMEOUT_SECONDS}s") from None
+        except asyncio.CancelledError:
+            await _terminate_shell_process(process)
+            raise
 
         output = ""
         if stdout:
             output += MSG_SHELL_OUTPUT_STDOUT.format(
-                output=html.escape(stdout.decode(errors="ignore")))
+                output=html.escape(stdout.decode(errors="replace")))
         if stderr:
             output += MSG_SHELL_OUTPUT_STDERR.format(
-                error=html.escape(stderr.decode(errors="ignore")))
+                error=html.escape(stderr.decode(errors="replace")))
 
         output = output.strip() or MSG_SHELL_NO_OUTPUT
 
         await _send_with_flood_retry(status_msg.delete)
 
-        if len(output) > 4096:
-            file = BytesIO(output.encode())
-            file.name = "shell_output.txt"
-            await _send_with_flood_retry(
-                lambda: message.reply_document(
+        if utf16_len(output) > TELEGRAM_MESSAGE_LIMIT:
+            payload = output.encode("utf-8")
+            caption = _shell_caption(command)
+
+            def _send_output():
+                file = BytesIO(payload)
+                file.name = "shell_output.txt"
+                return message.reply_document(
                     file,
-                    caption=_shell_caption(command),
+                    caption=caption,
                     parse_mode=ParseMode.HTML,
                 )
-            )
+
+            await _send_with_flood_retry(_send_output)
         else:
             await reply(message, text=output, parse_mode=ParseMode.HTML)
 
@@ -639,23 +766,27 @@ async def doctor_command(client: Client, message: Message):
     report = preflight.Report()
     configuration_report = preflight.Report()
     secondary_report = preflight.Report()
+    async def run_secondary() -> None:
+        sample_id = await preflight.sample_message_id(db)
+        await _run_secondary_client_checks(secondary_report, sample_id=sample_id)
+
     outcomes = await asyncio.gather(
         preflight.verify_configuration(configuration_report),
         preflight.check_public_url(Var.URL, StreamBot.me.username if StreamBot.me else None),
         # Drift is caught against the keys recorded at boot, never re-derived here.
-        _run_secondary_client_checks(secondary_report),
+        run_secondary(),
         return_exceptions=True,
     )
 
     report.extend(configuration_report.results)
     if isinstance(outcomes[0], BaseException):
-        if isinstance(outcomes[0], asyncio.CancelledError):
+        if not isinstance(outcomes[0], Exception):
             raise outcomes[0]
         logger.error(f"Doctor: configuration checks raised: {outcomes[0]}", exc_info=outcomes[0])
         report.add(preflight.WARN, "⚠ Some configuration checks could not run. See the log.")
 
     if isinstance(outcomes[1], BaseException):
-        if isinstance(outcomes[1], asyncio.CancelledError):
+        if not isinstance(outcomes[1], Exception):
             raise outcomes[1]
         logger.error(f"Doctor: public URL check raised: {outcomes[1]}", exc_info=outcomes[1])
         report.add(preflight.WARN, "⚠ The public URL could not be checked. See the log.")
@@ -664,7 +795,7 @@ async def doctor_command(client: Client, message: Message):
 
     report.extend(secondary_report.results)
     if isinstance(outcomes[2], BaseException):
-        if isinstance(outcomes[2], asyncio.CancelledError):
+        if not isinstance(outcomes[2], Exception):
             raise outcomes[2]
         logger.error(f"Doctor: secondary checks raised: {outcomes[2]}", exc_info=outcomes[2])
         report.add(preflight.WARN, "⚠ Some secondary clients could not be checked. See the log.")
