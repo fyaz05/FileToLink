@@ -3,7 +3,7 @@ import time
 from Thunder.utils.config_values import ensure_config_env
 
 StartMonotonic = time.monotonic()
-__version__ = "2.5.7"
+__version__ = "2.6.0"
 
 # Normalize auto tuning before any submodule imports wzgram.
 ensure_config_env()

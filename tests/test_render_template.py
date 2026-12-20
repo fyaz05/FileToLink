@@ -6,6 +6,8 @@ for the config blob and attribute autoescaping for markup.
 import html
 import json
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import minijinja
@@ -273,3 +275,300 @@ async def test_unknown_template_variable_fails_loudly():
     """undefined_behavior="strict" must raise, not render an empty slot."""
     with pytest.raises(minijinja.TemplateError):
         render_template.template_env.render_template("req.html", file_name="x")
+
+
+def _run_player_js(body: str, *, config: dict | None = None, user_agent: str = "Mozilla/5.0 (Windows NT 10.0)"):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node not available")
+
+    cfg = config or {
+        "src": "https://example.invalid/f/abc123/clip.mp4?disposition=inline",
+        "mimeType": "video/mp4",
+        "fileName": "clip.mp4",
+        "isVideo": True,
+        "isAudio": False,
+    }
+    harness = f"""
+const fs = require("node:fs");
+const vm = require("node:vm");
+const noop = () => {{}};
+const makeEl = (text = "") => {{
+  const listeners = {{}};
+  const span = {{ textContent: text }};
+  return {{
+    span,
+    listeners,
+    attrs: {{}},
+    classList: {{ add: noop, remove: noop }},
+    querySelector: (s) => (s === "span" ? span : null),
+    querySelectorAll: () => [],
+    setAttribute(k, v) {{ this.attrs[k] = v; }},
+    getAttribute(k) {{ return this.attrs[k] ?? null; }},
+    removeAttribute(k) {{ delete this.attrs[k]; }},
+    addEventListener(ev, fn) {{ listeners[ev] = fn; }},
+    remove: noop,
+  }};
+}};
+const timers = new Map();
+let nextTimerId = 1;
+const el = makeEl();
+let links = [];
+const byId = {{}};
+const context = {{
+  URL,
+  console,
+  setTimeout: (fn) => {{ const id = nextTimerId++; timers.set(id, fn); return id; }},
+  clearTimeout: (id) => timers.delete(id),
+  navigator: {{
+    userAgent: {json.dumps(user_agent)},
+    maxTouchPoints: {"5" if "Android" in user_agent else "0"},
+    clipboard: {{ writeText: () => Promise.resolve() }},
+  }},
+  customElements: {{ get: () => true, whenDefined: () => Promise.resolve() }},
+  window: {{
+    __CINEMA_CONFIG__: {json.dumps(cfg)},
+    location: {{ href: "https://example.invalid/watch/abc123" }},
+    matchMedia: () => ({{ matches: false, addEventListener: noop }}),
+  }},
+  document: {{
+    title: {json.dumps(cfg["fileName"])},
+    documentElement: el,
+    getElementById: (id) => byId[id] || el,
+    querySelectorAll: (sel) => (sel === ".player-link[data-player]" ? links : []),
+    addEventListener: noop,
+    removeEventListener: noop,
+  }},
+}};
+const run = () => vm.runInNewContext(fs.readFileSync(process.argv[1], "utf8"), context);
+(async () => {{
+{body}
+}})();
+"""
+    res = subprocess.run(
+        [node, "-e", harness, str(TEMPLATE_DIR / "player.js")],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return json.loads(res.stdout)
+
+
+def _strip_css_comments(css: str) -> str:
+    return re.sub(r"/\*.*?\*/", "", css, flags=re.S)
+
+
+def _css_block(css: str, header: str) -> str:
+    """Return the body of the first CSS block matching header."""
+    pattern = re.escape(header) + r"\s*\{"
+    match = re.search(pattern, css)
+    assert match, f"missing CSS block: {header}"
+    depth = 1
+    idx = match.end()
+    while idx < len(css) and depth > 0:
+        if css[idx] == "{":
+            depth += 1
+        elif css[idx] == "}":
+            depth -= 1
+        idx += 1
+    assert depth == 0, f"unclosed CSS block: {header}"
+    return css[match.end() : idx - 1]
+
+
+def _css_blocks(css: str, selector: str) -> list[tuple[int, str]]:
+    pattern = re.escape(selector) + r"\s*\{([^{}]*)\}"
+    return [(m.start(), m.group(1)) for m in re.finditer(pattern, css)]
+
+
+async def test_android_player_list_excludes_unlisted_play_store_apps():
+    page = await render_template.render_media_page("clip.mp4", URL_WITH_AMPERSAND, mime_type="video/mp4")
+    assert 'data-player="android-vlc-beta"' not in page
+    assert 'data-player="android-mx-pro"' not in page
+    assert 'data-player="android-vlc"' in page
+    assert 'data-player="android-mx"' in page
+
+
+def test_android_player_script_omits_unlisted_play_store_apps():
+    hrefs = _run_player_js(
+        """
+const keys = ["android-vlc", "android-vlc-beta", "android-mx", "android-mx-pro"];
+links = keys.map((player) => ({ ...makeEl(), dataset: { player }, href: "#" }));
+run();
+const out = Object.fromEntries(
+  links.map((l) => [l.dataset.player, l.attrs["aria-disabled"] === "true" ? null : l.href])
+);
+console.log(JSON.stringify(out));
+""",
+        user_agent="Mozilla/5.0 (Linux; Android 14)",
+    )
+
+    assert hrefs["android-vlc-beta"] is None
+    assert hrefs["android-mx-pro"] is None
+    assert (
+        "S.browser_fallback_url=https%3A%2F%2Fplay.google.com%2Fstore%2Fapps%2Fdetails%3Fid%3Dorg.videolan.vlc;"
+        in hrefs["android-vlc"]
+    )
+    assert (
+        "S.browser_fallback_url=https%3A%2F%2Fplay.google.com%2Fstore%2Fapps%2Fdetails%3Fid%3Dcom.mxtech.videoplayer.ad;"
+        in hrefs["android-mx"]
+    )
+
+
+@pytest.mark.parametrize(
+    ("file_name", "mime_type", "expects_player"),
+    [
+        ("clip.mp4", "video/mp4", True),
+        ("song.mp3", "audio/mpeg", True),
+        ("photo.png", "image/png", False),
+        ("doc.pdf", "application/pdf", False),
+    ],
+)
+async def test_player_script_and_external_players_only_load_for_media(file_name, mime_type, expects_player):
+    page = await render_template.render_media_page(file_name, URL_WITH_AMPERSAND, mime_type=mime_type)
+
+    assert ('id="moviPlayerScript"' in page) is expects_player
+    assert ('id="playersToggle"' in page) is expects_player
+    assert ('id="playersDrawer"' in page) is expects_player
+
+
+async def test_non_media_page_has_single_download_button():
+    page = await render_template.render_media_page(
+        "doc.pdf", "https://example.invalid/f/abc/doc.pdf", mime_type="application/pdf"
+    )
+
+    assert page.count('class="cmd-btn primary"') == 1
+    non_media = re.search(r'<div class="non-media">.*?</div>', page, re.DOTALL)
+    assert non_media
+    assert "<a " not in non_media.group(0)
+
+
+def test_player_css_layout_and_cascade_rules():
+    css = _strip_css_comments((TEMPLATE_DIR / "player.css").read_text(encoding="utf-8"))
+
+    # Mobile watermark hide rule must follow base rule.
+    base_watermarks = _css_blocks(css, ".watermark")
+    assert base_watermarks
+    assert "display: flex" in base_watermarks[0][1]
+    mobile_blocks = [
+        m.group(0) for m in re.finditer(r"@media \(max-width: 768px\)\s*\{", css)
+    ]
+    assert mobile_blocks
+    mobile_content = "\n".join(_css_block(css[m.start():], "@media (max-width: 768px)") for m in re.finditer(
+        r"@media \(max-width: 768px\)\s*\{", css
+    ))
+    assert re.search(r"\.watermark\s*\{[^}]*display:\s*none", mobile_content)
+    assert css.rindex(".watermark") > base_watermarks[0][0]
+
+    # Primary confirmed state keeps white text.
+    confirmed = _css_blocks(css, ".cmd-btn.is-confirmed")
+    primary_confirmed = _css_blocks(css, ".cmd-btn.primary.is-confirmed")
+    assert confirmed
+    assert primary_confirmed
+    assert primary_confirmed[-1][0] > confirmed[-1][0]
+    assert "color: #fff" in primary_confirmed[-1][1]
+
+    assert "min-height: 100dvh" in _css_block(css, ".viewport")
+    assert "width: min(100%," in _css_block(css, ".cinema")
+    phone_block = _css_block(css, "@media (max-width: 480px)")
+    assert re.search(r"\.command-bar\s*\{[^}]*width:\s*100%", phone_block)
+    assert re.search(r"\.command-glass\s*\{[^}]*width:\s*100%", phone_block)
+    assert "grid-column: 1 / -1" in phone_block
+
+    landscape_block = _css_block(css, "@media (max-height: 500px)")
+    assert re.search(
+        r"\.cinema:not\(\.cinema--audio\):not\(\.cinema--fallback\)\s*\{[^}]*max\(220px,",
+        landscape_block,
+    )
+    assert not re.search(r"\.cinema\s*\{", landscape_block)
+
+    short_block = _css_block(css, "@media (max-height: 760px)")
+    assert re.search(r"\.drawer-panel\.open\s*\{[^}]*margin-top:\s*var\(--space-lg\)", short_block)
+
+
+@pytest.mark.parametrize(
+    ("track_count", "expects_subtitles"),
+    [
+        (0, False),
+        (1, True),
+    ],
+)
+def test_audio_page_subtitles_button_depends_on_text_tracks(track_count, expects_subtitles):
+    added = _run_player_js(
+        f"""
+const added = [];
+byId.player = {{
+  ...makeEl(),
+  textTracks: {{ length: {track_count} }},
+  shadowRoot: {{ querySelector: () => ({{ click: noop }}) }},
+  addControl: (spec) => added.push(spec.id),
+}};
+run();
+console.log(JSON.stringify(added));
+""",
+        config={
+            "src": "https://example.invalid/f/abc123/song.mka?disposition=inline",
+            "mimeType": "audio/x-matroska",
+            "fileName": "song.mka",
+            "isVideo": False,
+            "isAudio": True,
+        },
+    )
+    assert ("thunder-subtitles" in added) is expects_subtitles
+    assert "thunder-audio-track" in added
+
+
+def test_audio_page_registers_subtitles_when_text_tracks_arrive_later():
+    result = _run_player_js(
+        """
+const added = [];
+const trackListeners = {};
+const textTracks = {
+  length: 0,
+  addEventListener(ev, fn) { trackListeners[ev] = fn; },
+};
+const player = {
+  ...makeEl(),
+  textTracks,
+  shadowRoot: { querySelector: () => ({ click: noop }) },
+  addControl: (spec) => added.push(spec.id),
+};
+byId.player = player;
+run();
+const initial = [...added];
+textTracks.length = 1;
+trackListeners.addtrack();
+player.listeners.loadedmetadata();
+console.log(JSON.stringify({ initial, after: added }));
+""",
+        config={
+            "src": "https://example.invalid/f/abc123/song.mka?disposition=inline",
+            "mimeType": "audio/x-matroska",
+            "fileName": "song.mka",
+            "isVideo": False,
+            "isAudio": True,
+        },
+    )
+    assert result["initial"] == ["thunder-audio-track"]
+    assert result["after"] == ["thunder-audio-track", "thunder-subtitles"]
+
+
+def test_rapid_clicks_restore_original_button_labels():
+    labels = _run_player_js(
+        """
+const copyBtn = makeEl("Copy Link");
+const downloadBtn = makeEl("Download");
+byId.copyBtn = copyBtn;
+byId.downloadBtn = downloadBtn;
+run();
+await copyBtn.listeners.click();
+await copyBtn.listeners.click();
+downloadBtn.listeners.click();
+downloadBtn.listeners.click();
+for (const fn of [...timers.values()]) fn();
+console.log(JSON.stringify({
+  copy: copyBtn.span.textContent,
+  download: downloadBtn.span.textContent,
+}));
+"""
+    )
+    assert labels == {"copy": "Copy Link", "download": "Download"}

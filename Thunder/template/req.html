@@ -83,7 +83,6 @@
                 {% else %}
                 <div class="non-media">
                     <p>{{ mime_type }} isn't a media file, so there is nothing to play.</p>
-                    <a class="cmd-btn primary" href="{{ download_url }}" download aria-label="Download {{ file_name }}">Download</a>
                 </div>
                 {% endif %}
             </div>
@@ -107,6 +106,7 @@
                     <span>Copy Link</span>
                 </button>
 
+                {% if is_video or is_audio %}
                 <div class="cmd-divider"></div>
 
                 <button type="button" class="cmd-btn drawer-trigger" id="playersToggle" aria-expanded="false" aria-controls="drawerPanel" aria-label="Open in external player">
@@ -118,9 +118,11 @@
                         <path d="M7.41 8.59L12 13.17l4.59-4.58L18 10l-6 6-6-6 1.41-1.41z" />
                     </svg>
                 </button>
+                {% endif %}
             </div>
         </div>
 
+        {% if is_video or is_audio %}
         <aside class="drawer" id="playersDrawer" aria-label="External players">
             <div class="drawer-panel" id="drawerPanel" inert>
                 <div class="player-group" id="androidGroup" role="group" aria-labelledby="androidGroupLabel">
@@ -134,17 +136,9 @@
                             <span class="player-icon" style="--icon-hue:30" aria-hidden="true">VL</span>
                             VLC
                         </a>
-                        <a href="#" data-player="android-vlc-beta" class="player-link">
-                            <span class="player-icon" style="--icon-hue:35" aria-hidden="true">VB</span>
-                            VLC Beta
-                        </a>
                         <a href="#" data-player="android-mx" class="player-link">
                             <span class="player-icon" style="--icon-hue:265" aria-hidden="true">MX</span>
                             MX Player
-                        </a>
-                        <a href="#" data-player="android-mx-pro" class="player-link">
-                            <span class="player-icon" style="--icon-hue:45" aria-hidden="true">MX</span>
-                            MX Player Pro
                         </a>
                         <a href="#" data-player="android-splayer" class="player-link">
                             <span class="player-icon" style="--icon-hue:200" aria-hidden="true">SP</span>
@@ -226,6 +220,7 @@
                 </div>
             </div>
         </aside>
+        {% endif %}
 
         <footer class="footer-group">
 
@@ -258,6 +253,7 @@
         };
     </script>
     <script src="/assets/player.js?v={{ asset_version }}" defer></script>
+    {% if is_video or is_audio %}
     <!-- Deferred order matters: player.js attaches the player listeners
          before this module can upgrade the element. Pinned deliberately: this
          is the primary playback path, so an upstream release must never reach
@@ -267,6 +263,7 @@
             src="https://cdn.jsdelivr.net/npm/movi-player@0.4.1/dist/element.js"
             integrity="sha384-MiadXwbnxmwu8zgutuLZHSnaqFF26QjXlnmi3y5MvCedBkHThmEs5+F+ZeRx9m+y"
             crossorigin="anonymous"></script>
+    {% endif %}
 </body>
 
 </html>
