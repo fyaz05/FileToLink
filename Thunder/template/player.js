@@ -152,12 +152,24 @@
     },
   ];
 
+  const addedControls = new Set();
+  let boundTextTracks = null;
+
+  const bindTextTracks = () => {
+    const tracks = player?.textTracks;
+    if (!tracks || tracks === boundTextTracks || typeof tracks.addEventListener !== "function") return;
+    boundTextTracks = tracks;
+    tracks.addEventListener("addtrack", addTrackButtons);
+  };
+
   const addTrackButtons = () => {
     if (typeof player?.addControl !== "function") return;
+    bindTextTracks();
     const root = player.shadowRoot;
     if (!root) return;
 
     for (const spec of TRACK_BUTTONS) {
+      if (addedControls.has(spec.id)) continue;
       if (spec.videoOnly && config.isAudio && !(player.textTracks?.length > 0)) continue;
       // Nothing to open if the file has no track of this kind.
       if (!root.querySelector(spec.selector)) continue;
@@ -171,6 +183,7 @@
           placement: "bar",
           onSelect: () => root.querySelector(spec.selector)?.click(),
         });
+        addedControls.add(spec.id);
       } catch {
         /* a control that will not register must not break the page */
       }
@@ -180,6 +193,7 @@
   // The player builds its chrome once the source is known, so wait for it.
   if (player) {
     fallbackTimer = setTimeout(revealFallback, PLAYER_FALLBACK_DELAY_MS);
+    player.addEventListener("loadedmetadata", addTrackButtons);
     const onPlayerReady = () => {
       if (fallbackTimer !== null) {
         clearTimeout(fallbackTimer);

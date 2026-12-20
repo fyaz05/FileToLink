@@ -1253,7 +1253,7 @@ movi-player[hidden] {
   .masthead {
     margin-bottom: var(--space-xs);
   }
-  .cinema {
+  .cinema:not(.cinema--audio):not(.cinema--fallback) {
     width: min(100%, calc(max(220px, 100dvh - 8rem) * 16 / 9));
   }
   .image-viewer img {

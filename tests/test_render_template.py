@@ -475,7 +475,11 @@ def test_player_css_layout_and_cascade_rules():
     assert "grid-column: 1 / -1" in phone_block
 
     landscape_block = _css_block(css, "@media (max-height: 500px)")
-    assert "max(220px," in landscape_block
+    assert re.search(
+        r"\.cinema:not\(\.cinema--audio\):not\(\.cinema--fallback\)\s*\{[^}]*max\(220px,",
+        landscape_block,
+    )
+    assert not re.search(r"\.cinema\s*\{", landscape_block)
 
     short_block = _css_block(css, "@media (max-height: 760px)")
     assert re.search(r"\.drawer-panel\.open\s*\{[^}]*margin-top:\s*var\(--space-lg\)", short_block)
@@ -511,6 +515,41 @@ console.log(JSON.stringify(added));
     )
     assert ("thunder-subtitles" in added) is expects_subtitles
     assert "thunder-audio-track" in added
+
+
+def test_audio_page_registers_subtitles_when_text_tracks_arrive_later():
+    result = _run_player_js(
+        """
+const added = [];
+const trackListeners = {};
+const textTracks = {
+  length: 0,
+  addEventListener(ev, fn) { trackListeners[ev] = fn; },
+};
+const player = {
+  ...makeEl(),
+  textTracks,
+  shadowRoot: { querySelector: () => ({ click: noop }) },
+  addControl: (spec) => added.push(spec.id),
+};
+byId.player = player;
+run();
+const initial = [...added];
+textTracks.length = 1;
+trackListeners.addtrack();
+player.listeners.loadedmetadata();
+console.log(JSON.stringify({ initial, after: added }));
+""",
+        config={
+            "src": "https://example.invalid/f/abc123/song.mka?disposition=inline",
+            "mimeType": "audio/x-matroska",
+            "fileName": "song.mka",
+            "isVideo": False,
+            "isAudio": True,
+        },
+    )
+    assert result["initial"] == ["thunder-audio-track"]
+    assert result["after"] == ["thunder-audio-track", "thunder-subtitles"]
 
 
 def test_rapid_clicks_restore_original_button_labels():
