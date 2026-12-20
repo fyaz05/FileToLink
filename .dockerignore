@@ -11,6 +11,7 @@
 **/*.session-journal
 **/*.session-shm
 **/*.session-wal
+**/*.session.lock
 Thunder/logs
 **/logs
 .venv
@@ -41,6 +42,7 @@ README.md
 AGENTS.md
 .coderabbit.yaml
 VPS.md
+vps.md
 PLAN.md
 log.text
 **/*.tar.gz

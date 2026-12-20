@@ -53,8 +53,8 @@ _GIT_LOCATION_VARS = (
 # Thunder/logs, whose log file is open while this runs.
 _SKIP = (
     ".git", ".venv", "venv", "*.env", "*.tar.gz", "logs", "log.text",
-    "VPS.md", "PLAN.md", "__pycache__", "*.session", "*.session-journal",
-    "*.session-shm", "*.session-wal",
+    "VPS.md", "vps.md", "PLAN.md", "__pycache__", "*.session", "*.session-journal",
+    "*.session-shm", "*.session-wal", "*.session.lock",
 )
 
 _SENSITIVE_QUERY_KEYS = frozenset({
