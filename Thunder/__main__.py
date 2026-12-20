@@ -809,7 +809,7 @@ def _close_loop(
     if loop.is_closed():
         return
     if executor is None:
-        # Fallback for non-LOOP event loops created in tests or embeds.
+        # Fallback for non-LOOP loops in tests/embeds.
         executor = DEFAULT_EXECUTOR if loop is LOOP else getattr(loop, "_default_executor", None)
     steps: tuple[tuple[str, Any], ...] = (
         (

@@ -1206,3 +1206,28 @@ def test_int_helpers_report_over_limit_integers_distinctly(monkeypatch):
     assert "TEST_INT_ENV is too large to parse as a whole number" in cv.PROBLEMS
     assert "TEST_AUTO_INT is too large to parse as a whole number" in cv.PROBLEMS
     assert "WZGRAM_MAX_READ_AHEAD is too large to parse as a whole number" in cv.PROBLEMS
+
+
+def test_bind_address_error_redacts_configured_secret(tmp_path):
+    token = "123456:AA" + "s" * 30
+    env = {
+        **GOOD,
+        "BOT_TOKEN": token,
+        "BIND_ADDRESS": token,
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(tmp_path),
+        "LOG_DIR": str(tmp_path / "logs"),
+        "SESSION_DIR": str(tmp_path / "sessions"),
+        "CONFIG_FILE": str(tmp_path / "missing.env"),
+    }
+    res = subprocess.run(
+        [sys.executable, "-c", "from Thunder.vars import Var"],
+        cwd=REPO,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert res.returncode != 0
+    assert "BIND_ADDRESS" in res.stderr
+    assert token not in res.stderr

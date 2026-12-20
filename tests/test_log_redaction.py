@@ -269,3 +269,40 @@ def test_logger_bot_file_mode_is_0600(tmp_path):
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip().splitlines()[-1] == "0o600"
+
+
+def test_database_secrets_recovers_dotted_password_before_raw_hash():
+    uri = "mongodb://alice:pa.ss#word@db.example:27017/thunder"
+    secrets = logger_mod._database_secrets(uri)
+    assert "pa.ss#word" in secrets
+
+
+def test_file_handler_discarded_when_post_open_setup_fails(tmp_path):
+    import subprocess
+    import sys
+
+    log_dir = tmp_path / "logs"
+    missing_tmp = tmp_path / "missing_parent" / "tmp"
+    code = (
+        "import os, tempfile\n"
+        "from logging.handlers import RotatingFileHandler\n"
+        f"os.environ['LOG_DIR'] = {str(log_dir)!r}\n"
+        f"tempfile.gettempdir = lambda: {str(missing_tmp)!r}\n"
+        "closed = []\n"
+        "orig_close = RotatingFileHandler.close\n"
+        "def spy_close(self):\n"
+        "    closed.append(self)\n"
+        "    return orig_close(self)\n"
+        "def fail_set_formatter(self, _fmt):\n"
+        "    raise OSError('formatter setup failed')\n"
+        "RotatingFileHandler.close = spy_close\n"
+        "RotatingFileHandler.setFormatter = fail_set_formatter\n"
+        "import Thunder.utils.logger as lg\n"
+        "assert lg.file_handler is None\n"
+        "assert len(closed) >= 1\n"
+        "lg.listener.stop()\n"
+        "print('OK')\n"
+    )
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
+    assert res.returncode == 0, res.stdout + res.stderr
+    assert "OK" in res.stdout

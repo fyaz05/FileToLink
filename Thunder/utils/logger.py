@@ -53,9 +53,9 @@ def _looks_like_mongo_host(segment: str) -> bool:
         return False
     return all(
         bool(item) and (
-            "." in item
-            or (item.startswith("[") and "]" in item)
-            or bool(re.fullmatch(r"[^/:?#]+:[0-9]+", item))
+            bool(re.fullmatch(r"[^/:?#]+:[0-9]+", item))
+            if (":" in item and not (item.startswith("[") and "]" in item))
+            else ("." in item or (item.startswith("[") and "]" in item))
         )
         for item in host_part.split(",")
     )
@@ -68,9 +68,8 @@ def _database_secrets(uri: str) -> frozenset[str]:
     if not separator:
         return frozenset()
     secrets: set[str] = set()
-    # Isolate the authority (before /, ?, #) first so '@' in a DB path or
-    # query value (e.g. /db@tenant or ?appName=bot@prod) never becomes userinfo.
-    # Fall back across delimiters only for an unescaped separator in a password.
+    # Check authority (before /, ?, #) first so '@' in paths/queries stays out of userinfo;
+    # fall back only for unescaped separators in a password.
     authority = re.split(r"[/?#]", rest, maxsplit=1)[0]
     has_query = "?" in rest
     query = rest.partition("?")[2] if has_query else ""
@@ -246,14 +245,19 @@ for _candidate_dir in dict.fromkeys((LOG_DIR, _fallback_log_dir)):
             prepare_private_fallback_dir(Path(_candidate_dir))
         else:
             _ensure_private_dir_tree(Path(_candidate_dir))
-        file_handler = RotatingFileHandler(
+        candidate = RotatingFileHandler(
             _candidate_file, maxBytes=10 * 1024 * 1024, backupCount=5, encoding="utf-8"
         )
-        if os.name != "nt":
-            info = os.lstat(_candidate_file)
-            if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid():
-                os.chmod(_candidate_file, 0o600)
-        file_handler.setFormatter(formatter)
+        try:
+            if os.name != "nt":
+                info = os.lstat(_candidate_file)
+                if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid():
+                    os.chmod(_candidate_file, 0o600)
+            candidate.setFormatter(formatter)
+        except OSError:
+            candidate.close()
+            raise
+        file_handler = candidate
         LOG_DIR = _candidate_dir
         LOG_FILE = _candidate_file
         break

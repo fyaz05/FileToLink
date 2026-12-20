@@ -1406,3 +1406,29 @@ async def test_shell_command_caps_output_and_drains_pipes(monkeypatch):
     assert "b" * 8 in replies[-1]
     assert "b" * 9 not in replies[-1]
 
+
+
+async def test_terminate_shell_process_propagates_cancellation():
+    from Thunder.bot.plugins import admin
+
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    class HangingProc:
+        def kill(self):
+            return None
+
+        async def wait(self):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+    task = asyncio.create_task(admin._terminate_shell_process(HangingProc()))
+    await asyncio.wait_for(started.wait(), timeout=1)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=1)
+    assert cancelled.is_set()

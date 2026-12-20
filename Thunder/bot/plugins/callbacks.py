@@ -167,6 +167,11 @@ async def cancel_broadcast(client: Client, callback_query: CallbackQuery):
                 await with_flood_retry(lambda: callback_query.answer())
             except QueryIdInvalid:
                 logger.debug(f"Callback query expired while cancelling broadcast {broadcast_id}.")
+            except Exception as answer_err:
+                logger.error(
+                    f"Failed to acknowledge cancel callback for broadcast {broadcast_id}: {answer_err}",
+                    exc_info=True,
+                )
             await with_flood_retry(lambda: message.edit_text(
                 MSG_BROADCAST_CANCEL.format(broadcast_id=broadcast_id)
             ))

@@ -990,6 +990,7 @@ def test_redact_url_masks_credentials_queries_and_invalid_urls():
     assert module._redact_url(
         "https://example.com/r?next=https://evil.test/?token=s1"
     ) == "https://example.com/r?next=https://evil.test/?token=%2A%2A%2A"
+    assert module._redact_url("https://example.com/r?" + "route?" * 1000 + "token=value") == "<redacted-url>"
 
 
 def test_local_state_collision_detects_generated_ancestor(tmp_path, monkeypatch):

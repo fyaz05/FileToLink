@@ -1378,7 +1378,7 @@ async def test_a_lost_claim_with_a_failed_competing_lookup_keeps_the_copy(monkey
 
     async def fake_renew(*_args, **_kwargs):
         renewals.append(1)
-        return False
+        return len(renewals) == 1
 
     async def fake_copy(_msg):
         return stored
@@ -1403,7 +1403,7 @@ async def test_a_lost_claim_with_a_failed_competing_lookup_keeps_the_copy(monkey
     record, stored_msg, reused = await canonical_files.get_or_create_canonical_file(
         as_message(_ingest_source()), fake_copy)
 
-    assert len(renewals) == 1
+    assert len(renewals) == 2
     assert record is None
     assert stored_msg is stored
     assert reused is False
@@ -1638,7 +1638,7 @@ async def test_a_failed_ban_lookup_refuses_the_request_and_tells_the_user(monkey
     assert await decorators.check_banned(None, as_message(Unreachable())) is False
 
 
-def test_quote_media_name_encodes_dot_segments():
+def test_quote_media_name_replaces_dot_segments():
     assert bot_utils.quote_media_name(".") == "_"
     assert bot_utils.quote_media_name("..") == "_"
     assert bot_utils.quote_media_name("a/b.txt") == "a_b.txt"
@@ -1671,11 +1671,14 @@ async def test_fwd_media_retries_media_caption_too_long_with_empty_caption(retry
 async def test_process_single_edits_status_on_throttled_canonical(monkeypatch):
     from Thunder.utils.messages import MSG_ERROR_PROCESSING_MEDIA
 
+    fwd_calls = []
+
     async def throttled(_file_msg, _forward):
         return None, None, True
 
-    async def unexpected_fwd(_file_msg):
-        raise AssertionError("fwd_media must not run on throttled canonical validation")
+    async def unexpected_fwd(file_msg):
+        fwd_calls.append(file_msg)
+        return None
 
     monkeypatch.setattr(stream, "get_or_create_canonical_file", throttled)
     monkeypatch.setattr(stream, "fwd_media", unexpected_fwd)
@@ -1686,6 +1689,7 @@ async def test_process_single_edits_status_on_throttled_canonical(monkeypatch):
         as_client(FakeClient()), as_message(msg), as_message(FakeMessage()), as_message(status), False
     )
     assert result is None
+    assert fwd_calls == []
     assert status.edits == [MSG_ERROR_PROCESSING_MEDIA]
     assert status.deleted is False
 
@@ -1722,11 +1726,14 @@ async def test_process_single_skips_double_forward_when_uniqid_present(monkeypat
 
     from Thunder.utils.messages import MSG_ERROR_PROCESSING_MEDIA
 
+    fwd_calls = []
+
     async def no_canonical(_file_msg, _forward):
         return None, None, False
 
-    async def unexpected_fwd(_file_msg):
-        raise AssertionError("must not double-forward when file_unique_id is present")
+    async def unexpected_fwd(file_msg):
+        fwd_calls.append(file_msg)
+        return None
 
     monkeypatch.setattr(stream, "get_or_create_canonical_file", no_canonical)
     monkeypatch.setattr(stream, "fwd_media", unexpected_fwd)
@@ -1748,6 +1755,7 @@ async def test_process_single_skips_double_forward_when_uniqid_present(monkeypat
         as_client(FakeClient()), as_message(msg), as_message(file_msg), as_message(status), False
     )
     assert result is None
+    assert fwd_calls == []
     assert status.edits == [MSG_ERROR_PROCESSING_MEDIA]
     assert status.deleted is False
 
@@ -2247,11 +2255,14 @@ async def test_channel_receive_handler_skips_double_forward_when_uniqid_present(
     async def no_shortener(_cli, _msg):
         return False
 
+    fwd_calls = []
+
     async def no_canonical(_msg, _fwd):
         return None, None, False
 
-    async def unexpected_fwd(_msg):
-        raise AssertionError("must not double-forward when file_unique_id is present")
+    async def unexpected_fwd(m):
+        fwd_calls.append(m)
+        return None
 
     async def run_now(bot, message, handler, *args, **kwargs):
         await handler(bot, message, *args, **kwargs)
@@ -2280,6 +2291,7 @@ async def test_channel_receive_handler_skips_double_forward_when_uniqid_present(
         video_note=None,
     )
     await stream.channel_receive_handler(as_client(FakeClient()), as_message(msg))
+    assert fwd_calls == []
 
 
 async def test_private_receive_handler_ignores_anonymous_message(monkeypatch):
@@ -2500,3 +2512,28 @@ async def test_shell_command_handles_process_lookup_error_and_rebuilds_bytesio_o
     assert positions[0][0] is not positions[1][0]
     assert positions[0][1] == 0
     assert positions[1][1] == 0
+
+
+async def test_process_batch_sends_dm_even_when_prefix_does_not_fit(monkeypatch):
+    from types import SimpleNamespace
+
+    long_url = "https://example.invalid/?" + "&" * 800
+
+    async def fetch_one(_cli, _chat_id, _ids, **_kwargs):
+        return [SimpleNamespace(id=1, media=True)]
+
+    async def fake_single(_bot, _msg, _file_msg, _status, _is_batch, **_kwargs):
+        return {"online_link": long_url}
+
+    monkeypatch.setattr(stream, "fetch_messages", fetch_one)
+    monkeypatch.setattr(stream, "process_single", fake_single)
+
+    bot = FakeClient()
+    msg = FakeMessage(
+        chat=Chat(id=-10055, type=ChatType.SUPERGROUP, title="T" * 100),
+        from_user=User(id=5, first_name="Ada"),
+    )
+    await stream.process_batch(as_client(bot), as_message(msg), 1, 1, as_message(FakeStatus()), False)
+    assert len(bot.sent) == 1
+    assert "Batch Links from" not in bot.sent[0]["text"]
+    assert bot_utils.utf16_len(bot.sent[0]["text"]) <= 4096

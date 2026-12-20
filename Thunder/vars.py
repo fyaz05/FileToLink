@@ -17,7 +17,7 @@ from Thunder.utils.config_values import (
     str_env,
     str_token_env,
 )
-from Thunder.utils.logger import logger
+from Thunder.utils.logger import logger, redact_secrets
 from Thunder.utils.public_host import resolve_public_host_source
 from Thunder.utils.tuning import auto_env_int, auto_stream_cap
 
@@ -26,15 +26,17 @@ _MAX_TOKEN_TTL_HOURS = 8_760 * 10
 
 
 def _sanitize_host_for_error(raw: str) -> str:
-    """Strip any userinfo segment before echoing a rejected host string."""
-    if "@" not in raw:
-        return raw
-    scheme, sep, rest = raw.partition("://")
-    if sep and "@" not in scheme:
-        _auth, _at, host_part = rest.rpartition("@")
-        return f"{scheme}://***@{host_part}"
-    _auth, _at, host_part = raw.rpartition("@")
-    return f"***@{host_part}"
+    """Strip any userinfo segment and redact configured secrets before echoing a host."""
+    sanitized = raw
+    if "@" in raw:
+        scheme, sep, rest = raw.partition("://")
+        if sep and "@" not in scheme:
+            _auth, _at, host_part = rest.rpartition("@")
+            sanitized = f"{scheme}://***@{host_part}"
+        else:
+            _auth, _at, host_part = raw.rpartition("@")
+            sanitized = f"***@{host_part}"
+    return redact_secrets(sanitized)
 
 
 def _format_url_host(host: str) -> str:

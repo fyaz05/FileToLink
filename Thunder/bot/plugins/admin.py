@@ -661,7 +661,7 @@ async def _terminate_shell_process(process: Any) -> None:
     try:
         await asyncio.wait({wait_task}, timeout=_SHELL_WAIT_TIMEOUT_SECONDS)
     except asyncio.CancelledError:
-        pass
+        raise
     finally:
         if not wait_task.done():
             wait_task.cancel()

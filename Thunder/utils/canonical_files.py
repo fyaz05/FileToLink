@@ -655,9 +655,9 @@ async def get_or_create_canonical_file(
                         schedule_touch_file_record(reusable_record, reused=True)
                         return reusable_record, None, True
 
-                    # Validation can take longer than the lease; only renew if a
-                    # stale record actually required a Telegram check.
-                    if stale_record and not await renew_claim():
+                    # Check ownership before copying even without a stale record:
+                    # background renewal may have marked the claim lost during lookup.
+                    if not await renew_claim():
                         continue
 
                     stored_message = await copy_media(source_message)

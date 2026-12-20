@@ -262,8 +262,14 @@ def parse_range_header(range_header: str, file_size: int) -> RangeSelection:
         return full
 
     if "," in spec:
-        for part in spec.split(","):
-            match = RANGE_SPEC_REGEX.fullmatch(part.strip())
+        members = [part.strip() for part in spec.split(",") if part.strip()]
+        if not members:
+            raise web.HTTPBadRequest(
+                text=f"Invalid range header: {range_header}",
+                headers={**CORS_HEADERS, "X-Content-Type-Options": "nosniff"},
+            )
+        for member in members:
+            match = RANGE_SPEC_REGEX.fullmatch(member)
             if not match or not any(match.groups()):
                 raise web.HTTPBadRequest(
                     text=f"Invalid range header: {range_header}",
@@ -743,7 +749,7 @@ async def player_asset(request: web.Request):
     try:
         stat = await asyncio.to_thread(path.stat)
     except OSError as e:
-        logger.error(f"Player asset missing: {file_name} - {e}")
+        logger.error(f"Player asset missing: {file_name} - {e}", exc_info=True)
         raise web.HTTPNotFound(text="Asset not found") from e
 
     # Distinct strong ETags per encoding (RFC 9110 §8.8.3.3); cache stays keyed by source version.
@@ -768,7 +774,7 @@ async def player_asset(request: web.Request):
                 try:
                     loaded_etag, raw, compressed = await asyncio.to_thread(_read_and_compress_asset, path)
                 except OSError as e:
-                    logger.error(f"Player asset missing: {file_name} - {e}")
+                    logger.error(f"Player asset missing: {file_name} - {e}", exc_info=True)
                     raise web.HTTPNotFound(text="Asset not found") from e
                 cached = (loaded_etag, raw, compressed)
                 _asset_cache[file_name] = cached

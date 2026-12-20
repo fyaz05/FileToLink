@@ -73,7 +73,7 @@ def _extract_origin(site: str) -> str:
         or port == 0
         or parsed.username is not None
         or parsed.password is not None
-        or not _valid_link_host(host)
+        or not _valid_link_host(host, allow_single_label=True)
     ):
         return ""
     netloc = f"[{host}]" if ":" in host else host
@@ -82,7 +82,7 @@ def _extract_origin(site: str) -> str:
     return f"https://{netloc}{parsed.path.rstrip('/')}"
 
 
-def _valid_link_host(host: str) -> bool:
+def _valid_link_host(host: str, *, allow_single_label: bool = False) -> bool:
     if not host or "%" in host:
         return False
     if ":" in host or host[0].isdigit():
@@ -101,7 +101,7 @@ def _valid_link_host(host: str) -> bool:
     if not ascii_host or len(ascii_host) > 253:
         return False
     labels = ascii_host.split(".")
-    if len(labels) < 2 or labels[-1].isdigit():
+    if len(labels) < (1 if allow_single_label else 2) or labels[-1].isdigit():
         return False
     for label in labels:
         if not 1 <= len(label) <= 63 or label.startswith("-") or label.endswith("-"):

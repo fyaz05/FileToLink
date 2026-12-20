@@ -42,7 +42,7 @@ Plugins: `admin.py`, `common.py`, `stream.py`, `callbacks.py`.
 - Create `LOOP` before importing `Thunder.bot`; wzgram binds clients at creation.
 - Clean up sessions (`close_client_storage`) on failed/cancelled starts; `load_session()`/`connect()` can leave `SQLiteStorage`'s thread open.
 - `db` is a `Database` wrapper, not the raw Mongo client.
-- `is_admin()` (checks if the bot is admin/owner in a chat) and `owner_only()` (callback owner) are async helpers, not filters; use `filters.user(Var.OWNER_ID)` on owner handlers.
+- `is_admin()` (bot admin/owner in a chat) and `owner_only()` (callback owner) are async helpers, not filters; use `filters.user(Var.OWNER_ID)` on owner handlers.
 - A failed channel probe is not proof of lost access.
 - Never log or expose secrets (`BOT_TOKEN`, `API_HASH`, `MULTI_TOKEN*`, `DATABASE_URL`) in logs, exceptions, reports, or `/status` (`pymongo` errors can include URI credentials).
 - With `DYNO` set, cleanup caps steps and global budget (~25s with reserved DB-close time); Heroku kills dynos not bound within 60s (R10), so keep slow/optional work post-bind.

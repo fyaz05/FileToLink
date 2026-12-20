@@ -2213,7 +2213,7 @@ print("CLEANUP_OK")
 ''')
 
 
-def test_cleanup_defers_other_task_system_exit_until_after_database_close():
+def test_cleanup_defers_other_task_fatal_error_until_after_database_close():
     run_probe(r'''
 import asyncio
 import Thunder.__main__ as entry

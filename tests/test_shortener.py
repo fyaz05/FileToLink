@@ -767,3 +767,8 @@ class TestPlugins:
         with caplog.at_level("ERROR"):
             assert await system.short_url(ORIGINAL) == ORIGINAL
         assert key not in caplog.text
+
+
+def test_extract_origin_allows_single_label_while_normalize_link_rejects_it():
+    assert shortener._extract_origin("shortener") == "https://shortener"
+    assert shortener._normalize_link("https://shortener/abc") == ""

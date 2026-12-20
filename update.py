@@ -70,16 +70,27 @@ UPSTREAM_REPO, _ = clean_env_str(environ.get("UPSTREAM_REPO"), "")
 UPSTREAM_BRANCH, _ = clean_env_str(environ.get("UPSTREAM_BRANCH"), "main")
 
 
-def _redact_nested(raw: str) -> str:
+_MAX_REDACT_DEPTH = 32
+
+
+class _RedactionTooDeep(Exception):
+    """Raised when nested query/fragment separators exceed _MAX_REDACT_DEPTH."""
+
+
+def _redact_nested(raw: str, depth: int) -> str:
+    if depth >= _MAX_REDACT_DEPTH:
+        raise _RedactionTooDeep
     positions = [pos for sep in ("?", "#") if (pos := raw.find(sep)) != -1]
     if not positions:
         return raw
     idx = min(positions)
     sep = raw[idx]
-    return f"{_redact_nested(raw[:idx])}{sep}{_redact_query_pairs(raw[idx + 1:])}"
+    return f"{_redact_nested(raw[:idx], depth + 1)}{sep}{_redact_query_pairs(raw[idx + 1:], depth + 1)}"
 
 
-def _redact_query_pairs(raw: str) -> str:
+def _redact_query_pairs(raw: str, depth: int = 0) -> str:
+    if depth >= _MAX_REDACT_DEPTH:
+        raise _RedactionTooDeep
     if not raw or "=" not in raw:
         return raw
     parts = re.split(r"([&;])", raw)
@@ -97,9 +108,8 @@ def _redact_query_pairs(raw: str) -> str:
             parts[index] = f"{raw_key}=%2A%2A%2A"
             changed = True
             continue
-        # Preserve route-style prefixes (#foo?token=...) and nested URLs
-        # (?next=https://x?token=...) without splitting a sensitive value.
-        updated = _redact_nested(item)
+        # Keep #foo?token=... and ?next=...?token=... without splitting a sensitive value.
+        updated = _redact_nested(item, depth + 1)
         if updated != item:
             parts[index] = updated
             changed = True
@@ -108,34 +118,34 @@ def _redact_query_pairs(raw: str) -> str:
 
 def _redact_url(target: str) -> str:
     """Mask embedded credentials and sensitive query/fragment parameters before logging."""
-    head, frag_sep, fragment = target.partition("#")
-    base, query_sep, query = head.partition("?")
-    if "://" not in base:
-        redacted_query = _redact_query_pairs(query) if query_sep else query
-        redacted_fragment = _redact_query_pairs(fragment) if frag_sep else fragment
-        scp_match = _SCP_CREDENTIAL_RE.match(base)
-        if scp_match:
-            base = f"***@{scp_match.group(1)}"
-        elif _NON_SLASH_CREDENTIAL_PREFIX_RE.match(base):
-            return "<redacted-url>"
-        if scp_match or redacted_query != query or redacted_fragment != fragment:
-            return f"{base}{query_sep}{redacted_query}{frag_sep}{redacted_fragment}"
-        return target
     try:
+        head, frag_sep, fragment = target.partition("#")
+        base, query_sep, query = head.partition("?")
+        if "://" not in base:
+            redacted_query = _redact_query_pairs(query) if query_sep else query
+            redacted_fragment = _redact_query_pairs(fragment) if frag_sep else fragment
+            scp_match = _SCP_CREDENTIAL_RE.match(base)
+            if scp_match:
+                base = f"***@{scp_match.group(1)}"
+            elif _NON_SLASH_CREDENTIAL_PREFIX_RE.match(base):
+                return "<redacted-url>"
+            if scp_match or redacted_query != query or redacted_fragment != fragment:
+                return f"{base}{query_sep}{redacted_query}{frag_sep}{redacted_fragment}"
+            return target
         parsed = urlsplit(target)
-    except ValueError:
+        if not parsed.scheme:
+            return target
+        netloc = parsed.netloc
+        if "@" in netloc:
+            _auth, host = netloc.rsplit("@", 1)
+            netloc = f"***@{host}"
+        query = _redact_query_pairs(parsed.query)
+        fragment = _redact_query_pairs(parsed.fragment)
+        if netloc == parsed.netloc and query == parsed.query and fragment == parsed.fragment:
+            return target
+        return urlunsplit((parsed.scheme, netloc, parsed.path, query, fragment))
+    except (ValueError, _RedactionTooDeep):
         return "<redacted-url>"
-    if not parsed.scheme:
-        return target
-    netloc = parsed.netloc
-    if "@" in netloc:
-        _auth, host = netloc.rsplit("@", 1)
-        netloc = f"***@{host}"
-    query = _redact_query_pairs(parsed.query)
-    fragment = _redact_query_pairs(parsed.fragment)
-    if netloc == parsed.netloc and query == parsed.query and fragment == parsed.fragment:
-        return target
-    return urlunsplit((parsed.scheme, netloc, parsed.path, query, fragment))
 
 
 def _git_env() -> dict[str, str]:
@@ -189,8 +199,7 @@ def _move_file(src: str, dst: str) -> None:
                 pass
             raise
         if os.name != "nt":
-            # Sync the destination directory before removing the source so any
-            # open/fsync error fails closed and preserves src for recovery.
+            # Sync dst_dir before removing src so errors fail closed.
             dir_fd = os.open(dst_dir, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
             try:
                 os.fsync(dir_fd)

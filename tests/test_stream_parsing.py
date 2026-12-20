@@ -136,13 +136,16 @@ class TestParseRangeHeader:
 
     @pytest.mark.parametrize(
         "header",
-        ["bytes=0-1,abc-def", "bytes=0-1,-", "bytes=0-1, ", "bytes=bad,0-1"],
+        ["bytes=0-1,abc-def", "bytes=0-1,-", "bytes=, ", "bytes=bad,0-1"],
     )
     def test_rejects_malformed_multi_range_parts(self, header):
         with pytest.raises(web.HTTPBadRequest) as exc:
             parse_range_header(header, 1000)
         assert exc.value.status == 400
         assert exc.value.headers["X-Content-Type-Options"] == "nosniff"
+
+    def test_ignores_empty_range_list_members(self):
+        assert parse_range_header("bytes=0-1, ", 1000) == sr.RangeSelection(0, 999, False)
 
 
 class TestBuildContentDisposition:

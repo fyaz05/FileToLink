@@ -894,9 +894,9 @@ async def test_inflight_cleanup_retrieves_exception_after_caller_cancellation(sl
     await asyncio.sleep(0)
     assert bg_task.done()
     assert not bg_task.cancelled()
+    assert bg_task._log_traceback is False
     assert isinstance(bg_task.exception(), FileNotFound)
     assert 42 not in streamer._inflight_messages
-    assert bg_task._log_traceback is False
 
 
 async def test_stream_file_close_from_different_context_does_not_raise():

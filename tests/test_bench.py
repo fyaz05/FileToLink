@@ -451,7 +451,7 @@ def test_capacity_reset_run_resets_peaks_from_active_counts():
     assert not metrics.status_counts
 
 
-def test_capacity_print_markdown_includes_new_columns(capsys):
+def test_capacity_print_markdown_includes_diagnostic_columns(capsys):
     row = {
         "clients": 2,
         "streams": 4,

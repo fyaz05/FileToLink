@@ -621,9 +621,10 @@ async def process_batch(
                     failed=failed,
                 ),
             )
+    send_dm = chat.type != enums.ChatType.PRIVATE and msg.from_user is not None
     dm_prefix = (
         _fit_batch_dm_prefix(chat.title or "the chat", links_list)
-        if chat.type != enums.ChatType.PRIVATE and msg.from_user
+        if send_dm
         else ""
     )
     chunks = _chunk_batch_links(links_list, prefix=dm_prefix)
@@ -638,7 +639,7 @@ async def process_batch(
             disable_web_page_preview=True,
             parse_mode=enums.ParseMode.HTML,
         ))
-        if dm_prefix and msg.from_user:
+        if send_dm and msg.from_user:
             user_id = msg.from_user.id
             try:
                 await with_flood_retry(partial(

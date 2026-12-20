@@ -193,8 +193,8 @@ class RateLimiter:
                     ]
                     for uid in stale:
                         self.user_requests.pop(uid, None)
-                    while len(self.user_requests) >= self.max_tracked_keys:
-                        self.user_requests.popitem(last=False)
+                    if len(self.user_requests) >= self.max_tracked_keys:
+                        return False
                 self.user_requests.setdefault(user_id, deque()).append(current_time)
                 self.user_requests.move_to_end(user_id)
         return True

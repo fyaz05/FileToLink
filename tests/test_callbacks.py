@@ -161,3 +161,20 @@ async def test_cancel_broadcast_active_without_message_alerts_without_cancelling
         assert query.answers == [(ERROR_ALERT, {"show_alert": True})]
     finally:
         callbacks.broadcast_ids.pop("abc123", None)
+
+
+async def test_cancel_broadcast_edits_message_when_answer_fails():
+    class FailingAnswerQuery(FakeCallbackQuery):
+        async def answer(self, text=None, **kwargs):
+            self.answers.append((text, kwargs))
+            raise RuntimeError("flood exhausted")
+
+    callbacks.broadcast_ids["abc123"] = {"cancelled": False}
+    try:
+        query = await run(FailingAnswerQuery("cancel_abc123"))
+        assert callbacks.broadcast_ids["abc123"]["cancelled"] is True
+        assert query.answers == [(None, {})]
+        assert len(query.message.edits) == 1
+        assert "abc123" in query.message.edits[0]
+    finally:
+        callbacks.broadcast_ids.pop("abc123", None)

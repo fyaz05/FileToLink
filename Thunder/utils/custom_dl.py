@@ -307,8 +307,7 @@ class ByteStreamer:
             media_ref, offset, limit, budget, max_flood_wait, deadline, policy)
         async with aclosing(stream):
             while True:
-                # Reset before yield so closing the generator from another context
-                # (e.g. loop.shutdown_asyncgens on SIGTERM) never raises ValueError.
+                # Reset before yield so closing from another context cannot raise ValueError.
                 token = _active_stream_flood_policy.set(policy)
                 try:
                     chunk = await anext(stream)

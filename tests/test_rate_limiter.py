@@ -569,8 +569,8 @@ async def test_user_requests_bounds_tracked_keys_and_prefers_stale_eviction(limi
     now = 1055.0
     assert await limiter.check_limits(3) is True
     now = 1056.0
-    assert await limiter.check_limits(4) is True
-    assert list(limiter.user_requests) == [2, 3, 4]
+    assert await limiter.check_limits(4) is False
+    assert list(limiter.user_requests) == [1, 2, 3]
 
     limiter.user_requests = OrderedDict({
         10: deque([1050.0]),
@@ -649,7 +649,7 @@ async def test_calculate_queue_wait_for_unqueued_users(limiter, monkeypatch):
     assert await limiter._calculate_queue_wait(OTHER_NON_OWNER_ID, 4.0) == 20.0
 
 
-async def test_user_requests_evicts_oldest_last_seen_user(limiter, monkeypatch):
+async def test_user_requests_keeps_live_users_when_full(limiter, monkeypatch):
     limiter.max_tracked_keys = 2
     limiter.max_requests_per_period = 5
     now = 1000.0
@@ -661,8 +661,8 @@ async def test_user_requests_evicts_oldest_last_seen_user(limiter, monkeypatch):
     now = 1002.0
     assert await limiter.check_limits(1) is True
     now = 1003.0
-    assert await limiter.check_limits(3) is True
-    assert list(limiter.user_requests) == [1, 3]
+    assert await limiter.check_limits(3) is False
+    assert list(limiter.user_requests) == [2, 1]
 
 
 async def test_max_tracked_keys_zero_skips_tracking_without_error(limiter):
