@@ -147,6 +147,7 @@
       label: "Subtitles",
       title: "Subtitles and captions",
       selector: ".movi-subtitle-track-btn",
+      videoOnly: true,
       icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 13h4M13 13h4M7 16h6"/></svg>',
     },
   ];
@@ -157,6 +158,7 @@
     if (!root) return;
 
     for (const spec of TRACK_BUTTONS) {
+      if (spec.videoOnly && config.isAudio && !(player.textTracks?.length > 0)) continue;
       // Nothing to open if the file has no track of this kind.
       if (!root.querySelector(spec.selector)) continue;
       try {
@@ -302,9 +304,7 @@
 
   const ANDROID_PACKAGES = {
     "android-vlc": "org.videolan.vlc",
-    "android-vlc-beta": "org.videolan.vlc.debug",
     "android-mx": "com.mxtech.videoplayer.ad",
-    "android-mx-pro": "com.mxtech.videoplayer.pro",
     "android-splayer": "com.young.simple.player",
     "android-next": "dev.anilbeesetti.nextplayer",
     "android-nova": "org.courville.nova",
@@ -400,18 +400,18 @@
 
   // ── Copy link ────────────────────────────────────────────────────────────
   let copyResetTimer = null;
+  const copyLabel = copyBtn?.querySelector("span") || null;
+  const copyOriginalText = copyLabel?.textContent || "Copy Link";
 
   const confirmCopy = () => {
     if (!copyBtn) return;
     clearTimeout(copyResetTimer);
-    const label = copyBtn.querySelector("span");
-    const originalText = label ? label.textContent : "";
     copyBtn.classList.add("is-confirmed");
-    if (label) label.textContent = "Copied";
+    if (copyLabel) copyLabel.textContent = "Copied";
     copyBtn.setAttribute("aria-label", "Link copied to clipboard");
     copyResetTimer = setTimeout(() => {
       copyBtn.classList.remove("is-confirmed");
-      if (label) label.textContent = originalText || "Copy Link";
+      if (copyLabel) copyLabel.textContent = copyOriginalText;
       copyBtn.setAttribute("aria-label", "Copy Link");
     }, TOAST_VISIBLE_MS);
   };
@@ -440,16 +440,16 @@
 
   // ── Download feedback ────────────────────────────────────────────────────
   let downloadResetTimer = null;
+  const downloadLabel = downloadBtn?.querySelector("span") || null;
+  const downloadOriginalText = downloadLabel?.textContent || "Download";
 
   downloadBtn?.addEventListener("click", () => {
     clearTimeout(downloadResetTimer);
-    const label = downloadBtn.querySelector("span");
-    const originalText = label ? label.textContent : "";
     downloadBtn.classList.add("is-confirmed");
-    if (label) label.textContent = "Starting…";
+    if (downloadLabel) downloadLabel.textContent = "Starting…";
     downloadResetTimer = setTimeout(() => {
       downloadBtn.classList.remove("is-confirmed");
-      if (label) label.textContent = originalText || "Download";
+      if (downloadLabel) downloadLabel.textContent = downloadOriginalText;
     }, 1500);
   });
 
