@@ -665,6 +665,25 @@ async def test_user_requests_keeps_live_users_when_full(limiter, monkeypatch):
     assert list(limiter.user_requests) == [2, 1]
 
 
+async def test_max_tracked_keys_rejection_does_not_consume_global_quota(limiter, monkeypatch):
+    limiter.max_tracked_keys = 2
+    limiter.max_requests_per_period = 5
+    limiter.global_rate_limit_enabled = True
+    limiter.max_global_requests_per_minute = 3
+    now = 1000.0
+    monkeypatch.setattr("Thunder.utils.rate_limiter.time.time", lambda: now)
+
+    assert await limiter.check_limits(1) is True
+    now = 1001.0
+    assert await limiter.check_limits(2) is True
+    now = 1002.0
+    assert await limiter.check_limits(3) is False
+    assert len(limiter.global_requests) == 2
+    now = 1003.0
+    assert await limiter.check_limits(1) is True
+    assert len(limiter.global_requests) == 3
+
+
 async def test_max_tracked_keys_zero_skips_tracking_without_error(limiter):
     limiter.max_tracked_keys = 0
     assert await limiter.check_limits(NON_OWNER_ID) is True

@@ -182,8 +182,6 @@ class RateLimiter:
                 return False
 
         if record:
-            if self.global_rate_limit_enabled:
-                self.global_requests.append(current_time)
             if self.max_tracked_keys > 0:
                 if user_id not in self.user_requests and len(self.user_requests) >= self.max_tracked_keys:
                     cutoff = current_time - self.rate_limit_period_seconds
@@ -197,6 +195,8 @@ class RateLimiter:
                         return False
                 self.user_requests.setdefault(user_id, deque()).append(current_time)
                 self.user_requests.move_to_end(user_id)
+            if self.global_rate_limit_enabled:
+                self.global_requests.append(current_time)
         return True
 
     async def _requeue_request(self, request_data: dict, queue_type: str) -> bool:
