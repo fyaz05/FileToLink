@@ -3,6 +3,7 @@
 import asyncio
 import gzip
 import hashlib
+import hmac
 import math
 import os
 import re
@@ -10,7 +11,7 @@ import secrets
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Literal, NamedTuple, NoReturn
-from urllib.parse import quote, unquote
+from urllib.parse import quote
 
 from aiohttp import web
 from bson.errors import BSONError
@@ -21,12 +22,17 @@ from pyrogram.types import Message
 from Thunder import __version__, uptime_seconds
 from Thunder.bot import StreamBot, multi_clients, work_loads
 from Thunder.server.exceptions import FileNotFound, InvalidHash, StreamRetryable, StreamThrottled
-from Thunder.utils.bot_utils import quote_media_name
+from Thunder.utils.bot_utils import (
+    FALLBACK_HASH_LENGTH,
+    build_fallback_tag,
+    build_media_paths,
+)
 from Thunder.utils.canonical_files import (
     PUBLIC_HASH_LENGTH,
     get_file_by_hash,
 )
 from Thunder.utils.custom_dl import CHUNK_SIZE, ByteStreamer
+from Thunder.utils.file_properties import default_media_name, normalize_mime_type
 from Thunder.utils.flood_wait import (
     FLOOD_WAIT_ERRORS,
     Deadline,
@@ -34,20 +40,21 @@ from Thunder.utils.flood_wait import (
     flood_wait_seconds,
 )
 from Thunder.utils.logger import logger
-from Thunder.utils.render_template import render_media_page, render_page
+from Thunder.utils.render_template import render_fallback_page, render_media_page
 from Thunder.utils.time_format import get_readable_time
 from Thunder.vars import Var
 
 routes = web.RouteTableDef()
 
-SECURE_HASH_LENGTH = 6
 MAX_CONCURRENT_PER_CLIENT = 8
 OVERLOAD_RETRY_AFTER_SECONDS = 2
 STREAM_CLOSE_TIMEOUT_SECONDS = 5
+MAX_TELEGRAM_MESSAGE_ID = 2_147_483_647
 RANGE_SPEC_REGEX = re.compile(r"^(?P<start>[0-9]*)-(?P<end>[0-9]*)$")
-PATTERN_HASH_FIRST = re.compile(
-    rf"^([a-zA-Z0-9_-]{{{SECURE_HASH_LENGTH}}})([0-9]+)(?:/.*)?$")
-VALID_PUBLIC_HASH_REGEX = re.compile(rf'^[0-9a-f]{{{PUBLIC_HASH_LENGTH}}}$')
+VALID_PUBLIC_HASH_REGEX = re.compile(rf"^[0-9a-f]{{{PUBLIC_HASH_LENGTH}}}\Z")
+VALID_FALLBACK_TOKEN_REGEX = re.compile(
+    rf"^([1-9][0-9]{{0,9}})-([0-9a-f]{{{FALLBACK_HASH_LENGTH}}})\Z"
+)
 VALID_DISPOSITIONS = {"inline", "attachment"}
 # Passive media token grammar without '*'; +xml subtypes are rejected in resolve_media_disposition().
 _SAFE_INLINE_MEDIA_TYPE_RE = re.compile(r"^(?:video|audio|image)/[!#$%&'+\-.^_`|~0-9a-z]+$")
@@ -94,17 +101,31 @@ def get_streamer(client_id: int) -> ByteStreamer:
     return streamer
 
 
-def parse_media_request(path: str) -> tuple[int, str]:
-    clean_path = unquote(path).strip('/')
+class CanonicalToken(NamedTuple):
+    value: str
+    kind: Literal["canonical"] = "canonical"
 
-    match = PATTERN_HASH_FIRST.match(clean_path)
+
+class FallbackToken(NamedTuple):
+    value: str
+    message_id: int
+    tag: str
+    kind: Literal["fallback"] = "fallback"
+
+
+MediaToken = CanonicalToken | FallbackToken
+
+
+def parse_media_token(token: str) -> MediaToken:
+    normalized = token.lower()
+    if VALID_PUBLIC_HASH_REGEX.match(normalized):
+        return CanonicalToken(normalized)
+    match = VALID_FALLBACK_TOKEN_REGEX.match(normalized)
     if match:
-        try:
-            return int(match.group(2)), match.group(1)
-        except ValueError as e:
-            raise InvalidHash(f"Invalid message ID format in path: {e}") from e
-
-    raise InvalidHash("Invalid URL structure or missing hash")
+        message_id = int(match.group(1))
+        if message_id <= MAX_TELEGRAM_MESSAGE_ID:
+            return FallbackToken(normalized, message_id, match.group(2))
+    raise InvalidHash("Invalid media token")
 
 
 def validate_public_hash(public_hash: str) -> str:
@@ -217,13 +238,6 @@ def get_content_disposition(query: Mapping[str, str]) -> str:
     return disposition if disposition in VALID_DISPOSITIONS else "attachment"
 
 
-def normalize_mime_type(mime_type: str | None) -> str:
-    """Return lowercased type/subtype without parameters, defaulting to octet-stream."""
-    if not isinstance(mime_type, str):
-        return "application/octet-stream"
-    return mime_type.split(";", 1)[0].strip(" \t").lower() or "application/octet-stream"
-
-
 def _is_safe_inline_mime(normalized: str) -> bool:
     return bool(
         _SAFE_INLINE_MEDIA_TYPE_RE.fullmatch(normalized)
@@ -231,9 +245,15 @@ def _is_safe_inline_mime(normalized: str) -> bool:
     )
 
 
-def resolve_media_disposition(query: Mapping[str, str], mime_type: str | None) -> str:
+def resolve_media_disposition(
+    query: Mapping[str, str],
+    mime_type: str | None,
+    *,
+    forced: Literal["inline", "attachment"] | None = None,
+) -> str:
     """Honor inline only for safe passive media types; force everything else to attachment."""
-    if get_content_disposition(query) != "inline":
+    requested = forced if forced is not None else get_content_disposition(query)
+    if requested != "inline":
         return "attachment"
     return "inline" if _is_safe_inline_mime(normalize_mime_type(mime_type)) else "attachment"
 
@@ -319,15 +339,7 @@ def _resolve_unique_id(file_info: dict) -> str:
 
 
 def _resolve_filename(file_info: dict, mime_type: str, unique_id: str) -> str:
-    filename = file_info.get("file_name")
-    if filename:
-        return filename
-
-    ext = mime_type.split('/')[-1] if '/' in mime_type else 'bin'
-    ext_map = {'jpeg': 'jpg', 'mpeg': 'mp3', 'octet-stream': 'bin'}
-    ext = ext_map.get(ext, ext)
-    # Deterministic: the ETag does not cover a random name.
-    return f"file_{unique_id[:8]}.{ext}"
+    return default_media_name(file_info.get("file_name"), mime_type, unique_id)
 
 
 def _media_etag(unique_id: str, disposition: str) -> tuple[str, str]:
@@ -503,6 +515,8 @@ def _prepare_media_request(
     request: web.Request,
     file_info: dict,
     unique_id: str,
+    *,
+    forced_disposition: Literal["inline", "attachment"] | None = None,
 ) -> _PreparedMedia:
     file_size = int(file_info.get('file_size', 0) or 0)
     if file_size <= 0:
@@ -511,7 +525,7 @@ def _prepare_media_request(
     raw_mime = file_info.get("mime_type")
     normalized_mime = normalize_mime_type(raw_mime)
     content_type = _response_content_type(raw_mime, normalized_mime)
-    disposition = resolve_media_disposition(request.query, raw_mime)
+    disposition = resolve_media_disposition(request.query, raw_mime, forced=forced_disposition)
     etag_value, etag = _media_etag(unique_id, disposition)
     csp = INLINE_MEDIA_CSP if disposition == "inline" else None
 
@@ -597,9 +611,12 @@ async def _serve_media_response(
     budget: FloodBudget | None = None,
     deadline: Deadline | None = None,
     prepared: _PreparedMedia | None = None,
+    forced_disposition: Literal["inline", "attachment"] | None = None,
 ):
     if prepared is None:
-        prepared = _prepare_media_request(request, file_info, unique_id)
+        prepared = _prepare_media_request(
+            request, file_info, unique_id, forced_disposition=forced_disposition
+        )
     if prepared.early_response is not None:
         return prepared.early_response
     if request.method == 'HEAD':
@@ -886,76 +903,71 @@ async def status_options(request: web.Request):
     return _cors_options_response()
 
 
-@routes.options(r"/{path:.+}")
+# Explicit route list so removed legacy paths return 404 instead of 405.
+@routes.options(r"/d/{token}/{name:.+}")
+@routes.options(r"/s/{token}/{name:.+}")
+@routes.options(r"/w/{token}/{name:.+}")
+@routes.options(r"/f/{secure_hash}/{name:.+}")
+@routes.options(r"/watch/f/{secure_hash}/{name:.+}")
 async def media_options(request: web.Request):
     return _cors_options_response()
 
 
-@routes.get(r"/watch/f/{secure_hash}/{name:.+}", allow_head=True)
-async def canonical_media_preview(request: web.Request):
+def _render_preview_html(rendered_page: str) -> web.Response:
+    response = web.Response(
+        text=rendered_page,
+        content_type="text/html",
+        headers={
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Headers": MEDIA_ALLOW_HEADERS,
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+    response.enable_compression()
+    return response
+
+
+def _validate_canonical_record(file_record: dict) -> tuple[str, int]:
+    unique_id = _resolve_unique_id(file_record)
+    raw_message_id = file_record.get("canonical_message_id")
+    if isinstance(raw_message_id, bool) or not isinstance(raw_message_id, (int, str)):
+        raise FileNotFound("Canonical message ID missing or invalid.")
     try:
-        secure_hash = validate_public_hash(request.match_info["secure_hash"])
-        file_record = await _load_canonical_record(secure_hash)
-
-        file_name = file_record.get("file_name") or f"file_{secure_hash}"
-        src = f"{Var.URL.rstrip('/')}/f/{secure_hash}/{quote_media_name(file_name)}"
-        rendered_page = await render_media_page(
-            file_name,
-            f"{src}?disposition=inline",
-            mime_type=file_record.get("mime_type") or "application/octet-stream",
-            file_size=int(file_record.get("file_size") or 0),
-        )
-
-        response = web.Response(
-            text=rendered_page,
-            content_type='text/html',
-            headers={
-                "Access-Control-Allow-Origin": "*",
-                "Access-Control-Allow-Headers": MEDIA_ALLOW_HEADERS,
-                "Cache-Control": "no-store",
-                "X-Content-Type-Options": "nosniff",
-            }
-        )
-        response.enable_compression()
-        return response
-    except (InvalidHash, FileNotFound) as e:
-        logger.debug(f"Canonical preview error: {type(e).__name__} - {e}", exc_info=True)
-        raise web.HTTPNotFound(text="Resource not found", headers=CORS_HEADERS) from e
-    except web.HTTPException:
-        raise
-    except Exception as e:
-        error_id = secrets.token_hex(6)
-        logger.error(f"Canonical preview error {error_id}: {e}", exc_info=True)
-        raise web.HTTPInternalServerError(
-            text=f"Server error occurred: {error_id}", headers=CORS_HEADERS) from e
+        message_id = int(raw_message_id)
+    except ValueError as e:
+        raise FileNotFound("Canonical message ID missing or invalid.") from e
+    if not 1 <= message_id <= MAX_TELEGRAM_MESSAGE_ID:
+        raise FileNotFound("Canonical message ID out of range.")
+    return unique_id, message_id
 
 
-@routes.get(r"/watch/{path:.+}", allow_head=True)
-async def media_preview(request: web.Request):
+async def _render_canonical_preview(secure_hash: str) -> web.Response:
+    file_record = await _load_canonical_record(secure_hash)
+    unique_id, _ = _validate_canonical_record(file_record)
+    raw_mime = file_record.get("mime_type") or "application/octet-stream"
+    file_name = default_media_name(file_record.get("file_name"), raw_mime, unique_id)
+    download_path, stream_path, _ = build_media_paths(secure_hash, file_name)
+    base_url = Var.URL.rstrip("/")
+    rendered_page = await render_media_page(
+        file_name,
+        f"{base_url}{stream_path}",
+        download_url=f"{base_url}{download_path}",
+        mime_type=raw_mime,
+        file_size=int(file_record.get("file_size") or 0),
+    )
+    return _render_preview_html(rendered_page)
+
+
+@routes.get(r"/w/{token}/{name:.+}", allow_head=True)
+async def media_preview_page(request: web.Request):
     try:
-        path = request.match_info["path"]
-        message_id, secure_hash = parse_media_request(path)
-
-        rendered_page = await render_page(message_id, secure_hash)
-
-        response = web.Response(
-            text=rendered_page,
-            content_type='text/html',
-            headers={
-                "Access-Control-Allow-Origin": "*",
-                "Access-Control-Allow-Headers": MEDIA_ALLOW_HEADERS,
-                "Cache-Control": "no-store",
-                "X-Content-Type-Options": "nosniff",
-            }
-        )
-        response.enable_compression()
-        return response
-
-    except (InvalidHash, FileNotFound) as e:
+        parsed = parse_media_token(request.match_info["token"])
+        if isinstance(parsed, CanonicalToken):
+            return await _render_canonical_preview(parsed.value)
+        return _render_preview_html(await render_fallback_page(parsed.message_id, parsed.tag))
+    except (InvalidHash, FileNotFound, MessageIdInvalid) as e:
         logger.debug(f"Preview client error: {type(e).__name__} - {e}")
-        raise web.HTTPNotFound(text="Resource not found", headers=CORS_HEADERS) from e
-    except MessageIdInvalid as e:
-        logger.debug("Preview message id is invalid")
         raise web.HTTPNotFound(text="Resource not found", headers=CORS_HEADERS) from e
     except Flood as e:
         logger.warning(f"Preview throttled by Telegram; retry after {flood_wait_seconds(e)}s")
@@ -965,9 +977,134 @@ async def media_preview(request: web.Request):
     except TimeoutError as e:
         logger.warning("Preview timed out waiting for Telegram")
         raise _unavailable("Telegram did not answer in time. Please retry shortly.") from e
+    except web.HTTPException:
+        raise
     except Exception as e:
         error_id = secrets.token_hex(6)
         logger.error(f"Preview error {error_id}: {e}", exc_info=True)
+        raise web.HTTPInternalServerError(
+            text=f"Server error occurred: {error_id}", headers=CORS_HEADERS) from e
+
+
+async def _deliver_canonical_media(
+    request: web.Request,
+    secure_hash: str,
+    *,
+    forced_disposition: Literal["inline", "attachment"] | None = None,
+) -> web.StreamResponse:
+    try:
+        _raise_if_overloaded()
+        file_record = await _load_canonical_record(secure_hash)
+        unique_id, media_ref = _validate_canonical_record(file_record)
+    except (InvalidHash, FileNotFound) as e:
+        logger.debug(f"Canonical client error: {type(e).__name__} - {e}", exc_info=True)
+        raise web.HTTPNotFound(text="Resource not found", headers=CORS_HEADERS) from e
+    except web.HTTPException:
+        raise
+    except Exception as e:
+        error_id = secrets.token_hex(6)
+        logger.error(f"Canonical server error {error_id}: {e}", exc_info=True)
+        raise web.HTTPInternalServerError(
+            text=f"An unexpected server error occurred: {error_id}",
+            headers=CORS_HEADERS) from e
+
+    async def serve(streamer: ByteStreamer, deadline: Deadline) -> web.StreamResponse:
+        return await _serve_media_response(
+            request,
+            file_info=file_record,
+            streamer=streamer,
+            media_ref=media_ref,
+            unique_id=unique_id,
+            deadline=deadline,
+            forced_disposition=forced_disposition,
+        )
+
+    return await _deliver_media(request, "canonical", serve)
+
+
+async def _deliver_fallback_media(
+    request: web.Request,
+    message_id: int,
+    tag: str,
+    *,
+    forced_disposition: Literal["inline", "attachment"],
+) -> web.StreamResponse:
+    async def serve(streamer: ByteStreamer, deadline: Deadline) -> web.StreamResponse:
+        budget = FloodBudget()
+        # resolve_peer() has no flood threshold of its own; the deadline is the
+        # only wall-clock bound when the peer is not cached yet.
+        remaining = deadline.remaining()
+        if remaining <= 0:
+            raise TimeoutError("the setup deadline expired before the metadata fetch")
+        async with asyncio.timeout(remaining):
+            target = await streamer.get_message(
+                message_id,
+                budget,
+                max_flood_wait=float(Var.STREAM_IDLE_TIMEOUT),
+                deadline=deadline,
+            )
+        file_info = streamer.get_file_info_sync(target)
+        unique_id = _resolve_unique_id(file_info)
+
+        if not hmac.compare_digest(build_fallback_tag(message_id, unique_id), tag):
+            raise InvalidHash("Fallback token does not match file's unique ID.")
+        return await _serve_media_response(
+            request,
+            file_info=file_info,
+            streamer=streamer,
+            media_ref=target,
+            unique_id=unique_id,
+            budget=budget,
+            deadline=deadline,
+            forced_disposition=forced_disposition,
+        )
+
+    return await _deliver_media(request, "fallback", serve)
+
+
+async def _deliver_token_media(
+    request: web.Request,
+    *,
+    forced_disposition: Literal["inline", "attachment"],
+) -> web.StreamResponse:
+    try:
+        parsed = parse_media_token(request.match_info["token"])
+    except InvalidHash as e:
+        logger.debug(f"Client error: {type(e).__name__} - {e}", exc_info=True)
+        raise web.HTTPNotFound(text="Resource not found", headers=CORS_HEADERS) from e
+    if isinstance(parsed, CanonicalToken):
+        return await _deliver_canonical_media(
+            request, parsed.value, forced_disposition=forced_disposition
+        )
+    return await _deliver_fallback_media(
+        request, parsed.message_id, parsed.tag, forced_disposition=forced_disposition
+    )
+
+
+@routes.get(r"/d/{token}/{name:.+}", allow_head=True)
+async def media_download(request: web.Request):
+    return await _deliver_token_media(request, forced_disposition="attachment")
+
+
+@routes.get(r"/s/{token}/{name:.+}", allow_head=True)
+async def media_stream(request: web.Request):
+    return await _deliver_token_media(request, forced_disposition="inline")
+
+
+# Compatibility routes for previously generated canonical links.
+@routes.get(r"/watch/f/{secure_hash}/{name:.+}", allow_head=True)
+async def canonical_media_preview(request: web.Request):
+    try:
+        secure_hash = validate_public_hash(request.match_info["secure_hash"])
+        return await _render_canonical_preview(secure_hash)
+    except (InvalidHash, FileNotFound) as e:
+        logger.debug(f"Canonical preview error: {type(e).__name__} - {e}", exc_info=True)
+        raise web.HTTPNotFound(text="Resource not found", headers=CORS_HEADERS) from e
+    except web.HTTPException:
+        raise
+    except Exception as e:
+        error_id = secrets.token_hex(6)
+        logger.error(f"Canonical preview error {error_id}: {e}", exc_info=True)
         raise web.HTTPInternalServerError(
             text=f"Server error occurred: {error_id}", headers=CORS_HEADERS) from e
 
@@ -1060,70 +1197,7 @@ async def _deliver_media(
 async def canonical_media_delivery(request: web.Request):
     try:
         secure_hash = validate_public_hash(request.match_info["secure_hash"])
-        _raise_if_overloaded()
-        file_record = await _load_canonical_record(secure_hash)
-        unique_id = _resolve_unique_id(file_record)
-        media_ref = int(file_record["canonical_message_id"])
-    except (InvalidHash, FileNotFound) as e:
+    except InvalidHash as e:
         logger.debug(f"Canonical client error: {type(e).__name__} - {e}", exc_info=True)
         raise web.HTTPNotFound(text="Resource not found", headers=CORS_HEADERS) from e
-    except web.HTTPException:
-        raise
-    except Exception as e:
-        error_id = secrets.token_hex(6)
-        logger.error(f"Canonical server error {error_id}: {e}", exc_info=True)
-        raise web.HTTPInternalServerError(
-            text=f"An unexpected server error occurred: {error_id}",
-            headers=CORS_HEADERS) from e
-
-    async def serve(streamer: ByteStreamer, deadline: Deadline) -> web.StreamResponse:
-        return await _serve_media_response(
-            request,
-            file_info=file_record,
-            streamer=streamer,
-            media_ref=media_ref,
-            unique_id=unique_id,
-            deadline=deadline,
-        )
-
-    return await _deliver_media(request, "canonical", serve)
-
-
-@routes.get(r"/{path:.+}", allow_head=True)
-async def media_delivery(request: web.Request):
-    async def serve(streamer: ByteStreamer, deadline: Deadline) -> web.StreamResponse:
-        budget = FloodBudget()
-        # resolve_peer() has no flood threshold of its own; the deadline is the
-        # only wall-clock bound when the peer is not cached yet.
-        remaining = deadline.remaining()
-        if remaining <= 0:
-            raise TimeoutError("the setup deadline expired before the metadata fetch")
-        async with asyncio.timeout(remaining):
-            target = await streamer.get_message(
-                message_id,
-                budget,
-                max_flood_wait=float(Var.STREAM_IDLE_TIMEOUT),
-                deadline=deadline,
-            )
-        file_info = streamer.get_file_info_sync(target)
-        unique_id = _resolve_unique_id(file_info)
-
-        if unique_id[:SECURE_HASH_LENGTH] != secure_hash:
-            raise InvalidHash("Provided hash does not match file's unique ID.")
-        return await _serve_media_response(
-            request,
-            file_info=file_info,
-            streamer=streamer,
-            media_ref=target,
-            unique_id=unique_id,
-            budget=budget,
-            deadline=deadline,
-        )
-
-    try:
-        message_id, secure_hash = parse_media_request(request.match_info["path"])
-    except InvalidHash as e:
-        logger.debug(f"Client error: {type(e).__name__} - {e}", exc_info=True)
-        raise web.HTTPNotFound(text="Resource not found", headers=CORS_HEADERS) from e
-
-    return await _deliver_media(request, "media", serve)
+    return await _deliver_canonical_media(request, secure_hash)

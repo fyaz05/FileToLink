@@ -5,8 +5,8 @@ of the code one shape to work with.
 """
 
 import asyncio
+import re
 from collections.abc import Sequence
-from datetime import datetime as dt
 from typing import Any
 
 from pyrogram import raw, utils
@@ -123,11 +123,6 @@ def get_uniqid(message: Message) -> str | None:
     return getattr(media, 'file_unique_id', None)
 
 
-def get_hash(media_msg: Message) -> str:
-    uniq_id = get_uniqid(media_msg)
-    return uniq_id[:6] if uniq_id else ''
-
-
 def get_fsize(message: Message) -> int:
     media = get_media(message)
     return getattr(media, 'file_size', 0) if media else 0
@@ -149,11 +144,66 @@ _FALLBACK_EXTENSIONS = {
     "videonote": "mp4",
     "sticker": "webp",
 }
+_MIME_EXT_MAP = {
+    "image/jpeg": "jpg",
+    "image/svg+xml": "svg",
+    "audio/mpeg": "mp3",
+    "audio/mp4": "m4a",
+    "audio/x-matroska": "mka",
+    "video/mpeg": "mpg",
+    "video/x-matroska": "mkv",
+    "video/quicktime": "mov",
+    "video/x-msvideo": "avi",
+    "video/3gpp": "3gp",
+    "text/plain": "txt",
+    "application/octet-stream": "bin",
+}
+_SAFE_MIME_SUBTYPE_RE = re.compile(r"^[0-9a-z][0-9a-z.\-+]{0,31}\Z")
 _MESSAGE_EXTENSION_ATTRS = ("photo", "audio", "voice", "video", "animation", "video_note", "sticker")
 
 
 def extension_from_media_name(name: str) -> str:
     return _FALLBACK_EXTENSIONS.get(name.lower(), "bin")
+
+
+def normalize_mime_type(mime_type: str | None) -> str:
+    """Return lowercased type/subtype without parameters, defaulting to octet-stream."""
+    if not isinstance(mime_type, str):
+        return "application/octet-stream"
+    return mime_type.split(";", 1)[0].strip(" \t").lower() or "application/octet-stream"
+
+
+def default_media_name(
+    file_name: str | None,
+    mime_type: str | None,
+    unique_id: str | None,
+    *,
+    message_id: int | None = None,
+    fallback_ext: str | None = None,
+) -> str:
+    """Return file_name if present, otherwise a deterministic ETag-safe fallback."""
+    if isinstance(file_name, str) and file_name.strip():
+        return file_name
+    normalized = normalize_mime_type(mime_type)
+    if normalized in _MIME_EXT_MAP:
+        ext = _MIME_EXT_MAP[normalized]
+    elif (
+        not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in normalized)
+        and normalized.count("/") == 1
+    ):
+        subtype = normalized.split("/", 1)[1]
+        ext = subtype if _SAFE_MIME_SUBTYPE_RE.fullmatch(subtype) else "bin"
+    else:
+        ext = "bin"
+    if normalized == "application/octet-stream" and fallback_ext:
+        ext = fallback_ext
+    if unique_id:
+        stem = f"file_{unique_id[:8]}"
+    elif message_id is not None:
+        stem = f"Thunder_{message_id}"
+    else:
+        stem = "file"
+    return f"{stem}.{ext}"
 
 
 def optional_mime_from_media(media: Any) -> str | None:
@@ -187,19 +237,19 @@ def parse_fid(message: Message) -> FileId | None:
 
 def get_fname(msg: Message) -> str:
     media = get_media(msg)
-    fname = getattr(media, 'file_name', None) if media else None
+    fallback_ext = "bin"
+    if media:
+        for attr in _MESSAGE_EXTENSION_ATTRS:
+            if getattr(msg, attr, None) is not None:
+                fallback_ext = extension_from_media_name(attr)
+                break
+        else:
+            fallback_ext = extension_from_media_name(type(media).__name__)
 
-    if not fname:
-        ext = "bin"
-        if media:
-            for attr in _MESSAGE_EXTENSION_ATTRS:
-                if getattr(msg, attr, None) is not None:
-                    ext = extension_from_media_name(attr)
-                    break
-            else:
-                ext = extension_from_media_name(type(media).__name__)
-
-        timestamp = dt.now().strftime("%Y%m%d%H%M%S")
-        fname = f"Thunder File To Link_{timestamp}.{ext}"
-
-    return fname
+    return default_media_name(
+        getattr(media, "file_name", None) if media else None,
+        mime_from_media(media),
+        getattr(media, "file_unique_id", None) if media else None,
+        message_id=getattr(msg, "id", None),
+        fallback_ext=fallback_ext,
+    )

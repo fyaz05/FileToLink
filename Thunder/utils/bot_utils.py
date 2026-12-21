@@ -5,6 +5,9 @@ notifications that go to the owner or the log channel.
 """
 
 import asyncio
+import hashlib
+import re
+import unicodedata
 from typing import Any
 from urllib.parse import quote
 
@@ -14,7 +17,7 @@ from pyrogram.errors import MessageDeleteForbidden, MessageNotModified
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message, User
 
 from Thunder.utils.database import db
-from Thunder.utils.file_properties import get_fname, get_fsize, get_hash
+from Thunder.utils.file_properties import get_fname, get_fsize, get_uniqid
 from Thunder.utils.flood_wait import DEFAULT_MAX_FLOOD_WAIT_SECONDS, with_flood_retry
 from Thunder.utils.human_readable import humanbytes
 from Thunder.utils.logger import logger
@@ -22,12 +25,66 @@ from Thunder.utils.messages import MSG_BUTTON_GET_HELP, MSG_DC_UNKNOWN, MSG_DC_U
 from Thunder.utils.shortener import shorten
 from Thunder.vars import Var
 
+FALLBACK_HASH_LENGTH = 8
+_URL_UNSAFE_RE = re.compile(r"[\s/\\?#%:*\"<>|()\[\]{},;=&@+!'`]+")
+_URL_MULTI_DASH_RE = re.compile(r"-{2,}")
+_URL_MULTI_DOT_RE = re.compile(r"\.{2,}")
+_URL_DOT_DASH_RE = re.compile(r"-*\.-+|-+\.-*")
+_URL_BLOCKED_CHARS = frozenset(
+    (*range(0x20), 0x7F, *range(0x80, 0xA0), 0x200B, *range(0x202A, 0x202F), *range(0x2066, 0x206A), 0xFEFF)
+)
+_URL_SIMPLE_EXT_RE = re.compile(r"^\.[0-9A-Za-z]{1,10}\Z")
+_URL_COMPOUND_EXTS = (".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst")
+_URL_STEM_MAX_CHARS = 100
+_URL_NAME_MAX_ENCODED_BYTES = 180
 
-def quote_media_name(file_name: str) -> str:
-    raw = str(file_name).replace("/", "_")
-    if raw in (".", ".."):
-        return "_"
-    return quote(raw, safe="")
+
+def _split_url_extension(name: str) -> tuple[str, str]:
+    lower = name.lower()
+    for ext in _URL_COMPOUND_EXTS:
+        if lower.endswith(ext):
+            return name[:-len(ext)], ext
+    stem, dot, tail = name.rpartition(".")
+    if dot and _URL_SIMPLE_EXT_RE.fullmatch(f".{tail}"):
+        return stem, f".{tail.lower()}"
+    return name, ""
+
+
+def format_url_filename(file_name: str) -> str:
+    """Build a readable, bounded RFC 3986 path segment while keeping the extension."""
+    raw = unicodedata.normalize("NFC", str(file_name))
+    cleaned = "".join(ch for ch in raw if ord(ch) not in _URL_BLOCKED_CHARS)
+    cleaned = _URL_UNSAFE_RE.sub("-", cleaned)
+    cleaned = _URL_MULTI_DOT_RE.sub(".", cleaned)
+    cleaned = _URL_MULTI_DASH_RE.sub("-", cleaned)
+    cleaned = _URL_DOT_DASH_RE.sub(".", cleaned)
+    cleaned = _URL_MULTI_DOT_RE.sub(".", cleaned)
+    cleaned = cleaned.strip("-_ ")
+
+    stem, ext = _split_url_extension(cleaned)
+    stem = stem.strip(".-_ ")[:_URL_STEM_MAX_CHARS].rstrip(".-_ ") or "file"
+
+    while True:
+        candidate = f"{stem or 'file'}{ext}"
+        encoded = quote(candidate, safe="-_.~")
+        if len(encoded) <= _URL_NAME_MAX_ENCODED_BYTES or not stem:
+            return encoded
+        stem = stem[:-1].rstrip(".-_ ")
+
+
+def build_media_paths(token: str, file_name: str) -> tuple[str, str, str]:
+    """Return (download_path, stream_path, preview_path) for a token and filename."""
+    slug = format_url_filename(file_name)
+    return f"/d/{token}/{slug}", f"/s/{token}/{slug}", f"/w/{token}/{slug}"
+
+
+def build_fallback_tag(message_id: int, file_unique_id: str) -> str:
+    digest = hashlib.sha256(f"{message_id}:{file_unique_id}".encode()).hexdigest()
+    return digest[:FALLBACK_HASH_LENGTH]
+
+
+def build_fallback_token(message_id: int, file_unique_id: str) -> str:
+    return f"{message_id}-{build_fallback_tag(message_id, file_unique_id)}"
 
 
 def utf16_len(text: str) -> int:
@@ -75,10 +132,10 @@ async def gen_canonical_links(
 ) -> dict[str, str]:
     media_name = str(file_name)
     media_size = humanbytes(file_size)
-    encoded_name = quote_media_name(media_name)
+    download_path, _, preview_path = build_media_paths(public_hash, media_name)
     return await _build_links(
-        download_path=f"/f/{public_hash}/{encoded_name}",
-        stream_path=f"/watch/f/{public_hash}/{encoded_name}",
+        download_path=download_path,
+        stream_path=preview_path,
         media_name=media_name,
         media_size=media_size,
         shortener=shortener
@@ -168,14 +225,17 @@ async def log_newusr(cli: Client, uid: int, fname: str | None):
 
 async def gen_links(fwd_msg: Message, shortener: bool = True) -> dict[str, str]:
     fid = fwd_msg.id
+    uniq_id = get_uniqid(fwd_msg)
+    if not uniq_id:
+        raise ValueError(f"Message {fid} has no file_unique_id")
     m_name_raw = get_fname(fwd_msg)
     m_name = m_name_raw.decode('utf-8', errors='replace') if isinstance(m_name_raw, bytes) else str(m_name_raw)
     m_size_hr = humanbytes(get_fsize(fwd_msg))
-    enc_fname = quote_media_name(m_name)
-    f_hash = get_hash(fwd_msg)
+    token = build_fallback_token(fid, uniq_id)
+    download_path, _, preview_path = build_media_paths(token, m_name)
     return await _build_links(
-        download_path=f"/{f_hash}{fid}/{enc_fname}",
-        stream_path=f"/watch/{f_hash}{fid}/{enc_fname}",
+        download_path=download_path,
+        stream_path=preview_path,
         media_name=m_name,
         media_size=m_size_hr,
         shortener=shortener

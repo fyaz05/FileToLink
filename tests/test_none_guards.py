@@ -449,6 +449,7 @@ def stub_single_pipeline(monkeypatch, *, stored_msg=None):
 
     monkeypatch.setattr(stream, "notify_own", fake_notify_own)
     monkeypatch.setattr(stream, "get_or_create_canonical_file", fake_canonical)
+    monkeypatch.setattr(stream, "get_uniqid", lambda _msg: "u1")
     monkeypatch.setattr(stream, "gen_links", fake_gen_links)
     return alerts
 
@@ -1638,10 +1639,106 @@ async def test_a_failed_ban_lookup_refuses_the_request_and_tells_the_user(monkey
     assert await decorators.check_banned(None, as_message(Unreachable())) is False
 
 
-def test_quote_media_name_replaces_dot_segments():
-    assert bot_utils.quote_media_name(".") == "_"
-    assert bot_utils.quote_media_name("..") == "_"
-    assert bot_utils.quote_media_name("a/b.txt") == "a_b.txt"
+async def test_generated_links_use_new_d_and_w_routes(monkeypatch):
+    from types import SimpleNamespace
+
+    from Thunder.vars import Var
+
+    monkeypatch.setattr(Var, "URL", "https://example.invalid/", raising=False)
+    monkeypatch.setattr(Var, "SHORTEN_MEDIA_LINKS", False, raising=False)
+    public_hash = "a" * 20
+    canonical = await bot_utils.gen_canonical_links(
+        file_name="My Movie (2026).mkv",
+        file_size=1024,
+        public_hash=public_hash,
+        shortener=False,
+    )
+    assert canonical["online_link"] == f"https://example.invalid/d/{public_hash}/My-Movie-2026.mkv"
+    assert canonical["stream_link"] == f"https://example.invalid/w/{public_hash}/My-Movie-2026.mkv"
+
+    msg = SimpleNamespace(
+        id=42,
+        document=SimpleNamespace(file_name="Clip (HD).mp4", file_size=2048, file_unique_id="uniq123"),
+        audio=None, photo=None, sticker=None, animation=None, video=None, voice=None, video_note=None,
+    )
+    fallback = await bot_utils.gen_links(as_message(msg), shortener=False)
+    token = bot_utils.build_fallback_token(42, "uniq123")
+    assert fallback["online_link"] == f"https://example.invalid/d/{token}/Clip-HD.mp4"
+    assert fallback["stream_link"] == f"https://example.invalid/w/{token}/Clip-HD.mp4"
+
+
+async def test_gen_links_rejects_message_without_file_unique_id():
+    from types import SimpleNamespace
+
+    msg = SimpleNamespace(
+        id=42,
+        document=SimpleNamespace(file_name="Clip.mp4", file_size=2048, file_unique_id=None),
+        audio=None, photo=None, sticker=None, animation=None, video=None, voice=None, video_note=None,
+    )
+    with pytest.raises(ValueError, match="file_unique_id"):
+        await bot_utils.gen_links(as_message(msg), shortener=False)
+
+
+def test_default_media_name_handles_video_mpeg_and_deterministic_fallback():
+    from Thunder.utils.file_properties import default_media_name
+    from Thunder.utils.render_template import classify_media
+
+    video_mpeg = default_media_name(None, "video/mpeg", "uid123456")
+    assert video_mpeg == "file_uid12345.mpg"
+    assert classify_media(video_mpeg, "video/mpeg") == "video"
+    assert default_media_name(None, "audio/mpeg", "uid123456") == "file_uid12345.mp3"
+    audio_mp4 = default_media_name(None, "audio/mp4; codecs=mp4a.40.2", "uid123456")
+    assert audio_mp4 == "file_uid12345.m4a"
+    assert classify_media(audio_mp4, "audio/mp4") == "audio"
+    video_mkv = default_media_name(None, "video/x-matroska", "uid123456")
+    assert video_mkv == "file_uid12345.mkv"
+    assert classify_media(video_mkv, "video/x-matroska") == "video"
+    audio_mka = default_media_name(None, "audio/x-matroska", "uid123456")
+    assert audio_mka == "file_uid12345.mka"
+    assert classify_media(audio_mka, "audio/x-matroska") == "audio"
+    svg = default_media_name(None, "image/svg+xml", "uid123456")
+    assert svg == "file_uid12345.svg"
+    assert classify_media(svg, "image/svg+xml") == "other"
+    assert default_media_name(None, "video/mp4\r\nX-Evil: 1", "uid123456") == "file_uid12345.bin"
+    assert classify_media("file_uid12345.bin", "video/mp4\r\nX-Evil: 1") == "other"
+    assert default_media_name(None, "vid\r\neo/mp4", "uid123456") == "file_uid12345.bin"
+    assert default_media_name(None, "video/foo/bar", "uid123456") == "file_uid12345.bin"
+    assert classify_media("file_uid12345.bin", "video/foo/bar") == "other"
+    assert default_media_name(None, "text/plain", "uid123456") == "file_uid12345.txt"
+    assert default_media_name("   ", "video/mp4", "uid123456") == "file_uid12345.mp4"
+    assert default_media_name(None, "image/jpeg", "uid123456") == "file_uid12345.jpg"
+    assert default_media_name(None, "application/pdf", "uid123456", fallback_ext="bin") == "file_uid12345.pdf"
+    assert (
+        default_media_name(None, "application/octet-stream", "uid123456", fallback_ext="webp")
+        == "file_uid12345.webp"
+    )
+    assert default_media_name(None, "video/mp4", None, message_id=99) == "Thunder_99.mp4"
+
+
+async def test_process_single_skips_gen_links_when_stored_msg_lacks_unique_id(monkeypatch):
+    from Thunder.utils.messages import MSG_ERROR_PROCESSING_MEDIA
+
+    gen_calls = []
+
+    async def no_canonical(_file_msg, _forward):
+        return None, FakeMessage(), False
+
+    async def unexpected_gen(*_args, **_kwargs):
+        gen_calls.append(True)
+        return {"online_link": "x", "stream_link": "y", "media_name": "n", "media_size": "1 B"}
+
+    monkeypatch.setattr(stream, "get_or_create_canonical_file", no_canonical)
+    monkeypatch.setattr(stream, "gen_links", unexpected_gen)
+
+    status = FakeStatus()
+    msg = FakeMessage(chat=Chat(id=50, type=ChatType.PRIVATE), from_user=User(id=5, first_name="Ada"))
+    result = await stream.process_single(
+        as_client(FakeClient()), as_message(msg), as_message(FakeMessage()), as_message(status), False
+    )
+    assert result is None
+    assert gen_calls == []
+    assert status.edits == [MSG_ERROR_PROCESSING_MEDIA]
+    assert status.deleted is False
 
 
 @pytest.mark.parametrize("retry_fails", [False, True], ids=["retry-succeeds", "retry-fails"])
@@ -2292,6 +2389,58 @@ async def test_channel_receive_handler_skips_double_forward_when_uniqid_present(
     )
     await stream.channel_receive_handler(as_client(FakeClient()), as_message(msg))
     assert fwd_calls == []
+
+
+async def test_channel_receive_handler_skips_gen_links_when_stored_msg_lacks_unique_id(monkeypatch):
+    from types import SimpleNamespace
+
+    class FakeChannelDB:
+        async def is_channel_banned(self, _chat_id):
+            return None
+
+    async def always_admin(_cli, _chat_id):
+        return True
+
+    async def no_shortener(_cli, _msg):
+        return False
+
+    gen_calls = []
+
+    async def no_canonical(_msg, _fwd):
+        return None, FakeMessage(), False
+
+    async def unexpected_gen(*_args, **_kwargs):
+        gen_calls.append(True)
+        return {"online_link": "x", "stream_link": "y", "media_name": "n", "media_size": "1 B"}
+
+    async def run_now(bot, message, handler, *args, **kwargs):
+        await handler(bot, message, *args, **kwargs)
+
+    monkeypatch.setattr(Var, "CHANNEL", True)
+    monkeypatch.setattr(Var, "BANNED_CHANNELS", set())
+    monkeypatch.setattr(stream, "db", FakeChannelDB())
+    monkeypatch.setattr(stream, "is_admin", always_admin)
+    monkeypatch.setattr(stream, "get_shortener_status", no_shortener)
+    monkeypatch.setattr(stream, "get_or_create_canonical_file", no_canonical)
+    monkeypatch.setattr(stream, "gen_links", unexpected_gen)
+    monkeypatch.setattr(stream, "handle_rate_limited_request", run_now)
+
+    msg = SimpleNamespace(
+        id=15,
+        chat=Chat(id=-10055, type=ChatType.CHANNEL, title="Chan"),
+        sender_chat=SimpleNamespace(id=-10055),
+        from_user=None,
+        document=SimpleNamespace(file_unique_id=None),
+        audio=None,
+        photo=None,
+        sticker=None,
+        animation=None,
+        video=None,
+        voice=None,
+        video_note=None,
+    )
+    await stream.channel_receive_handler(as_client(FakeClient()), as_message(msg))
+    assert gen_calls == []
 
 
 async def test_private_receive_handler_ignores_anonymous_message(monkeypatch):
