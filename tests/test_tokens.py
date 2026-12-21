@@ -149,7 +149,47 @@ class TestAuthorization:
             return None
 
         monkeypatch.setattr(tokens.db.authorized_users_col, "find_one", missing)
+        # Changed outside authorize/deauthorize, so the cached answer stays until invalidated.
+        assert await tokens.allowed(USER) is True
+        rate_limiter.invalidate_auth_cache(USER)
         assert await tokens.allowed(USER) is False
+
+    async def test_allowed_and_check_share_one_lookup(self, token_enabled, no_token, monkeypatch):
+        calls = []
+
+        async def find_one(query, *args, **kwargs):
+            calls.append(query)
+            return None
+
+        monkeypatch.setattr(tokens.db.authorized_users_col, "find_one", find_one)
+        assert await tokens.allowed(USER) is False
+        assert await tokens.check(USER) is False
+        assert await tokens.allowed(USER) is False
+        assert calls == [{"user_id": USER}]
+
+    async def test_allowed_does_not_cache_database_errors(self, token_enabled, monkeypatch):
+        async def boom(query, *args, **kwargs):
+            raise RuntimeError("database down")
+
+        monkeypatch.setattr(tokens.db.authorized_users_col, "find_one", boom)
+        with pytest.raises(RuntimeError):
+            await tokens.allowed(USER)
+        assert USER not in rate_limiter.auth_cache
+
+    async def test_authorize_makes_cached_refusal_expire_at_once(self, token_enabled, monkeypatch):
+        state = {"row": None}
+
+        async def find_one(query, *args, **kwargs):
+            return state["row"]
+
+        async def update_one(*args, **kwargs):
+            state["row"] = {"_id": "x"}
+
+        monkeypatch.setattr(tokens.db.authorized_users_col, "find_one", find_one)
+        monkeypatch.setattr(tokens.db.authorized_users_col, "update_one", update_one)
+        assert await tokens.allowed(USER) is False
+        await tokens.authorize(USER, Var.OWNER_ID)
+        assert await tokens.allowed(USER) is True
 
 
 class TestListing:

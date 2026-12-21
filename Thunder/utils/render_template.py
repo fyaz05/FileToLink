@@ -2,6 +2,8 @@
 
 import hashlib
 import hmac
+import time
+from collections import OrderedDict
 from pathlib import Path
 
 import minijinja
@@ -137,7 +139,36 @@ async def render_media_page(
     )
 
 
+# Each fallback preview view fetched the BIN message through the primary bot;
+# reloads within this window reuse the page (only verified renders are kept).
+FALLBACK_PAGE_CACHE_TTL_SECONDS = 60
+FALLBACK_PAGE_CACHE_MAX_ITEMS = 256
+_fallback_pages: OrderedDict[tuple[int, str], tuple[float, str]] = OrderedDict()
+
+
+def _cached_fallback_page(key: tuple[int, str]) -> str | None:
+    cached = _fallback_pages.get(key)
+    if cached is None:
+        return None
+    if time.monotonic() >= cached[0]:
+        _fallback_pages.pop(key, None)
+        return None
+    _fallback_pages.move_to_end(key)
+    return cached[1]
+
+
+def _remember_fallback_page(key: tuple[int, str], page: str) -> None:
+    _fallback_pages[key] = (time.monotonic() + FALLBACK_PAGE_CACHE_TTL_SECONDS, page)
+    _fallback_pages.move_to_end(key)
+    while len(_fallback_pages) > FALLBACK_PAGE_CACHE_MAX_ITEMS:
+        _fallback_pages.popitem(last=False)
+
+
 async def render_fallback_page(message_id: int, tag: str) -> str:
+    key = (message_id, tag)
+    cached = _cached_fallback_page(key)
+    if cached is not None:
+        return cached
     try:
         deadline = Deadline(Var.OPERATION_SETUP_DEADLINE)
         message = await with_flood_retry(
@@ -162,13 +193,15 @@ async def render_fallback_page(message_id: int, tag: str) -> str:
         token = f"{message_id}-{tag}"
         download_path, stream_path, _ = build_media_paths(token, file_name)
         base_url = Var.URL.rstrip("/")
-        return await render_media_page(
+        page = await render_media_page(
             file_name,
             f"{base_url}{stream_path}",
             download_url=f"{base_url}{download_path}",
             mime_type=mime_type,
             file_size=get_fsize(message),
         )
+        _remember_fallback_page(key, page)
+        return page
     except (InvalidHash, FloodWait, FloodPremiumWait, TimeoutError, MessageIdInvalid):
         # Expected outcomes: the route logs once and maps them to 404/503.
         raise

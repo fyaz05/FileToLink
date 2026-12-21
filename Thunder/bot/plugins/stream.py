@@ -58,6 +58,7 @@ from Thunder.utils.messages import (
     MSG_PROCESSING_STATUS,
 )
 from Thunder.utils.rate_limiter import handle_rate_limited_request
+from Thunder.utils.tokens import allowed
 from Thunder.vars import Var
 
 BATCH_SIZE = 10
@@ -87,7 +88,17 @@ def get_link_buttons(links):
         InlineKeyboardButton(MSG_BUTTON_DOWNLOAD, url=links['online_link'])
     ]])
 
+async def _prefetch_access(message: Message) -> None:
+    """Run the ban and authorization reads together; the checks below then hit their caches."""
+    user = message.from_user
+    if user is None or user.id == Var.OWNER_ID:
+        return
+    # Failures are not cached, so each check below retries and reports its own error.
+    await asyncio.gather(db.is_user_banned(user.id), allowed(user.id), return_exceptions=True)
+
+
 async def validate_request_common(client: Client, message: Message) -> bool | None:
+    await _prefetch_access(message)
     if not await check_banned(client, message):
         return None
     if not await require_token(client, message):
@@ -255,8 +266,10 @@ async def private_receive_handler(bot: Client, msg: Message, **kwargs):
 
         notification_msg = handler_kwargs.get('notification_msg')
 
-        await log_newusr(client, message.from_user.id, message.from_user.first_name or "")
-        status_msg = await with_flood_retry(lambda: message.reply_text(MSG_PROCESSING_FILE, quote=True))
+        _, status_msg = await asyncio.gather(
+            log_newusr(client, message.from_user.id, message.from_user.first_name or ""),
+            with_flood_retry(lambda: message.reply_text(MSG_PROCESSING_FILE, quote=True)),
+        )
         await process_single(client, message, message, status_msg, shortener_val, notification_msg=notification_msg)
 
     await handle_rate_limited_request(bot, msg, _actual_private_receive_handler, **kwargs)

@@ -857,3 +857,67 @@ async def test_notify_dropped_request_retries_flood_wait(limiter, monkeypatch):
     assert attempts == 2
     assert slept == [1]
     assert len(edits) == 1
+
+
+async def test_over_limit_head_does_not_block_eligible_users_behind_it(limiter, monkeypatch):
+    async def no_auth(query):
+        return None
+
+    monkeypatch.setattr("Thunder.utils.rate_limiter.db.authorized_users_col.find_one", no_auth)
+    for _ in range(limiter.max_requests_per_period):
+        assert await limiter.check_limits(NON_OWNER_ID, record=True)
+    ran = []
+    done = asyncio.Event()
+
+    async def blocked():
+        ran.append("blocked")
+
+    async def eligible():
+        ran.append("eligible")
+        done.set()
+
+    await limiter.add_to_queue(blocked, NON_OWNER_ID)
+    await limiter.add_to_queue(eligible, OTHER_NON_OWNER_ID)
+    task = asyncio.create_task(limiter.request_executor())
+    try:
+        await asyncio.wait_for(done.wait(), timeout=1.0)
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    assert ran == ["eligible"]
+    assert [r["user_id"] for r in limiter.request_queue] == [NON_OWNER_ID]
+
+
+async def test_eligible_priority_request_still_runs_before_regular(limiter, monkeypatch):
+    async def auth_for_other(query):
+        return {"user_id": query["user_id"]} if query["user_id"] == OTHER_NON_OWNER_ID else None
+
+    monkeypatch.setattr(
+        "Thunder.utils.rate_limiter.db.authorized_users_col.find_one", auth_for_other)
+    order = []
+    done = asyncio.Event()
+
+    async def regular():
+        order.append("regular")
+        done.set()
+
+    async def priority():
+        order.append("priority")
+
+    await limiter.add_to_queue(regular, NON_OWNER_ID)
+    await limiter.add_to_queue(priority, OTHER_NON_OWNER_ID)
+    task = asyncio.create_task(limiter.request_executor())
+    try:
+        await asyncio.wait_for(done.wait(), timeout=1.0)
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    assert order == ["priority", "regular"]

@@ -680,3 +680,40 @@ console.log(JSON.stringify({
 """
     )
     assert labels == {"copy": "Copy Link", "download": "Download"}
+
+
+async def test_render_fallback_page_reuses_verified_page_and_rechecks_bad_tags(monkeypatch):
+    from types import SimpleNamespace
+
+    from Thunder.server.exceptions import InvalidHash
+    from Thunder.utils.bot_utils import build_fallback_tag
+    from Thunder.vars import Var
+
+    monkeypatch.setattr(Var, "URL", "https://example.invalid/", raising=False)
+    monkeypatch.setattr(Var, "BIN_CHANNEL", -100123, raising=False)
+    media = SimpleNamespace(file_unique_id="uniq-abc", file_name="clip.mp4",
+                            mime_type="video/mp4", file_size=10)
+    msg = SimpleNamespace(id=79, empty=False, video=media, audio=None, document=None, photo=None,
+                          sticker=None, animation=None, voice=None, video_note=None)
+    fetches = []
+
+    async def fake_fetch(_cli, _chat_id, msg_id, deadline=None):
+        fetches.append(msg_id)
+        return msg
+
+    monkeypatch.setattr(render_template, "fetch_message", fake_fetch)
+    tag = build_fallback_tag(79, "uniq-abc")
+    first = await render_template.render_fallback_page(79, tag)
+    assert await render_template.render_fallback_page(79, tag) == first
+    assert fetches == [79]
+
+    for _ in range(2):
+        with pytest.raises(InvalidHash):
+            await render_template.render_fallback_page(79, "00000000")
+    assert fetches == [79, 79, 79]
+
+    monkeypatch.setattr(render_template, "FALLBACK_PAGE_CACHE_TTL_SECONDS", 0)
+    render_template._fallback_pages.clear()
+    await render_template.render_fallback_page(79, tag)
+    await render_template.render_fallback_page(79, tag)
+    assert fetches == [79, 79, 79, 79, 79]

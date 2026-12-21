@@ -5,6 +5,7 @@ request that arrives over the limit instead of rejecting it.
 """
 
 import asyncio
+import contextlib
 import math
 import time
 from collections import OrderedDict, deque
@@ -29,6 +30,8 @@ from Thunder.utils.messages import (
     MSG_RATE_LIMIT_QUEUE_REGULAR,
 )
 from Thunder.vars import Var
+
+QUEUE_RECHECK_SECONDS = 0.5
 
 
 class QueueFullError(Exception):
@@ -120,7 +123,8 @@ class RateLimiter:
     def is_owner(self, user_id: int) -> bool:
         return user_id == Var.OWNER_ID
 
-    async def is_authorized_user(self, user_id: int) -> bool:
+    async def lookup_authorized(self, user_id: int) -> bool:
+        """Cached authorized-user lookup; database errors propagate."""
         current_time = time.time()
         if user_id in self.auth_cache:
             is_auth, timestamp = self.auth_cache[user_id]
@@ -130,12 +134,15 @@ class RateLimiter:
             self.auth_cache.pop(user_id, None)
 
         gen = self._auth_invalidation_gen
+        authorized_user = await db.authorized_users_col.find_one({"user_id": user_id})
+        is_auth = bool(authorized_user)
+        if self._auth_invalidation_gen == gen:
+            self._store_auth_cache(user_id, is_auth, current_time)
+        return is_auth
+
+    async def is_authorized_user(self, user_id: int) -> bool:
         try:
-            authorized_user = await db.authorized_users_col.find_one({"user_id": user_id})
-            is_auth = bool(authorized_user)
-            if self._auth_invalidation_gen == gen:
-                self._store_auth_cache(user_id, is_auth, current_time)
-            return is_auth
+            return await self.lookup_authorized(user_id)
         except Exception as e:
             logger.error(f"Database error checking authorized user {user_id}: {e}")
             return False
@@ -160,12 +167,8 @@ class RateLimiter:
             return 'authorized'
         return 'regular'
 
-    async def check_limits(self, user_id: int, record: bool = True) -> bool:
-        if not self.enabled or self._initialization_error or self.is_owner(user_id):
-            return True
-
-        current_time = time.time()
-
+    def _within_limits(self, user_id: int, current_time: float) -> bool:
+        """Prune expired timestamps and test the windows without recording a request."""
         if self.global_rate_limit_enabled:
             while self.global_requests and self.global_requests[0] <= current_time - 60:
                 self.global_requests.popleft()
@@ -180,6 +183,15 @@ class RateLimiter:
                 self.user_requests.pop(user_id, None)
             elif len(user_timestamps) >= self.max_requests_per_period:
                 return False
+        return True
+
+    async def check_limits(self, user_id: int, record: bool = True) -> bool:
+        if not self.enabled or self._initialization_error or self.is_owner(user_id):
+            return True
+
+        current_time = time.time()
+        if not self._within_limits(user_id, current_time):
+            return False
 
         if record:
             if self.max_tracked_keys > 0:
@@ -198,6 +210,22 @@ class RateLimiter:
             if self.global_rate_limit_enabled:
                 self.global_requests.append(current_time)
         return True
+
+    def _pop_next_eligible(self) -> tuple[dict, str] | None:
+        """Remove the first queued request whose user is within limits, priority queue first.
+
+        Taking only the head let one over-limit user stall everyone queued behind them.
+        Call with request_lock held; nothing here awaits.
+        """
+        unlimited = not self.enabled or self._initialization_error
+        now = time.time()
+        for queue, queue_type in ((self.priority_queue, "priority"), (self.request_queue, "regular")):
+            for index, request_data in enumerate(queue):
+                user_id = request_data["user_id"]
+                if unlimited or self.is_owner(user_id) or self._within_limits(user_id, now):
+                    del queue[index]
+                    return request_data, queue_type
+        return None
 
     async def _requeue_request(self, request_data: dict, queue_type: str) -> bool:
         async with self.request_lock:
@@ -249,14 +277,19 @@ class RateLimiter:
                 await self.request_event.wait()
 
                 async with self.request_lock:
-                    if self.priority_queue:
-                        queue, queue_type = self.priority_queue, "priority"
-                    else:
-                        queue, queue_type = self.request_queue, "regular"
-                    if not queue:
+                    if not self.priority_queue and not self.request_queue:
                         self.request_event.clear()
                         continue
-                    request_data = queue.popleft()
+                    picked = self._pop_next_eligible()
+                    if picked is None:
+                        # Everyone queued is still over a limit; wake on a new request or recheck soon.
+                        self.request_event.clear()
+                if picked is None:
+                    with contextlib.suppress(TimeoutError):
+                        await asyncio.wait_for(self.request_event.wait(), QUEUE_RECHECK_SECONDS)
+                    self.request_event.set()
+                    continue
+                request_data, queue_type = picked
 
                 user_id = request_data['user_id']
                 requeued = False

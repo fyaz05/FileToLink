@@ -32,11 +32,7 @@ async def check(user_id: int) -> bool:
             logger.debug("Owner access granted")
             return True
         current_time = _utcnow()
-        auth_result = await db.authorized_users_col.find_one(
-            {"user_id": user_id},
-            {"_id": 1}
-        )
-        if auth_result:
+        if await allowed(user_id):
             return True
         token_result = await db.token_col.find_one(
             {"user_id": user_id, "expires_at": {"$gt": current_time}, "activated": True},
@@ -102,12 +98,11 @@ async def generate(user_id: int) -> str:
         raise
 
 async def allowed(user_id: int) -> bool:
+    """Shares the rate limiter's cache, which authorize/deauthorize invalidate."""
     try:
-        result = await db.authorized_users_col.find_one(
-            {"user_id": user_id},
-            {"_id": 1}
-        )
-        return bool(result)
+        from Thunder.utils.rate_limiter import rate_limiter
+
+        return await rate_limiter.lookup_authorized(user_id)
     except Exception as e:
         logger.error(f"Error in allowed for user {user_id}: {e}", exc_info=True)
         raise

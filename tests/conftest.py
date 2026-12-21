@@ -57,6 +57,20 @@ def clean_workloads():
         if stream_routes is not None:
             stream_routes.streamers.clear()
             stream_routes.reset_selection_state()
+        rate_limiter_mod = sys.modules.get("Thunder.utils.rate_limiter")
+        if rate_limiter_mod is not None:
+            rate_limiter_mod.rate_limiter.invalidate_auth_cache()
+        database_mod = sys.modules.get("Thunder.utils.database")
+        if database_mod is not None and hasattr(database_mod.db, "invalidate_ban_cache"):
+            database_mod.db.invalidate_ban_cache()
+        force_channel_mod = sys.modules.get("Thunder.utils.force_channel")
+        member_cache = getattr(force_channel_mod, "_member_cache", None)
+        if member_cache is not None:
+            member_cache.clear()
+        render_mod = sys.modules.get("Thunder.utils.render_template")
+        fallback_pages = getattr(render_mod, "_fallback_pages", None)
+        if fallback_pages is not None:
+            fallback_pages.clear()
 
     reset_state()
     yield

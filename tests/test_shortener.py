@@ -772,3 +772,46 @@ class TestPlugins:
 def test_extract_origin_allows_single_label_while_normalize_link_rejects_it():
     assert shortener._extract_origin("shortener") == "https://shortener"
     assert shortener._normalize_link("https://shortener/abc") == ""
+
+
+class TestShortLinkCache:
+    @staticmethod
+    def _counting_system(results):
+        system, _session = make_system(GenericShortenerPlugin, FakeResponse())
+        calls = []
+
+        async def shorten(url, api_key):
+            calls.append(url)
+            outcome = results.pop(0)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        cast(Any, system.plugin).shorten = shorten
+        return system, calls
+
+    async def test_repeat_url_reuses_the_short_link(self):
+        system, calls = self._counting_system(["https://sh.example/a"])
+        assert await system.short_url(ORIGINAL) == "https://sh.example/a"
+        assert await system.short_url(ORIGINAL) == "https://sh.example/a"
+        assert calls == [ORIGINAL]
+
+    async def test_failures_are_not_cached(self):
+        system, calls = self._counting_system([RuntimeError("down"), ORIGINAL, "https://sh.example/b"])
+        assert await system.short_url(ORIGINAL) == ORIGINAL
+        assert await system.short_url(ORIGINAL) == ORIGINAL
+        assert await system.short_url(ORIGINAL) == "https://sh.example/b"
+        assert len(calls) == 3
+
+    async def test_cache_is_bounded_and_expires(self, monkeypatch):
+        monkeypatch.setattr(shortener, "SHORT_LINK_CACHE_MAX_ITEMS", 1)
+        system, calls = self._counting_system(["https://sh.example/1", "https://sh.example/2",
+                                               "https://sh.example/3"])
+        assert await system.short_url("https://origin.example/1") == "https://sh.example/1"
+        assert await system.short_url("https://origin.example/2") == "https://sh.example/2"
+        assert await system.short_url("https://origin.example/1") == "https://sh.example/3"
+        assert len(calls) == 3
+        monkeypatch.setattr(shortener, "SHORT_LINK_CACHE_TTL_SECONDS", 0)
+        system._short_links.clear()
+        system._remember_short_link(("sh.example", "u"), "s")
+        assert system._cached_short_link(("sh.example", "u")) is None

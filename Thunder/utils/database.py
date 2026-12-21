@@ -4,6 +4,7 @@ import asyncio
 import datetime
 import secrets
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from functools import partial
 from typing import Any
@@ -24,6 +25,10 @@ from Thunder.vars import Var
 
 PREFLIGHT_COLLECTION = "_preflight"
 PREFLIGHT_MARKER_TTL_SECONDS = 3600
+# Ban lookups run on every request. Ban/unban here invalidates at once; other
+# processes see a change within the TTL.
+BAN_CACHE_TTL_SECONDS = 60
+BAN_CACHE_MAX_ITEMS = 4096
 
 _UNCONDITIONAL = object()
 
@@ -99,6 +104,15 @@ class Database:
         self.preflight_col: AsyncCollection = _acknowledged_write(
             self.db[PREFLIGHT_COLLECTION]
         )
+        self._ban_cache: OrderedDict[int, tuple[float, dict[str, Any] | None]] = OrderedDict()
+        self._ban_generation = 0
+
+    def invalidate_ban_cache(self, user_id: int | None = None) -> None:
+        self._ban_generation += 1
+        if user_id is None:
+            self._ban_cache.clear()
+        else:
+            self._ban_cache.pop(user_id, None)
 
     async def _deduplicate_users(self) -> None:
         pipeline = [
@@ -150,6 +164,10 @@ class Database:
              partial(self.token_col.create_index, "expires_at", expireAfterSeconds=0)),
             ("tokens.activated",
              partial(self.token_col.create_index, "activated")),
+            # check(), generate() and get_user() look tokens up by user.
+            ("tokens.user_id_activated_expires_at",
+             partial(self.token_col.create_index,
+                     [("user_id", 1), ("activated", 1), ("expires_at", 1)])),
             ("restart_message.message_id",
              partial(self.restart_message_col.create_index, "message_id", unique=True)),
             ("restart_message.timestamp",
@@ -313,11 +331,14 @@ class Database:
                 "banned_by": banned_by,
                 "reason": reason
             }
-            await self.banned_users_col.update_one(
-                {"user_id": user_id},
-                {"$set": ban_data},
-                upsert=True
-            )
+            try:
+                await self.banned_users_col.update_one(
+                    {"user_id": user_id},
+                    {"$set": ban_data},
+                    upsert=True
+                )
+            finally:
+                self.invalidate_ban_cache(user_id)
             logger.debug(f"Added/Updated banned user {user_id}. Reason: {reason}")
         except Exception as e:
             logger.error(f"Error in add_banned_user for user {user_id}: {e}", exc_info=True)
@@ -325,7 +346,10 @@ class Database:
 
     async def remove_banned_user(self, user_id: int) -> bool:
         try:
-            result = await self.banned_users_col.delete_one({"user_id": user_id})
+            try:
+                result = await self.banned_users_col.delete_one({"user_id": user_id})
+            finally:
+                self.invalidate_ban_cache(user_id)
             if result.deleted_count > 0:
                 logger.debug(f"Removed banned user {user_id}.")
                 return True
@@ -335,8 +359,20 @@ class Database:
             return False
 
     async def is_user_banned(self, user_id: int) -> dict[str, Any] | None:
-        # Errors propagate: a failed lookup must never read as "not banned".
-        return await self.banned_users_col.find_one({"user_id": user_id})
+        # Errors propagate and are not cached: a failed lookup must never read as "not banned".
+        now = time.monotonic()
+        cached = self._ban_cache.get(user_id)
+        if cached is not None and now < cached[0]:
+            self._ban_cache.move_to_end(user_id)
+            return cached[1]
+        generation = self._ban_generation
+        record = await self.banned_users_col.find_one({"user_id": user_id})
+        if generation == self._ban_generation:
+            self._ban_cache[user_id] = (now + BAN_CACHE_TTL_SECONDS, record)
+            self._ban_cache.move_to_end(user_id)
+            while len(self._ban_cache) > BAN_CACHE_MAX_ITEMS:
+                self._ban_cache.popitem(last=False)
+        return record
 
     async def add_banned_channel(
         self, channel_id: int, banned_by: int | None = None,

@@ -5,8 +5,10 @@
 
 import asyncio
 import ipaddress
+import time
 from abc import ABC, abstractmethod
 from base64 import b64encode
+from collections import OrderedDict
 from random import choice, random
 from typing import Any
 from urllib.parse import quote, urlparse
@@ -17,6 +19,9 @@ from Thunder.utils.logger import logger
 from Thunder.vars import Var
 
 REQUEST_TIMEOUT_SECONDS = 10
+# Media links are deterministic, so a file shared again reuses its short links.
+SHORT_LINK_CACHE_TTL_SECONDS = 24 * 3600
+SHORT_LINK_CACHE_MAX_ITEMS = 4096
 CHALLENGE_HEADER = "cf-mitigated"
 
 
@@ -304,6 +309,23 @@ class ShortenerSystem:
         self._drained = asyncio.Event()
         self._drained.set()
         self._close_task: asyncio.Task[None] | None = None
+        self._short_links: OrderedDict[tuple[str, str], tuple[float, str]] = OrderedDict()
+
+    def _cached_short_link(self, key: tuple[str, str]) -> str | None:
+        cached = self._short_links.get(key)
+        if cached is None:
+            return None
+        if time.monotonic() >= cached[0]:
+            self._short_links.pop(key, None)
+            return None
+        self._short_links.move_to_end(key)
+        return cached[1]
+
+    def _remember_short_link(self, key: tuple[str, str], short: str) -> None:
+        self._short_links[key] = (time.monotonic() + SHORT_LINK_CACHE_TTL_SECONDS, short)
+        self._short_links.move_to_end(key)
+        while len(self._short_links) > SHORT_LINK_CACHE_MAX_ITEMS:
+            self._short_links.popitem(last=False)
 
     def _get_plugin_class(self, domain: str) -> type[ShortenerPlugin]:
         # Register new providers here; Generic is the fallback.
@@ -379,6 +401,10 @@ class ShortenerSystem:
         plugin = self.plugin
         if plugin is None:
             return url
+        key = (getattr(plugin, "domain", ""), url)
+        cached = self._cached_short_link(key)
+        if cached is not None:
+            return cached
 
         self._in_flight += 1
         self._drained.clear()
@@ -392,7 +418,12 @@ class ShortenerSystem:
             self._in_flight -= 1
             if self._in_flight == 0:
                 self._drained.set()
-        return result if isinstance(result, str) and result else url
+        if not isinstance(result, str) or not result:
+            return url
+        if result != url:
+            # Failures fall back to the original URL and are never cached.
+            self._remember_short_link(key, result)
+        return result
 
     async def _close_owned_session(self) -> None:
         # Drain concurrent requests so session.close() never cancels active handles.
