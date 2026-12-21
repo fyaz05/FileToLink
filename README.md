@@ -32,7 +32,6 @@
   - [Media Link Access](#media-link-access)
   - [URL Shortening](#url-shortening)
   - [Rate Limiting System](#rate-limiting-system)
-  - [Network Speed Testing](#network-speed-testing)
 - [Deployment Guide](#deployment-guide)
   - [Prerequisites](#prerequisites)
   - [Installation](#installation)
@@ -222,7 +221,6 @@ Thunder uses `max_concurrent_transmissions=1000` and leaves wzgram `rate_limits`
 | `/log` | Send bot logs. |
 | `/restart` | Restart the bot. |
 | `/shell` | Execute a shell command. |
-| `/speedtest` | Run network speed test and display comprehensive results. |
 | `/doctor` | Re-check the whole configuration without restarting. |
 | `/users` | Show total number of users. |
 | `/authorize` | Permanently authorize a user to use the bot (bypasses token system). |
@@ -251,7 +249,6 @@ listauth - [Admin] List authorized
 log - [Admin] Send bot logs
 restart - [Admin] Restart the bot
 shell - [Admin] Execute shell command
-speedtest - [Admin] Run network speed test
 doctor - [Admin] Re-check the configuration without restarting
 ```
 
@@ -321,16 +318,6 @@ Thunder uses a multi-tier rate limiting system:
 - **Automatic Re-queuing**: Rate-limited requests are re-queued.
 - **Queue Size Limits**: Configurable max queue size.
 - **Flood Protection**: Guards against Telegram flood waits.
-
-### Network Speed Testing
-
-Monitor server performance with built-in speed testing:
-
-```bash
-/speedtest
-```
-
-Shows download/upload speeds, latency, and shareable result images.
 
 ## Deployment Guide
 

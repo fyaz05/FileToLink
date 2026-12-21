@@ -342,33 +342,9 @@ MSG_SYSTEM_STATUS = (
     "> ♻️ **Version:** `{version}`"
 )
 
-# Speedtest Messages
-MSG_SPEEDTEST_INIT = "🚀 **Running Speed Test...**"
-MSG_SPEEDTEST_ERROR = "❌ **Speed Test Failed!**\n\n> Unable to complete the speed test. Please try again later."
 MSG_DOCTOR_RUNNING = "🩺 Running configuration checks..."
 MSG_DOCTOR_FAILED = "🩺 The configuration check could not run. See the log."
-MSG_SPEEDTEST_RESULT = (
-    "⚡ **Speed Test Results**\n\n"
-    "**SPEEDTEST INFO:**\n"
-    "> **Download:** `{download_mbps} Mbps` (`{download_bps}/s`)\n"
-    "> **Upload:** `{upload_mbps} Mbps` (`{upload_bps}/s`)\n"
-    "> **Ping:** `{ping} ms`\n"
-    "> **Timestamp:** `{timestamp}`\n"
-    "> **Data Sent:** `{bytes_sent}`\n"
-    "> **Data Received:** `{bytes_received}`\n\n"
-    "**SERVER INFO:**\n"
-    "> **Name:** `{server_name}`\n"
-    "> **Country:** `{server_country}`\n"
-    "> **Sponsor:** `{server_sponsor}`\n"
-    "> **Latency:** `{server_latency} ms`\n"
-    "> **Coordinates:** `{server_lat}, {server_lon}`\n\n"
-    "**CLIENT DETAILS:**\n"
-    "> **IP:** `{client_ip}`\n"
-    "> **Coordinates:** `{client_lat}, {client_lon}`\n"
-    "> **ISP:** `{client_isp}`\n"
-    "> **ISP Rating:** `{client_isprating}`\n"
-    "> **Country:** `{client_country}`"
-)
+
 MSG_SYSTEM_STATS = (
     "📊 **System Statistics**\n\n"
     "> System Uptime: {sys_uptime}\n"
