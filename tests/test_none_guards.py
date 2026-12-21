@@ -1687,6 +1687,22 @@ def test_default_media_name_handles_video_mpeg_and_deterministic_fallback():
     assert video_mpeg == "file_uid12345.mpg"
     assert classify_media(video_mpeg, "video/mpeg") == "video"
     assert default_media_name(None, "audio/mpeg", "uid123456") == "file_uid12345.mp3"
+    audio_mp4 = default_media_name(None, "audio/mp4; codecs=mp4a.40.2", "uid123456")
+    assert audio_mp4 == "file_uid12345.m4a"
+    assert classify_media(audio_mp4, "audio/mp4") == "audio"
+    video_mkv = default_media_name(None, "video/x-matroska", "uid123456")
+    assert video_mkv == "file_uid12345.mkv"
+    assert classify_media(video_mkv, "video/x-matroska") == "video"
+    audio_mka = default_media_name(None, "audio/x-matroska", "uid123456")
+    assert audio_mka == "file_uid12345.mka"
+    assert classify_media(audio_mka, "audio/x-matroska") == "audio"
+    svg = default_media_name(None, "image/svg+xml", "uid123456")
+    assert svg == "file_uid12345.svg"
+    assert classify_media(svg, "image/svg+xml") == "other"
+    assert default_media_name(None, "video/mp4\r\nX-Evil: 1", "uid123456") == "file_uid12345.bin"
+    assert classify_media("file_uid12345.bin", "video/mp4\r\nX-Evil: 1") == "other"
+    assert default_media_name(None, "video/foo/bar", "uid123456") == "file_uid12345.bin"
+    assert classify_media("file_uid12345.bin", "video/foo/bar") == "other"
     assert default_media_name(None, "image/jpeg", "uid123456") == "file_uid12345.jpg"
     assert default_media_name(None, "application/pdf", "uid123456", fallback_ext="bin") == "file_uid12345.pdf"
     assert (

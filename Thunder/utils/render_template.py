@@ -89,7 +89,11 @@ def classify_media(file_name: str, mime_type: str) -> str:
             return kind
 
     media_type = (mime_type or "").split(";", 1)[0].strip().lower()
-    if media_type.endswith("+xml"):
+    if (
+        any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in media_type)
+        or media_type.count("/") != 1
+        or media_type.endswith("+xml")
+    ):
         return "other"
     prefix = media_type.split("/", 1)[0]
     return prefix if prefix in {"video", "audio", "image"} else "other"

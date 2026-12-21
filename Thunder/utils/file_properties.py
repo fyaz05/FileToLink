@@ -5,6 +5,7 @@ of the code one shape to work with.
 """
 
 import asyncio
+import re
 from collections.abc import Sequence
 from typing import Any
 
@@ -145,10 +146,18 @@ _FALLBACK_EXTENSIONS = {
 }
 _MIME_EXT_MAP = {
     "image/jpeg": "jpg",
+    "image/svg+xml": "svg",
     "audio/mpeg": "mp3",
+    "audio/mp4": "m4a",
+    "audio/x-matroska": "mka",
     "video/mpeg": "mpg",
+    "video/x-matroska": "mkv",
+    "video/quicktime": "mov",
+    "video/x-msvideo": "avi",
+    "video/3gpp": "3gp",
     "application/octet-stream": "bin",
 }
+_SAFE_MIME_SUBTYPE_RE = re.compile(r"^[0-9a-z][0-9a-z.\-+]{0,31}\Z")
 _MESSAGE_EXTENSION_ATTRS = ("photo", "audio", "voice", "video", "animation", "video_note", "sticker")
 
 
@@ -170,8 +179,9 @@ def default_media_name(
     normalized = (mime_type or "application/octet-stream").split(";", 1)[0].strip().lower()
     if normalized in _MIME_EXT_MAP:
         ext = _MIME_EXT_MAP[normalized]
-    elif "/" in normalized:
-        ext = normalized.split("/")[-1]
+    elif normalized.count("/") == 1:
+        subtype = normalized.split("/", 1)[1]
+        ext = subtype if _SAFE_MIME_SUBTYPE_RE.fullmatch(subtype) else "bin"
     else:
         ext = "bin"
     if normalized == "application/octet-stream" and fallback_ext:
