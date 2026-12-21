@@ -90,6 +90,62 @@ async def test_render_fallback_page_embeds_d_and_s_and_checks_tag(monkeypatch):
         await render_template.render_fallback_page(77, "00000000")
 
 
+@pytest.mark.parametrize(
+    ("media_attr", "mime_type", "expected_name", "expects_video"),
+    [
+        ("video", None, "file_uniq-xyz.mp4", True),
+        ("video", "application/octet-stream", "file_uniq-xyz.mp4", True),
+        ("sticker", "application/octet-stream", "file_uniq-xyz.webp", False),
+    ],
+)
+async def test_render_fallback_page_preserves_media_kind_extension(
+    monkeypatch, media_attr, mime_type, expected_name, expects_video
+):
+    from types import SimpleNamespace
+
+    from Thunder.utils.bot_utils import build_fallback_tag, build_fallback_token
+    from Thunder.vars import Var
+
+    monkeypatch.setattr(Var, "URL", "https://example.invalid/", raising=False)
+    monkeypatch.setattr(Var, "BIN_CHANNEL", -100123, raising=False)
+    media = SimpleNamespace(
+        file_unique_id="uniq-xyz",
+        file_name=None,
+        mime_type=mime_type,
+        file_size=2048,
+    )
+    msg_fields = {
+        "id": 78,
+        "empty": False,
+        "audio": None,
+        "document": None,
+        "photo": None,
+        "sticker": None,
+        "animation": None,
+        "video": None,
+        "voice": None,
+        "video_note": None,
+    }
+    msg_fields[media_attr] = media
+    msg = SimpleNamespace(**msg_fields)
+
+    async def fake_fetch(_cli, _chat_id, _msg_id, deadline=None):
+        return msg
+
+    monkeypatch.setattr(render_template, "fetch_message", fake_fetch)
+
+    token = build_fallback_token(78, "uniq-xyz")
+    tag = build_fallback_tag(78, "uniq-xyz")
+    page = await render_template.render_fallback_page(78, tag)
+    cfg = _config_blob(page)
+    assert cfg["fileName"] == expected_name
+    assert cfg["src"] == f"https://example.invalid/s/{token}/{expected_name}"
+    assert cfg["isVideo"] is expects_video
+    assert ('id="moviPlayerScript"' in page) is expects_video
+    hrefs = [html.unescape(h) for h in re.findall(r'href="([^"]+)"', page)]
+    assert f"https://example.invalid/d/{token}/{expected_name}" in hrefs
+
+
 async def test_video_page_embeds_stream_and_download_urls():
     page = await render_template.render_media_page(
         "clip.mp4", URL_WITH_AMPERSAND, mime_type="video/mp4", file_size=1024

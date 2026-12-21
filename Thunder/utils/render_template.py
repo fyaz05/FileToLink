@@ -15,8 +15,8 @@ from Thunder.utils.bot_utils import (
     build_media_paths,
 )
 from Thunder.utils.file_properties import (
-    default_media_name,
     fetch_message,
+    get_fname,
     get_fsize,
     get_media,
     mime_from_media,
@@ -154,9 +154,7 @@ async def render_fallback_page(message_id: int, tag: str) -> str:
             raise InvalidHash("Fallback token does not match file unique ID.")
 
         mime_type = mime_from_media(media)
-        file_name = default_media_name(
-            getattr(media, "file_name", None), mime_type, file_unique_id, message_id=message_id
-        )
+        file_name = get_fname(message)
         token = build_fallback_token(message_id, file_unique_id)
         download_path, stream_path, _ = build_media_paths(token, file_name)
         base_url = Var.URL.rstrip("/")
