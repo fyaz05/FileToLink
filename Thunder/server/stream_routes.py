@@ -9,7 +9,7 @@ import os
 import re
 import secrets
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Literal, NamedTuple, NoReturn
 from urllib.parse import quote
@@ -32,7 +32,7 @@ from Thunder.utils.canonical_files import (
     PUBLIC_HASH_LENGTH,
     get_file_by_hash,
 )
-from Thunder.utils.custom_dl import CHUNK_SIZE, ByteStreamer
+from Thunder.utils.custom_dl import CHUNK_SIZE, TRANSIENT_STREAM_ERRORS, ByteStreamer
 from Thunder.utils.file_properties import default_media_name, normalize_mime_type
 from Thunder.utils.flood_wait import (
     FLOOD_WAIT_ERRORS,
@@ -50,6 +50,10 @@ routes = web.RouteTableDef()
 MAX_CONCURRENT_PER_CLIENT = 8
 OVERLOAD_RETRY_AFTER_SECONDS = 2
 STREAM_CLOSE_TIMEOUT_SECONDS = 5
+# A bot silent for this long hands its stream to another; healthy chunks arrive within ~4s.
+STALL_SWITCH_SECONDS = 10
+_SWITCH_ERRORS = (
+    StreamThrottled, StreamRetryable, *TRANSIENT_STREAM_ERRORS, *FLOOD_WAIT_ERRORS)
 MAX_TELEGRAM_MESSAGE_ID = 2_147_483_647
 RANGE_SPEC_REGEX = re.compile(r"^(?P<start>[0-9]*)-(?P<end>[0-9]*)$")
 VALID_PUBLIC_HASH_REGEX = re.compile(rf"^[0-9a-f]{{{PUBLIC_HASH_LENGTH}}}\Z")
@@ -266,6 +270,53 @@ def select_optimal_client(affinity_key: int | None = None) -> tuple[int, ByteStr
     if affinity_key is not None:
         _remember_affinity(affinity_key, chosen)
     return chosen, streamer
+
+
+class _ClientLease:
+    """One request's stream slot, movable to another client when its bot stops delivering."""
+
+    __slots__ = ("message_id", "client_id", "streamer", "_slot", "_tried")
+
+    def __init__(self, message_id: int) -> None:
+        self.message_id = message_id
+        self._take(*select_optimal_client(message_id))
+        self._tried = {self.client_id}
+
+    def _take(self, client_id: int, streamer: ByteStreamer) -> None:
+        self.client_id = client_id
+        self.streamer = streamer
+        self._slot = streamers.get(client_id)
+        work_loads[client_id] += 1
+
+    def _alternate(self) -> int | None:
+        candidates = [
+            (load, _client_last_used.get(cid, 0), cid) for cid, load in work_loads.items()
+            if cid not in self._tried and load < MAX_CONCURRENT_PER_CLIENT
+        ]
+        return min(candidates)[2] if candidates else None
+
+    def can_switch(self) -> bool:
+        return self._alternate() is not None
+
+    def switch(self) -> bool:
+        """Move to the least-loaded client not tried since the last progress."""
+        client_id = self._alternate()
+        if client_id is None:
+            return False
+        streamer = get_streamer(client_id)
+        self.release()
+        self._take(client_id, streamer)
+        self._tried.add(client_id)
+        _remember_affinity(self.message_id, client_id)
+        return True
+
+    def progressed(self) -> None:
+        self._tried = {self.client_id}
+
+    def release(self) -> None:
+        # A replaced or removed client's load was reset with it.
+        if self.client_id in work_loads and streamers.get(self.client_id) is self._slot:
+            work_loads[self.client_id] = max(0, work_loads[self.client_id] - 1)
 
 
 def get_content_disposition(query: Mapping[str, str]) -> str:
@@ -636,28 +687,34 @@ async def _serve_head_response(request: web.Request, prepared: _PreparedMedia) -
     return response
 
 
+async def _close_media_stream(stream: AsyncGenerator[bytes]) -> None:
+    try:
+        async with asyncio.timeout(STREAM_CLOSE_TIMEOUT_SECONDS):
+            await stream.aclose()
+    except Exception as e:
+        # Never mask the error that unwound the stream.
+        logger.error(f"Media stream close failed: {type(e).__name__}", exc_info=True)
+
+
 async def _serve_media_response(
     request: web.Request,
     *,
     file_info: dict,
-    streamer: ByteStreamer,
+    lease: _ClientLease,
     media_ref: int | Message,
     unique_id: str,
+    deadline: Deadline,
     budget: FloodBudget | None = None,
-    deadline: Deadline | None = None,
-    prepared: _PreparedMedia | None = None,
     forced_disposition: Literal["inline", "attachment"] | None = None,
 ):
-    if prepared is None:
-        prepared = _prepare_media_request(
-            request, file_info, unique_id, forced_disposition=forced_disposition
-        )
+    prepared = _prepare_media_request(
+        request, file_info, unique_id, forced_disposition=forced_disposition
+    )
     if prepared.early_response is not None:
         return prepared.early_response
     if request.method == 'HEAD':
         return await _serve_head_response(request, prepared)
 
-    start = prepared.start
     content_length = prepared.content_length
     response = web.StreamResponse(
         status=206 if prepared.partial else 200,
@@ -665,40 +722,65 @@ async def _serve_media_response(
     )
 
     bytes_sent = 0
-    bytes_to_skip = start % CHUNK_SIZE
     idle_timeout = float(Var.STREAM_IDLE_TIMEOUT)
     client_disconnected = False
     client_timed_out = False
 
     # Prepare only when the first payload bytes are ready so a throttled or
     # missing Telegram source still surfaces as 503/404 instead of an aborted 200.
-    stream = streamer.stream_file(
+    stream = lease.streamer.stream_file(
         media_ref,
-        offset=start,
+        offset=prepared.start,
         limit=content_length,
         budget=budget,
         max_flood_wait=idle_timeout,
         deadline=deadline,
     )
-    first_chunk = True
+    bytes_to_skip = prepared.start % CHUNK_SIZE
+    # Only the source fetch may use the setup budget. Every client write gets the idle
+    # budget, so a slow reader cannot hold a slot for the whole setup deadline.
+    window = deadline
     try:
-        iterator = stream.__aiter__()
         while True:
-            # Only the source fetch may use the setup budget. Every client
-            # write gets the idle budget, so a slow reader cannot hold a slot
-            # for the whole setup deadline.
-            if first_chunk and deadline is not None:
-                fetch_wait = deadline.remaining()
-            else:
-                fetch_wait = idle_timeout
+            fetch_wait = window.remaining()
             if fetch_wait <= 0:
-                raise TimeoutError("the setup deadline expired before the first chunk")
+                raise TimeoutError("no media chunk arrived in time")
+            if lease.can_switch():
+                fetch_wait = min(fetch_wait, STALL_SWITCH_SECONDS)
 
+            old_client = lease.client_id
+            timer = asyncio.timeout(fetch_wait)
             try:
-                async with asyncio.timeout(fetch_wait):
-                    chunk = await anext(iterator)
+                async with timer:
+                    chunk = await anext(stream)
             except StopAsyncIteration:
-                break
+                if not lease.switch():
+                    break
+                failure = "ended early"
+            except _SWITCH_ERRORS as e:
+                # The other clients may have filled up while this one stalled; reopen here then.
+                if not lease.switch() and not (timer.expired() and window.remaining() > 0):
+                    raise
+                failure = "stalled" if timer.expired() else type(e).__name__
+            else:
+                failure = None
+
+            if failure is not None:
+                logger.warning(
+                    f"Client {old_client} {failure} for message {lease.message_id} after "
+                    f"{bytes_sent} bytes; continuing on client {lease.client_id}")
+                await _close_media_stream(stream)
+                offset = prepared.start + bytes_sent
+                stream = lease.streamer.stream_file(
+                    lease.message_id,
+                    offset=offset,
+                    limit=content_length - bytes_sent,
+                    max_flood_wait=idle_timeout,
+                    deadline=None if bytes_sent else deadline,
+                    expected_unique_id=unique_id,
+                )
+                bytes_to_skip = offset % CHUNK_SIZE
+                continue
 
             view = memoryview(chunk)
             if bytes_to_skip > 0:
@@ -713,7 +795,6 @@ async def _serve_media_response(
                 view = view[:remaining]
 
             if len(view):
-                first_chunk = False
                 try:
                     async with asyncio.timeout(idle_timeout):
                         if not request.get(HEADERS_SENT_KEY):
@@ -730,16 +811,13 @@ async def _serve_media_response(
                     client_timed_out = True
                     break
                 bytes_sent += len(view)
+                lease.progressed()
+                window = Deadline(idle_timeout)
 
             if bytes_sent >= content_length:
                 break
     finally:
-        try:
-            async with asyncio.timeout(STREAM_CLOSE_TIMEOUT_SECONDS):
-                await stream.aclose()
-        except Exception as e:
-            # Never mask the error that unwound the stream.
-            logger.error(f"Media stream close failed: {type(e).__name__}", exc_info=True)
+        await _close_media_stream(stream)
 
     if client_disconnected or client_timed_out:
         if not request.get(HEADERS_SENT_KEY):
@@ -1043,18 +1121,18 @@ async def _deliver_canonical_media(
             text=f"An unexpected server error occurred: {error_id}",
             headers=CORS_HEADERS) from e
 
-    async def serve(streamer: ByteStreamer, deadline: Deadline) -> web.StreamResponse:
+    async def serve(lease: _ClientLease, deadline: Deadline) -> web.StreamResponse:
         return await _serve_media_response(
             request,
             file_info=file_record,
-            streamer=streamer,
+            lease=lease,
             media_ref=media_ref,
             unique_id=unique_id,
             deadline=deadline,
             forced_disposition=forced_disposition,
         )
 
-    return await _deliver_media(request, "canonical", serve, affinity_key=media_ref)
+    return await _deliver_media(request, "canonical", serve, media_ref)
 
 
 async def _deliver_fallback_media(
@@ -1064,7 +1142,7 @@ async def _deliver_fallback_media(
     *,
     forced_disposition: Literal["inline", "attachment"],
 ) -> web.StreamResponse:
-    async def serve(streamer: ByteStreamer, deadline: Deadline) -> web.StreamResponse:
+    async def serve(lease: _ClientLease, deadline: Deadline) -> web.StreamResponse:
         budget = FloodBudget()
         # resolve_peer() has no flood threshold of its own; the deadline is the
         # only wall-clock bound when the peer is not cached yet.
@@ -1072,13 +1150,13 @@ async def _deliver_fallback_media(
         if remaining <= 0:
             raise TimeoutError("the setup deadline expired before the metadata fetch")
         async with asyncio.timeout(remaining):
-            target = await streamer.get_message(
+            target = await lease.streamer.get_message(
                 message_id,
                 budget,
                 max_flood_wait=float(Var.STREAM_IDLE_TIMEOUT),
                 deadline=deadline,
             )
-        file_info = streamer.get_file_info_sync(target)
+        file_info = lease.streamer.get_file_info_sync(target)
         unique_id = _resolve_unique_id(file_info)
 
         if not hmac.compare_digest(build_fallback_tag(message_id, unique_id), tag):
@@ -1086,7 +1164,7 @@ async def _deliver_fallback_media(
         return await _serve_media_response(
             request,
             file_info=file_info,
-            streamer=streamer,
+            lease=lease,
             media_ref=target,
             unique_id=unique_id,
             budget=budget,
@@ -1094,7 +1172,7 @@ async def _deliver_fallback_media(
             forced_disposition=forced_disposition,
         )
 
-    return await _deliver_media(request, "fallback", serve, affinity_key=message_id)
+    return await _deliver_media(request, "fallback", serve, message_id)
 
 
 async def _deliver_token_media(
@@ -1147,20 +1225,14 @@ async def canonical_media_preview(request: web.Request):
 async def _deliver_media(
     request: web.Request,
     label: str,
-    serve: Callable[[ByteStreamer, Deadline], Awaitable[web.StreamResponse]],
-    *,
-    affinity_key: int | None = None,
+    serve: Callable[[_ClientLease, Deadline], Awaitable[web.StreamResponse]],
+    message_id: int,
 ) -> web.StreamResponse:
-    client_id: int | None = None
-    initial_streamer = None
-    admitted = False
+    lease: _ClientLease | None = None
     deadline = Deadline(Var.OPERATION_SETUP_DEADLINE)
     try:
-        client_id, streamer = select_optimal_client(affinity_key)
-        initial_streamer = streamers.get(client_id)
-        work_loads[client_id] += 1
-        admitted = True
-        return await serve(streamer, deadline)
+        lease = _ClientLease(message_id)
+        return await serve(lease, deadline)
     except _ClientWriteAborted:
         logger.debug(f"{label} stream aborted before response finished")
         raise asyncio.CancelledError from None
@@ -1196,7 +1268,7 @@ async def _deliver_media(
             # response; a non-HTTP error aborts the connection instead.
             logger.debug(f"{label} HTTP error after headers sent: {e}")
             raise ConnectionResetError(f"{label} stream failed after headers were sent") from e
-        if not admitted and e.status in (429, 503):
+        if lease is None and e.status in (429, 503):
             logger.debug(f"{label} admission rejected: {e}")
             raise
         if e.status == 404 or e.status >= 500:
@@ -1221,13 +1293,8 @@ async def _deliver_media(
             text=f"Server error during streaming: {error_id}",
             headers=CORS_HEADERS) from e
     finally:
-        if (
-            admitted
-            and client_id is not None
-            and client_id in work_loads
-            and streamers.get(client_id) is initial_streamer
-        ):
-            work_loads[client_id] = max(0, work_loads[client_id] - 1)
+        if lease is not None:
+            lease.release()
 
 
 @routes.get(r"/f/{secure_hash}/{name:.+}", allow_head=True)

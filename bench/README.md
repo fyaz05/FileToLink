@@ -13,6 +13,8 @@ python bench/capacity.py --message-id <id from BIN_CHANNEL> --chunks 4 --warmup 
 
 Current defaults: `MAX_CONCURRENT_STREAMS_TOTAL=max(16, N)`, `WZGRAM_MAX_READ_AHEAD=max(64, 16 × N)`, `MAX_CONCURRENT_CLIENT_STARTUPS=4`. `MAX_CONCURRENT_STREAMS_TOTAL=0` disables the global cap; wzgram `rate_limits` stays unset (`None`). Overflow returns `429 + Retry-After: 2`; per-client saturation (8 streams) returns `503 + Retry-After: 2`.
 
+Each run logs every bot in again. Pass `--session-dir <private dir>` to keep the sessions and skip that on later runs; the directory then holds credentials, so keep it private and use it from one process at a time.
+
 ### Capacity at the 16-stream floor
 
 Python 3.15.2, wzgram 3.1.7, aiohttp 3.14.5, message 83833 (104,281,184 bytes), 4 chunks/stream, 8 clients available, 8-client warmup. `status 0` means the client request ended without an HTTP status (60 s timeout/disconnect).

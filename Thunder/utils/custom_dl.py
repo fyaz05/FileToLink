@@ -86,7 +86,9 @@ class _StreamFloodPolicy:
         cap = self.cap()
         if cap is not None and wait > cap:
             raise StreamThrottled(wait)
-        if not self.budget.claim(wait):
+        # wzgram's parallel workers each report the same short wait and retry it themselves, so
+        # reports are not retries. Once streaming, the caller's idle timeout bounds a lack of progress.
+        if not self.started_stream and not self.budget.claim(wait, retry=False):
             raise StreamThrottled(wait)
 
 
@@ -299,13 +301,15 @@ class ByteStreamer:
         budget: FloodBudget | None = None,
         max_flood_wait: float | None = None,
         deadline: Deadline | None = None,
+        expected_unique_id: str | None = None,
     ) -> AsyncGenerator[bytes]:
+        """Yield chunks; `expected_unique_id` rejects a message whose media is another file."""
         # One budget for the whole operation, initial fetch included; a caller
         # that resolved the target itself passes the budget it already spent from.
         budget = budget or FloodBudget()
         policy = _StreamFloodPolicy(budget, max_flood_wait, deadline)
         stream = self._stream_file_with_policy(
-            media_ref, offset, limit, budget, max_flood_wait, deadline, policy)
+            media_ref, offset, limit, budget, max_flood_wait, deadline, policy, expected_unique_id)
         async with aclosing(stream):
             while True:
                 # Reset before yield so closing from another context cannot raise ValueError.
@@ -327,6 +331,7 @@ class ByteStreamer:
         max_flood_wait: float | None,
         deadline: Deadline | None,
         policy: _StreamFloodPolicy,
+        expected_unique_id: str | None,
     ) -> AsyncGenerator[bytes]:
         chunk_offset = offset // CHUNK_SIZE
         chunk_limit = 0
@@ -344,7 +349,10 @@ class ByteStreamer:
             target = media_ref
             raw_id = getattr(target, "id", None)
         refresh_id = raw_id if isinstance(raw_id, int) and not isinstance(raw_id, bool) else None
-        expected_unique_id = get_uniqid(target)
+        unique_id = get_uniqid(target)
+        if expected_unique_id is not None and unique_id != expected_unique_id:
+            self._evict_message(refresh_id)
+            raise FileNotFound(f"Media changed for message {raw_id}")
 
         last_error: Exception | None = None
         file_ref_retries = 0
@@ -358,6 +366,9 @@ class ByteStreamer:
                     async for chunk in stream:
                         policy.started_stream = True
                         yielded_chunks += 1
+                        # Limits apply per stall, not per download: long streams outlive many.
+                        budget.reset()
+                        file_ref_retries = 0
                         yield chunk
                 return
             except FLOOD_WAIT_ERRORS as e:
@@ -383,7 +394,7 @@ class ByteStreamer:
                     refreshed = await self.get_message(
                         refresh_id, budget, max_flood_wait=max_flood_wait,
                         deadline=None if policy.started_stream else deadline)
-                    if get_uniqid(refreshed) != expected_unique_id:
+                    if get_uniqid(refreshed) != unique_id:
                         self._evict_message(refresh_id)
                         raise FileNotFound(
                             f"Media changed during stream for message {refresh_id}"

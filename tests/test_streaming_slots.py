@@ -1702,3 +1702,128 @@ async def test_repeat_ranges_for_one_file_stay_on_one_client(server, monkeypatch
                 assert response.status == 206
         assert [len(per_client[cid].get_message_calls) for cid in range(3)] == [2, 0, 0]
     await wait_for_release()
+
+
+class PatternStreamer:
+    """Serves position-dependent bytes and fails in a chosen way after `good_chunks`."""
+
+    def __init__(self, data, chunk_size, good_chunks=None, failure=None):
+        self.data = data
+        self.chunk_size = chunk_size
+        self.good_chunks = good_chunks
+        self.failure = failure
+        self.calls = []
+        self.closed = 0
+
+    async def stream_file(self, media_ref, offset=0, limit=0, budget=None, max_flood_wait=None,
+                          deadline=None, expected_unique_id=None):
+        self.calls.append((media_ref, offset, limit, expected_unique_id))
+        try:
+            position = offset // self.chunk_size * self.chunk_size
+            sent = 0
+            while position < offset + limit:
+                if self.good_chunks is not None and sent == self.good_chunks:
+                    if self.failure == "stall":
+                        await asyncio.Event().wait()
+                    if self.failure == "short":
+                        return
+                    assert isinstance(self.failure, BaseException)
+                    raise self.failure
+                yield self.data[position:position + self.chunk_size]
+                position += self.chunk_size
+                sent += 1
+        finally:
+            self.closed += 1
+
+
+SWITCH_DATA = bytes(i * 31 % 251 for i in range(FILE_SIZE))
+
+
+@pytest.fixture
+def bots(server, monkeypatch):
+    base, _ = server
+    monkeypatch.setattr(sr, "CHUNK_SIZE", CHUNK)
+    monkeypatch.setattr(sr, "STALL_SWITCH_SECONDS", 0.2)
+
+    def install(*streamers):
+        monkeypatch.setattr(sr, "get_streamer", lambda client_id: streamers[client_id])
+        work_loads.clear()
+        work_loads.update(dict.fromkeys(range(len(streamers)), 0))
+        return f"{_origin(base)}/d/{'a' * 20}/video.mp4"
+
+    return install
+
+
+def _bot(*args, **kwargs):
+    return PatternStreamer(SWITCH_DATA, CHUNK, *args, **kwargs)
+
+
+@pytest.mark.parametrize("failure", [
+    "stall", "short", StreamThrottled(40), StreamRetryable(2, "expired"), ConnectionResetError("lost"),
+    FloodWait(value=40),
+], ids=["stall", "short", "throttled", "retryable", "connection", "flood"])
+@pytest.mark.parametrize("good_chunks", [0, 2])
+async def test_stream_continues_on_another_client(bots, good_chunks, failure):
+    """Regression: one bot losing its Telegram connections stalled or broke the download."""
+    broken, healthy = _bot(good_chunks, failure), _bot()
+    url = bots(broken, healthy)
+    async with aiohttp.ClientSession() as session:
+        async with session.get(url, headers={"Range": f"bytes=100-{FILE_SIZE - 50}"}) as response:
+            assert response.status == 206
+            assert await response.read() == SWITCH_DATA[100:FILE_SIZE - 49]
+        await wait_for_release()
+        resumed_at = good_chunks * CHUNK or 100
+        assert healthy.calls == [(1, resumed_at, FILE_SIZE - 49 - resumed_at, "abcdef123456")]
+        assert broken.closed == 1
+
+        async with session.get(url, headers={"Range": "bytes=0-9"}) as response:
+            assert await response.read() == SWITCH_DATA[:10]
+    assert len(broken.calls) == 1, "later requests for the file stay on the healthy client"
+    await wait_for_release()
+    assert work_loads == {0: 0, 1: 0}
+
+
+async def test_all_clients_failing_before_the_first_byte_returns_503(bots):
+    clients = [_bot(0, StreamThrottled(30 + i)) for i in range(3)]
+    url = bots(*clients)
+    async with aiohttp.ClientSession() as session:
+        async with session.get(url) as response:
+            assert response.status == 503
+            assert response.headers["Retry-After"] == "32"
+    assert [len(client.calls) for client in clients] == [1, 1, 1]
+    await wait_for_release()
+
+
+async def test_progress_makes_failed_clients_eligible_again(bots):
+    clients = [_bot(1, "short"), _bot(1, "short")]
+    url = bots(*clients)
+    async with aiohttp.ClientSession() as session:
+        async with session.get(url) as response:
+            assert await response.read() == SWITCH_DATA
+    assert [len(client.calls) for client in clients] == [2, 2]
+    await wait_for_release()
+
+
+async def test_switch_never_uses_a_full_client(bots):
+    broken, full = _bot(0, StreamThrottled(30)), _bot()
+    url = bots(broken, full)
+    work_loads[1] = sr.MAX_CONCURRENT_PER_CLIENT
+    async with aiohttp.ClientSession() as session:
+        async with session.get(url) as response:
+            assert response.status == 503
+    assert full.calls == []
+    assert work_loads == {0: 0, 1: sr.MAX_CONCURRENT_PER_CLIENT}
+
+
+async def test_single_client_keeps_the_full_idle_timeout(bots, monkeypatch):
+    class SlowStreamer(PatternStreamer):
+        async def stream_file(self, *args, **kwargs):
+            async for chunk in super().stream_file(*args, **kwargs):
+                await asyncio.sleep(0.3)
+                yield chunk
+
+    url = bots(SlowStreamer(SWITCH_DATA, CHUNK))
+    async with aiohttp.ClientSession() as session:
+        async with session.get(url) as response:
+            assert await response.read() == SWITCH_DATA
+    await wait_for_release()

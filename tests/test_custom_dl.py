@@ -302,7 +302,7 @@ async def test_wzgram_internal_flood_waits_share_the_stream_budget(sleeps):
             pass
 
     assert caught.value.retry_after == 2
-    assert budget.retries == 1
+    assert budget.retries == 0, "wzgram retries these itself"
     assert budget.total_wait == 3
     assert sleeps == [3], "the second hidden wait must be rejected before its sleep"
 
@@ -328,7 +328,7 @@ async def test_session_logger_filter_charges_get_file_waits_and_ignores_others(s
             pass
 
     assert caught.value.retry_after == flood_wait.UNKNOWN_WAIT
-    assert budget.retries == 1
+    assert budget.retries == 0
     assert budget.total_wait == 2
 
 
@@ -405,14 +405,14 @@ async def test_a_refresh_cannot_multiply_the_flood_budget(sleeps):
         floods_after=[0, 0],
         error_factory=lambda: FloodWait(value=150),
         fetch_errors=[None, FloodWait(value=150)],
-        stream_errors=[(1, FileReferenceExpired())],
+        stream_errors=[(0, FileReferenceExpired())],
     )
 
     with pytest.raises(StreamThrottled):
         async for _ in streamer_for(client).stream_file(42):
             pass
 
-    assert len(client.get_message_calls) == 2, "the refresh fetch is the third flood"
+    assert len(client.get_message_calls) == 3, "the initial fetch plus a flooded refresh"
     assert sleeps == [150, 150]
     assert sum(sleeps) <= 300, f"one stream_file may sleep at most its budget, slept {sum(sleeps)}"
 
@@ -441,9 +441,9 @@ async def test_caller_resolved_message_shares_budget_and_refreshes_by_id(sleeps)
     client = FloodingClient(
         6,
         fetch_errors=[FloodWait(value=200)],
-        floods_after=[2],
+        floods_after=[0],
         error_factory=lambda: FloodWait(value=150),
-        stream_errors=[(2, FileReferenceExpired())],
+        stream_errors=[(0, FileReferenceExpired())],
     )
     streamer = streamer_for(client)
     target = await streamer.get_message(42, budget)
@@ -912,7 +912,7 @@ async def test_stream_file_close_from_different_context_does_not_raise():
             budget,
             max_flood_wait,
             deadline,
-            policy,
+            policy, expected_unique_id,
         ):
             assert custom_dl._active_stream_flood_policy.get() is policy
             yield b"chunk-1"
@@ -925,3 +925,58 @@ async def test_stream_file_close_from_different_context_does_not_raise():
 
     other_ctx = contextvars.copy_context()
     await asyncio.create_task(gen.aclose(), context=other_ctx)
+
+
+@pytest.mark.parametrize("before_first_chunk", [True, False])
+async def test_parallel_short_waits_do_not_abort_a_stream(sleeps, before_first_chunk):
+    """Regression: a fourth 1s wait, reported by wzgram's parallel workers, killed the download."""
+    logger = logging.getLogger("pyrogram.client")
+
+    class BusyClient(FloodingClient):
+        async def stream_media(self, target, offset=0, limit=0):
+            if not before_first_chunk:
+                yield b"first"
+            for _ in range(15):
+                logger.warning(
+                    '[%s] Waiting for %s seconds before continuing (required by "upload.GetFile")', "bot", 1)
+            yield b"last"
+
+    got = [chunk async for chunk in streamer_for(BusyClient(1)).stream_file(media(), max_flood_wait=60)]
+
+    assert got[-1] == b"last"
+
+
+async def test_an_internal_wait_over_the_cap_still_aborts_a_started_stream(sleeps):
+    logger = logging.getLogger("pyrogram.client")
+
+    class ThrottledClient(FloodingClient):
+        async def stream_media(self, target, offset=0, limit=0):
+            yield b"first"
+            logger.warning('Waiting for 61 seconds before continuing (required by "upload.GetFile")')
+            yield b"never"
+
+    with pytest.raises(StreamThrottled) as caught:
+        async for _ in streamer_for(ThrottledClient(1)).stream_file(media(), max_flood_wait=60):
+            pass
+    assert caught.value.retry_after == 61
+
+
+async def test_flood_and_reference_limits_reset_on_progress(sleeps):
+    """Regression: a long download died after 3 floods or 2 reference refreshes in total."""
+    floods = FloodingClient(8, floods_after=[1] * 6)
+    got = [chunk async for chunk in streamer_for(floods).stream_file(media())]
+    assert got == [f"chunk-{i}" for i in range(8)]
+    assert len(sleeps) == 6
+
+    expiring = FloodingClient(8, stream_errors=[(1, FileReferenceExpired()) for _ in range(6)])
+    got = [chunk async for chunk in streamer_for(expiring).stream_file(42)]
+    assert got == [f"chunk-{i}" for i in range(8)]
+
+
+async def test_expected_unique_id_rejects_another_file(sleeps):
+    streamer = streamer_for(FloodingClient(2))
+    with pytest.raises(FileNotFound):
+        async for _ in streamer.stream_file(42, expected_unique_id="another-file"):
+            pass
+    assert streamer.client.calls == []
+    assert 42 not in streamer._message_cache

@@ -224,11 +224,12 @@ def _tracked_stream_file(
     budget: Any = None,
     max_flood_wait: Any = None,
     deadline: Any = None,
+    expected_unique_id: str | None = None,
 ) -> _TrackedStream:
     active = _active_instrumentation()
     return _TrackedStream(active.stream_file(
         self, media_ref, offset=offset, limit=limit, budget=budget,
-        max_flood_wait=max_flood_wait, deadline=deadline,
+        max_flood_wait=max_flood_wait, deadline=deadline, expected_unique_id=expected_unique_id,
     ))
 
 
@@ -347,6 +348,17 @@ def _load_runtime() -> SimpleNamespace:
         close_shortener=close_shortener,
         Var=Var,
     )
+
+
+def persist_secondary_sessions(clients: Any, session_dir: str) -> None:
+    """Keep secondary bots, normally in-memory, on disk so later runs skip their logins."""
+    create = clients.Client
+
+    def create_persistent(**kwargs: Any) -> Any:
+        kwargs.update(in_memory=False, workdir=session_dir, name=f"client-{kwargs['name']}")
+        return create(**kwargs)
+
+    clients.Client = create_persistent
 
 
 def _new_loop() -> asyncio.AbstractEventLoop:
@@ -1064,6 +1076,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--warmup", action="store_true", default=False,
                         help="run one throwaway round before measuring")
     parser.add_argument("--warmup-clients", type=int, default=8)
+    parser.add_argument("--session-dir", default=None,
+                        help="keep bot sessions here so later runs do not log in again")
     parser.add_argument("--json", action="store_true", help="emit JSON instead of Markdown")
     parser.add_argument("--player", action="store_true",
                         help="replay movi-player's range pattern; streams count viewers")
@@ -1121,12 +1135,16 @@ def main(argv: list[str] | None = None) -> int:
     saved_env = os.environ.copy()
     state = Path(tempfile.mkdtemp(prefix="thunder_capacity_"))
     os.environ["LOG_DIR"] = str(state / "logs")
-    os.environ["SESSION_DIR"] = str(state / "sessions")
+    session_dir = str(Path(args.session_dir).resolve() if args.session_dir else state / "sessions")
+    os.environ["SESSION_DIR"] = session_dir
     loop: asyncio.AbstractEventLoop | None = None
     try:
         loop = _new_loop()
         asyncio.set_event_loop(loop)
         rt = _load_runtime()
+        if args.session_dir:
+            Path(session_dir).chmod(0o700)
+            persist_secondary_sessions(sys.modules["Thunder.bot.clients"], session_dir)
         return loop.run_until_complete(amain(rt, args))
     except Exception as exc:
         print(f"benchmark failed: {type(exc).__name__}: {safe_text(str(exc))}", file=sys.stderr)

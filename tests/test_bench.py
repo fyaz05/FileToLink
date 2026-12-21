@@ -752,3 +752,12 @@ async def test_session_invoke_counts_wrapped_get_messages(monkeypatch):
     assert await capacity._tracked_session_invoke(None, GetMessages()) == "ok"
     assert await capacity._tracked_session_invoke(None, Wrapper(object())) == "ok"
     assert capacity.METRICS.get_messages == 2
+
+
+def test_persist_secondary_sessions_stores_each_bot_on_disk():
+    created = []
+    clients = SimpleNamespace(Client=lambda **kwargs: created.append(kwargs))
+    capacity.persist_secondary_sessions(clients, "/sessions")
+    clients.Client(name="1", bot_token="t", in_memory=True)
+    assert created == [
+        {"name": "client-1", "bot_token": "t", "in_memory": False, "workdir": "/sessions"}]
