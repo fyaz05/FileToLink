@@ -1670,3 +1670,35 @@ async def test_control_and_preview_routes_ignore_overload(server, monkeypatch):
                     await response.read()
     finally:
         work_loads[0] = 0
+
+
+async def test_repeat_ranges_for_one_file_stay_on_one_client(server, monkeypatch):
+    base, holder = server
+    root = _origin(base)
+    canonical = f"{root}/f/{'a' * 20}/video.mp4"
+    per_client = {cid: FakeStreamer() for cid in range(3)}
+    monkeypatch.setattr(sr, "get_streamer", lambda client_id: per_client[client_id])
+    work_loads.clear()
+    work_loads.update({0: 0, 1: 0, 2: 0})
+
+    async with aiohttp.ClientSession() as session:
+        for start in (0, CHUNK, 2 * CHUNK):
+            headers = {"Range": f"bytes={start}-{start + CHUNK - 1}"}
+            async with session.get(canonical, headers=headers) as response:
+                await response.read()
+                assert response.status == 206
+        assert [len(per_client[cid].stream_calls) for cid in range(3)] == [3, 0, 0]
+
+        holder["canonical_record"] = {**holder["canonical_record"], "canonical_message_id": 2}
+        async with session.get(canonical, headers={"Range": "bytes=0-99"}) as response:
+            await response.read()
+            assert response.status == 206
+        assert [len(per_client[cid].stream_calls) for cid in range(3)] == [3, 1, 0]
+
+        # The fallback token names BIN message 1, the first canonical file's message.
+        for _ in range(2):
+            async with session.get(base, headers={"Range": "bytes=0-99"}) as response:
+                await response.read()
+                assert response.status == 206
+        assert [len(per_client[cid].get_message_calls) for cid in range(3)] == [2, 0, 0]
+    await wait_for_release()

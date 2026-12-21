@@ -8,6 +8,7 @@ import math
 import os
 import re
 import secrets
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Literal, NamedTuple, NoReturn
@@ -73,9 +74,15 @@ CORS_HEADERS = {
     "Access-Control-Expose-Headers": MEDIA_EXPOSE_HEADERS,
 }
 
+# Repeat requests for one file stay on the client that has its message and media
+# sessions warm, unless that client is this many streams above the least loaded.
+AFFINITY_LOAD_SLACK = 1
+MAX_AFFINITY_ENTRIES = 4096
+
 streamers = {}
 _client_last_used: dict[int, int] = {}
 _selection_sequence = 0
+_file_affinity: OrderedDict[int, int] = OrderedDict()
 
 HEADERS_SENT_KEY = web.RequestKey("thunder_media_headers_sent", bool)
 
@@ -83,13 +90,16 @@ HEADERS_SENT_KEY = web.RequestKey("thunder_media_headers_sent", bool)
 def reset_selection_state() -> None:
     global _selection_sequence
     _client_last_used.clear()
+    _file_affinity.clear()
     _selection_sequence = 0
 
 
 def forget_client(client_id: int) -> None:
-    """Drop cached streamer and tie-break state for a removed client."""
+    """Drop cached streamer, tie-break, and affinity state for a removed client."""
     streamers.pop(client_id, None)
     _client_last_used.pop(client_id, None)
+    for key in [key for key, cid in _file_affinity.items() if cid == client_id]:
+        del _file_affinity[key]
 
 
 def get_streamer(client_id: int) -> ByteStreamer:
@@ -222,15 +232,40 @@ def _raise_if_overloaded() -> None:
     _raise_for_work_loads(*_inspect_work_loads())
 
 
-def select_optimal_client() -> tuple[int, ByteStreamer]:
+def _affine_client(affinity_key: int | None, min_load: int) -> int | None:
+    if affinity_key is None:
+        return None
+    cid = _file_affinity.get(affinity_key)
+    if cid is None:
+        return None
+    load = work_loads.get(cid)
+    if load is None or load >= MAX_CONCURRENT_PER_CLIENT or load > min_load + AFFINITY_LOAD_SLACK:
+        return None
+    return cid
+
+
+def _remember_affinity(affinity_key: int, cid: int) -> None:
+    _file_affinity[affinity_key] = cid
+    _file_affinity.move_to_end(affinity_key)
+    while len(_file_affinity) > MAX_AFFINITY_ENTRIES:
+        _file_affinity.popitem(last=False)
+
+
+def select_optimal_client(affinity_key: int | None = None) -> tuple[int, ByteStreamer]:
+    """Pick the least-loaded client; `affinity_key` (a BIN message ID) prefers its last client."""
     total, min_load, max_load, best_cid = _inspect_work_loads()
     _raise_for_work_loads(total, min_load, max_load, best_cid)
     assert best_cid is not None
+    chosen = _affine_client(affinity_key, min_load)
+    if chosen is None:
+        chosen = best_cid
     global _selection_sequence
-    streamer = get_streamer(best_cid)
+    streamer = get_streamer(chosen)
     _selection_sequence += 1
-    _client_last_used[best_cid] = _selection_sequence
-    return best_cid, streamer
+    _client_last_used[chosen] = _selection_sequence
+    if affinity_key is not None:
+        _remember_affinity(affinity_key, chosen)
+    return chosen, streamer
 
 
 def get_content_disposition(query: Mapping[str, str]) -> str:
@@ -1019,7 +1054,7 @@ async def _deliver_canonical_media(
             forced_disposition=forced_disposition,
         )
 
-    return await _deliver_media(request, "canonical", serve)
+    return await _deliver_media(request, "canonical", serve, affinity_key=media_ref)
 
 
 async def _deliver_fallback_media(
@@ -1059,7 +1094,7 @@ async def _deliver_fallback_media(
             forced_disposition=forced_disposition,
         )
 
-    return await _deliver_media(request, "fallback", serve)
+    return await _deliver_media(request, "fallback", serve, affinity_key=message_id)
 
 
 async def _deliver_token_media(
@@ -1113,13 +1148,15 @@ async def _deliver_media(
     request: web.Request,
     label: str,
     serve: Callable[[ByteStreamer, Deadline], Awaitable[web.StreamResponse]],
+    *,
+    affinity_key: int | None = None,
 ) -> web.StreamResponse:
     client_id: int | None = None
     initial_streamer = None
     admitted = False
     deadline = Deadline(Var.OPERATION_SETUP_DEADLINE)
     try:
-        client_id, streamer = select_optimal_client()
+        client_id, streamer = select_optimal_client(affinity_key)
         initial_streamer = streamers.get(client_id)
         work_loads[client_id] += 1
         admitted = True

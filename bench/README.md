@@ -33,6 +33,16 @@ Python 3.15.2, wzgram 3.1.7, aiohttp 3.14.5, message 83833 (104,281,184 bytes), 
 
 With 16 admitted streams: read-ahead peaks at 49 (<64), setup at 16, GetFile RPCs at 64, no timeouts, all slots released, no FloodWait. `RA waiters peak` shows 1 because the sample-point check runs before acquiring an uncontested lock under `asyncio.Semaphore` race windows; actual throughput stayed unblocked. TTFB p95 at 16 streams is 3.52-12.39 s (single-run network variance).
 
+### Player pattern
+
+`--player` replays movi-player 0.4.1's request pattern per viewer: `HEAD`, a 4 MiB range, then 8 MiB ranges with the next one requested halfway through the current one (two in flight at most), and `--seeks` restarts at evenly spaced offsets. In `--pairs`, the second number counts viewers. Each run drops message caches and idle media sessions first, so it measures a cold start; `--affinity both` (default) runs affinity off, then on.
+
+```bash
+python bench/capacity.py --message-id <id> --player --player-mib 32 --seeks 3 --pairs "4:1,8:1,8:4"
+```
+
+It reports start, seek, and continuation TTFB, `GetMessages` RPCs, and the number of clients used.
+
 ## Secondary startup simulation
 
 `startup.py` simulates unbounded all-at-once startup vs bounded connect pipelines (`limit` concurrent starts; verify/publish begin per client). Latencies: connect 0.20 ±0.03 s, membership 0.12 ±0.02 s, history 0.11 ±0.02 s, 200 trials, seed 20261216. `--verify serial|overlap|both` (default `both`): `serial` = member + history, `overlap` = max(member, history).

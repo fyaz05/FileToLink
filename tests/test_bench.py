@@ -632,3 +632,88 @@ async def test_amain_prints_results_before_returning_nonzero_on_unreleased_slots
     assert rc == 1
     assert len(calls) == 1
     assert '"work": 1' in out
+
+
+def test_plan_player_ranges_follows_movi_sizes():
+    mib = 1024 * 1024
+    assert capacity.plan_player_ranges(100 * mib, 0, 20 * mib, capacity.PLAYER_FIRST_RANGE) == [
+        (0, 4 * mib - 1), (4 * mib, 12 * mib - 1), (12 * mib, 20 * mib - 1)]
+    assert capacity.plan_player_ranges(10 * mib, 6 * mib, 20 * mib, capacity.PLAYER_RANGE) == [
+        (6 * mib, 10 * mib - 1)]
+    assert capacity.plan_player_ranges(10 * mib, 10 * mib, mib, capacity.PLAYER_RANGE) == []
+
+
+def test_seek_offsets_are_aligned_distinct_and_inside_the_file():
+    assert capacity.seek_offsets(100, 3, 10) == [20, 50, 70]
+    assert capacity.seek_offsets(5, 3, 10) == []
+    assert capacity.seek_offsets(100, 0, 10) == []
+
+
+@pytest.mark.parametrize("argv", [["--player-mib", "0"], ["--seeks", "-1"], ["--affinity", "x"]])
+def test_capacity_parse_args_rejects_invalid_player_values(argv):
+    with pytest.raises(SystemExit) as exc_info:
+        capacity.parse_args(["--message-id", "1", *argv])
+    assert exc_info.value.code == 2
+
+
+async def test_player_viewer_keeps_two_ranges_in_flight_and_labels_requests():
+    from aiohttp import web
+
+    size = 40 * 1024 * 1024
+    seen: list[tuple[str, str]] = []
+    active = 0
+    peak = 0
+
+    async def media(request):
+        nonlocal active, peak
+        if request.method == "HEAD":
+            seen.append(("HEAD", ""))
+            return web.Response(headers={"Content-Length": str(size)})
+        byte_range = request.headers["Range"]
+        seen.append(("GET", byte_range))
+        start, end = (int(v) for v in byte_range.removeprefix("bytes=").split("-"))
+        active += 1
+        peak = max(peak, active)
+        try:
+            response = web.StreamResponse(status=206)
+            response.content_length = end - start + 1
+            await response.prepare(request)
+            block = b"x" * (256 * 1024)
+            remaining = end - start + 1
+            while remaining:
+                piece = block[:min(len(block), remaining)]
+                await response.write(piece)
+                remaining -= len(piece)
+                await capacity.asyncio.sleep(0)
+            return response
+        finally:
+            active -= 1
+
+    app = web.Application()
+    app.router.add_route("*", "/media", media)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    barrier = capacity.asyncio.Event()
+    barrier.set()
+    mib = 1024 * 1024
+    try:
+        import aiohttp
+
+        async with aiohttp.ClientSession() as session:
+            results = await capacity.player_viewer(
+                session, f"http://127.0.0.1:{site.port}/media", size, 20 * mib, [32 * mib], barrier)
+    finally:
+        await runner.cleanup()
+
+    assert [kind for kind, _ in results] == ["head", "start", "cont", "cont", "seek"]
+    assert all(outcome[0] in (200, 206) and outcome[4] is None for _, outcome in results)
+    assert seen == [
+        ("HEAD", ""),
+        ("GET", f"bytes=0-{4 * mib - 1}"),
+        ("GET", f"bytes={4 * mib}-{12 * mib - 1}"),
+        ("GET", f"bytes={12 * mib}-{20 * mib - 1}"),
+        ("GET", f"bytes={32 * mib}-{40 * mib - 1}"),
+    ]
+    assert peak <= 2
