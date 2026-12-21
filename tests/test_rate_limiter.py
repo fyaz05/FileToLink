@@ -921,3 +921,36 @@ async def test_eligible_priority_request_still_runs_before_regular(limiter, monk
             pass
 
     assert order == ["priority", "regular"]
+
+
+async def test_untrackable_head_does_not_block_tracked_users_behind_it(limiter, monkeypatch):
+    async def no_auth(query):
+        return None
+
+    monkeypatch.setattr("Thunder.utils.rate_limiter.db.authorized_users_col.find_one", no_auth)
+    limiter.max_tracked_keys = 1
+    assert await limiter.check_limits(OTHER_NON_OWNER_ID, record=True)
+    ran = []
+    done = asyncio.Event()
+
+    async def untrackable():
+        ran.append("untrackable")
+
+    async def tracked():
+        ran.append("tracked")
+        done.set()
+
+    await limiter.add_to_queue(untrackable, NON_OWNER_ID)
+    await limiter.add_to_queue(tracked, OTHER_NON_OWNER_ID)
+    task = asyncio.create_task(limiter.request_executor())
+    try:
+        await asyncio.wait_for(done.wait(), timeout=1.0)
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    assert ran == ["tracked"]
+    assert [r["user_id"] for r in limiter.request_queue] == [NON_OWNER_ID]

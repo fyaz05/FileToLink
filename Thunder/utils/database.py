@@ -4,7 +4,6 @@ import asyncio
 import datetime
 import secrets
 import time
-from collections import OrderedDict
 from collections.abc import Callable
 from functools import partial
 from typing import Any
@@ -21,6 +20,7 @@ from Thunder.utils.timeouts import (
     DB_OPERATION_TIMEOUT_SECONDS,
     db_timeout,
 )
+from Thunder.utils.ttl_cache import MISSING, TTLCache
 from Thunder.vars import Var
 
 PREFLIGHT_COLLECTION = "_preflight"
@@ -104,7 +104,8 @@ class Database:
         self.preflight_col: AsyncCollection = _acknowledged_write(
             self.db[PREFLIGHT_COLLECTION]
         )
-        self._ban_cache: OrderedDict[int, tuple[float, dict[str, Any] | None]] = OrderedDict()
+        self._ban_cache: TTLCache[int, dict[str, Any] | None] = TTLCache(
+            BAN_CACHE_TTL_SECONDS, BAN_CACHE_MAX_ITEMS)
         self._ban_generation = 0
 
     def invalidate_ban_cache(self, user_id: int | None = None) -> None:
@@ -112,7 +113,7 @@ class Database:
         if user_id is None:
             self._ban_cache.clear()
         else:
-            self._ban_cache.pop(user_id, None)
+            self._ban_cache.pop(user_id)
 
     async def _deduplicate_users(self) -> None:
         pipeline = [
@@ -360,18 +361,13 @@ class Database:
 
     async def is_user_banned(self, user_id: int) -> dict[str, Any] | None:
         # Errors propagate and are not cached: a failed lookup must never read as "not banned".
-        now = time.monotonic()
-        cached = self._ban_cache.get(user_id)
-        if cached is not None and now < cached[0]:
-            self._ban_cache.move_to_end(user_id)
-            return cached[1]
+        cached = self._ban_cache.get(user_id, MISSING)
+        if cached is not MISSING:
+            return cached
         generation = self._ban_generation
         record = await self.banned_users_col.find_one({"user_id": user_id})
         if generation == self._ban_generation:
-            self._ban_cache[user_id] = (now + BAN_CACHE_TTL_SECONDS, record)
-            self._ban_cache.move_to_end(user_id)
-            while len(self._ban_cache) > BAN_CACHE_MAX_ITEMS:
-                self._ban_cache.popitem(last=False)
+            self._ban_cache.set(user_id, record)
         return record
 
     async def add_banned_channel(

@@ -649,14 +649,16 @@ def test_seek_offsets_are_aligned_distinct_and_inside_the_file():
     assert capacity.seek_offsets(100, 0, 10) == []
 
 
-@pytest.mark.parametrize("argv", [["--player-mib", "0"], ["--seeks", "-1"], ["--affinity", "x"]])
+@pytest.mark.parametrize("argv", [
+    ["--player-mib", "0"], ["--seeks", "-1"], ["--affinity", "x"], ["--affinity", "on"],
+])
 def test_capacity_parse_args_rejects_invalid_player_values(argv):
     with pytest.raises(SystemExit) as exc_info:
         capacity.parse_args(["--message-id", "1", *argv])
     assert exc_info.value.code == 2
 
 
-async def test_player_viewer_keeps_two_ranges_in_flight_and_labels_requests():
+async def test_player_viewer_follows_movi_ranges_and_caps_in_flight_at_two():
     from aiohttp import web
 
     size = 40 * 1024 * 1024
@@ -717,3 +719,8 @@ async def test_player_viewer_keeps_two_ranges_in_flight_and_labels_requests():
         ("GET", f"bytes={32 * mib}-{40 * mib - 1}"),
     ]
     assert peak <= 2
+
+
+def test_capacity_player_defaults_to_both_affinity_variants():
+    assert capacity.parse_args(["--message-id", "1", "--player"]).affinity == "both"
+    assert capacity.parse_args(["--message-id", "1"]).affinity is None

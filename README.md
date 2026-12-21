@@ -284,6 +284,12 @@ Canonical metadata is cached per process for 10 minutes without refresh (4096
 entries); reuse refreshes expiry. Run one bot process per database; another
 process can serve a replaced message ID until its entry expires or refreshes.
 
+Access checks are cached per process too. `/ban`, `/unban`, `/authorize` and
+`/deauthorize` apply at once in the process that runs them; another process sees
+a ban change within 60 seconds and an authorization change within 5 minutes. A
+confirmed `FORCE_CHANNEL_ID` membership is reused for 5 minutes, so a user who
+leaves keeps access that long; a refusal is always rechecked.
+
 ### URL Shortening
 
 Configure URL shortening for cleaner links:
@@ -296,6 +302,7 @@ URL_SHORTENER_SITE=shortener.example.com
 ```
 
 Cloudflare JavaScript challenges are not solved; such shorteners fall back to the original URL.
+Successful short links are reused for 24 hours per site, API key and URL; failures are retried.
 
 ### Rate Limiting System
 
@@ -315,7 +322,7 @@ Thunder uses a multi-tier rate limiting system:
 
 #### **Smart Queue Management**
 
-- **Automatic Re-queuing**: Rate-limited requests are re-queued.
+- **Automatic Re-queuing**: Rate-limited requests are re-queued; the next request within its limits runs first, so one over-limit user does not hold up the rest.
 - **Queue Size Limits**: Configurable max queue size.
 - **Flood Protection**: Guards against Telegram flood waits.
 

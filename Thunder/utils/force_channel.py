@@ -3,8 +3,6 @@
 Answers with a join button and a re-check callback when membership is missing.
 """
 
-import time
-from collections import OrderedDict
 
 from pyrogram import Client
 from pyrogram.enums import ChatMemberStatus
@@ -14,34 +12,13 @@ from pyrogram.types import Chat, InlineKeyboardButton, InlineKeyboardMarkup, Mes
 from Thunder.utils.flood_wait import DEFAULT_MAX_FLOOD_WAIT_SECONDS, FLOOD_WAIT_ERRORS, with_flood_retry
 from Thunder.utils.logger import logger
 from Thunder.utils.messages import MSG_COMMUNITY_CHANNEL
+from Thunder.utils.ttl_cache import TTLCache
 from Thunder.vars import Var
 
 _force_link = None
 _force_title = None
 # Confirmed memberships only; a refusal is always re-checked so a new join counts at once.
-MEMBER_CACHE_TTL_SECONDS = 300
-MEMBER_CACHE_MAX_ITEMS = 4096
-_member_cache: OrderedDict[tuple[int, int], float] = OrderedDict()
-
-
-def _cached_member(channel_id: int, user_id: int) -> bool:
-    key = (channel_id, user_id)
-    expires_at = _member_cache.get(key)
-    if expires_at is None:
-        return False
-    if time.monotonic() >= expires_at:
-        _member_cache.pop(key, None)
-        return False
-    _member_cache.move_to_end(key)
-    return True
-
-
-def _remember_member(channel_id: int, user_id: int) -> None:
-    key = (channel_id, user_id)
-    _member_cache[key] = time.monotonic() + MEMBER_CACHE_TTL_SECONDS
-    _member_cache.move_to_end(key)
-    while len(_member_cache) > MEMBER_CACHE_MAX_ITEMS:
-        _member_cache.popitem(last=False)
+_member_cache: TTLCache[tuple[int, int], bool] = TTLCache(300, 4096)
 
 async def get_force_info(bot: Client):
     global _force_link, _force_title
@@ -98,7 +75,7 @@ async def force_channel_check(client: Client, message: Message):
 
     channel_id = Var.FORCE_CHANNEL_ID
     user_id = message.from_user.id
-    if _cached_member(channel_id, user_id):
+    if _member_cache.get((channel_id, user_id), False):
         return True
     try:
         member = await with_flood_retry(
@@ -118,7 +95,7 @@ async def force_channel_check(client: Client, message: Message):
         ):
             await _reply_join_prompt(client, message)
             return False
-        _remember_member(channel_id, user_id)
+        _member_cache.set((channel_id, user_id), True)
         return True
     except UserNotParticipant:
         await _reply_join_prompt(client, message)

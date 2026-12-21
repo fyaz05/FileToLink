@@ -803,15 +803,10 @@ class TestShortLinkCache:
         assert await system.short_url(ORIGINAL) == "https://sh.example/b"
         assert len(calls) == 3
 
-    async def test_cache_is_bounded_and_expires(self, monkeypatch):
-        monkeypatch.setattr(shortener, "SHORT_LINK_CACHE_MAX_ITEMS", 1)
-        system, calls = self._counting_system(["https://sh.example/1", "https://sh.example/2",
-                                               "https://sh.example/3"])
-        assert await system.short_url("https://origin.example/1") == "https://sh.example/1"
-        assert await system.short_url("https://origin.example/2") == "https://sh.example/2"
-        assert await system.short_url("https://origin.example/1") == "https://sh.example/3"
-        assert len(calls) == 3
-        monkeypatch.setattr(shortener, "SHORT_LINK_CACHE_TTL_SECONDS", 0)
-        system._short_links.clear()
-        system._remember_short_link(("sh.example", "u"), "s")
-        assert system._cached_short_link(("sh.example", "u")) is None
+    async def test_new_api_key_does_not_reuse_old_links(self, monkeypatch):
+        system, calls = self._counting_system(["https://sh.example/old", "https://sh.example/new"])
+        monkeypatch.setattr(Var, "URL_SHORTENER_API_KEY", "old-account", raising=False)
+        assert await system.short_url(ORIGINAL) == "https://sh.example/old"
+        monkeypatch.setattr(Var, "URL_SHORTENER_API_KEY", "new-account", raising=False)
+        assert await system.short_url(ORIGINAL) == "https://sh.example/new"
+        assert len(calls) == 2

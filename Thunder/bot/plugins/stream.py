@@ -57,8 +57,7 @@ from Thunder.utils.messages import (
     MSG_PROCESSING_RESULT,
     MSG_PROCESSING_STATUS,
 )
-from Thunder.utils.rate_limiter import handle_rate_limited_request
-from Thunder.utils.tokens import allowed
+from Thunder.utils.rate_limiter import handle_rate_limited_request, rate_limiter
 from Thunder.vars import Var
 
 BATCH_SIZE = 10
@@ -93,8 +92,9 @@ async def _prefetch_access(message: Message) -> None:
     user = message.from_user
     if user is None or user.id == Var.OWNER_ID:
         return
-    # Failures are not cached, so each check below retries and reports its own error.
-    await asyncio.gather(db.is_user_banned(user.id), allowed(user.id), return_exceptions=True)
+    # Neither read logs or caches a failure, so each check below retries and reports its own error.
+    await asyncio.gather(
+        db.is_user_banned(user.id), rate_limiter.lookup_authorized(user.id), return_exceptions=True)
 
 
 async def validate_request_common(client: Client, message: Message) -> bool | None:

@@ -753,9 +753,7 @@ async def run_player_scenario(
     if not affinity:
         rt.sr.MAX_AFFINITY_ENTRIES = 0
 
-    process = rt.psutil.Process()
-    baseline_mb = process.memory_info().rss / (1024 * 1024)
-    METRICS.reset_run(baseline_mb)
+    METRICS.reset_run(0.0)
     barrier = asyncio.Event()
     connector = rt.aiohttp.TCPConnector(limit=0)
     timeout = rt.aiohttp.ClientTimeout(total=120, sock_read=30)
@@ -1004,8 +1002,9 @@ async def amain(rt: SimpleNamespace, args: argparse.Namespace) -> int:
                   file=sys.stderr)
 
         exit_code = 0
-        variants = {"on": (True,), "off": (False,), "both": (False, True)}[args.affinity]
+        variants: tuple[bool, ...] = ()
         if args.player:
+            variants = {"on": (True,), "off": (False,), "both": (False, True)}[args.affinity]
             metadata["player_mib"] = args.player_mib
             metadata["seeks"] = args.seeks
         for client_count, streams in pairs:
@@ -1069,8 +1068,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--player-mib", type=int, default=32,
                         help="MiB each viewer reads at the start and after each seek")
     parser.add_argument("--seeks", type=int, default=3, help="seeks per viewer")
-    parser.add_argument("--affinity", choices=("on", "off", "both"), default="both",
-                        help="client affinity in --player runs")
+    parser.add_argument("--affinity", choices=("on", "off", "both"), default=None,
+                        help="client affinity in --player runs (default: both)")
     args = parser.parse_args(argv)
     if args.chunks < 1:
         parser.error("--chunks must be >= 1")
@@ -1078,6 +1077,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--player-mib must be >= 1")
     if args.seeks < 0:
         parser.error("--seeks must be >= 0")
+    if args.affinity is not None and not args.player:
+        parser.error("--affinity requires --player")
+    if args.player and args.affinity is None:
+        args.affinity = "both"
     if args.warmup_clients < 1:
         parser.error("--warmup-clients must be >= 1")
     if args.pairs:

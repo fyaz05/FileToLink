@@ -167,6 +167,17 @@ class RateLimiter:
             return 'authorized'
         return 'regular'
 
+    def _has_tracking_room(self, user_id: int, current_time: float) -> bool:
+        """Whether `user_id` is tracked or can be, after dropping users with no live requests."""
+        if (self.max_tracked_keys <= 0 or user_id in self.user_requests
+                or len(self.user_requests) < self.max_tracked_keys):
+            return True
+        cutoff = current_time - self.rate_limit_period_seconds
+        stale = [uid for uid, ts in self.user_requests.items() if not ts or ts[-1] <= cutoff]
+        for uid in stale:
+            self.user_requests.pop(uid, None)
+        return len(self.user_requests) < self.max_tracked_keys
+
     def _within_limits(self, user_id: int, current_time: float) -> bool:
         """Prune expired timestamps and test the windows without recording a request."""
         if self.global_rate_limit_enabled:
@@ -195,16 +206,8 @@ class RateLimiter:
 
         if record:
             if self.max_tracked_keys > 0:
-                if user_id not in self.user_requests and len(self.user_requests) >= self.max_tracked_keys:
-                    cutoff = current_time - self.rate_limit_period_seconds
-                    stale = [
-                        uid for uid, ts in self.user_requests.items()
-                        if not ts or ts[-1] <= cutoff
-                    ]
-                    for uid in stale:
-                        self.user_requests.pop(uid, None)
-                    if len(self.user_requests) >= self.max_tracked_keys:
-                        return False
+                if not self._has_tracking_room(user_id, current_time):
+                    return False
                 self.user_requests.setdefault(user_id, deque()).append(current_time)
                 self.user_requests.move_to_end(user_id)
             if self.global_rate_limit_enabled:
@@ -222,7 +225,8 @@ class RateLimiter:
         for queue, queue_type in ((self.priority_queue, "priority"), (self.request_queue, "regular")):
             for index, request_data in enumerate(queue):
                 user_id = request_data["user_id"]
-                if unlimited or self.is_owner(user_id) or self._within_limits(user_id, now):
+                if unlimited or self.is_owner(user_id) or (
+                        self._within_limits(user_id, now) and self._has_tracking_room(user_id, now)):
                     del queue[index]
                     return request_data, queue_type
         return None

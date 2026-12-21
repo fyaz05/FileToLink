@@ -8,6 +8,7 @@ from pyrogram.enums import ChatMemberStatus
 
 from Thunder.utils import force_channel
 from Thunder.utils.database import db
+from Thunder.utils.ttl_cache import MISSING
 from Thunder.vars import Var
 
 USER = 777
@@ -77,7 +78,7 @@ class TestBanCache:
         db.invalidate_ban_cache(USER)
         release.set()
         assert await lookup == {"user_id": USER}
-        assert USER not in db._ban_cache
+        assert db._ban_cache.get(USER, MISSING) is MISSING
 
 
 class TestForceChannelCache:
@@ -120,11 +121,9 @@ class TestForceChannelCache:
         assert len(channel) == 1
 
     async def test_cached_membership_expires(self, channel, monkeypatch):
+        monkeypatch.setattr(force_channel._member_cache, "ttl", 0)
         client, calls = self._client([ChatMemberStatus.MEMBER, ChatMemberStatus.LEFT])
         assert await force_channel.force_channel_check(client, self._message()) is True
-        monkeypatch.setattr(force_channel, "MEMBER_CACHE_TTL_SECONDS", 0)
-        force_channel._member_cache.clear()
-        force_channel._remember_member(-100123, USER)
         assert await force_channel.force_channel_check(client, self._message()) is False
         assert len(calls) == 2
 
@@ -157,3 +156,24 @@ async def test_validate_request_runs_ban_and_auth_reads_together(monkeypatch):
     result = await stream.validate_request_common(cast(Any, SimpleNamespace()), cast(Any, message))
     assert result is Var.SHORTEN_MEDIA_LINKS
     assert sorted(reads) == ["auth", "ban"]
+
+
+async def test_prefetch_does_not_duplicate_the_auth_outage_error(monkeypatch, caplog):
+    from Thunder.bot.plugins import stream
+
+    monkeypatch.setattr(Var, "TOKEN_ENABLED", False, raising=False)
+    monkeypatch.setattr(Var, "FORCE_CHANNEL_ID", None)
+
+    async def not_banned(query):
+        return None
+
+    async def down(*args, **kwargs):
+        raise RuntimeError("database down")
+
+    monkeypatch.setattr(db.banned_users_col, "find_one", not_banned)
+    monkeypatch.setattr(db.authorized_users_col, "find_one", down)
+    message = SimpleNamespace(from_user=SimpleNamespace(id=USER))
+    result = await stream.validate_request_common(cast(Any, SimpleNamespace()), cast(Any, message))
+    assert result is Var.SHORTEN_MEDIA_LINKS
+    auth_errors = [r for r in caplog.records if "Error in allowed" in r.getMessage()]
+    assert len(auth_errors) == 1
