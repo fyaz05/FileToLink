@@ -1,7 +1,7 @@
 """Renders the HTML player page from a stored file record."""
 
 import hashlib
-import urllib.parse
+import hmac
 from pathlib import Path
 
 import minijinja
@@ -9,10 +9,14 @@ from pyrogram.errors import FloodPremiumWait, FloodWait, MessageIdInvalid
 
 from Thunder.bot import StreamBot
 from Thunder.server.exceptions import InvalidHash
-from Thunder.utils.bot_utils import quote_media_name
+from Thunder.utils.bot_utils import (
+    build_fallback_tag,
+    build_fallback_token,
+    build_media_paths,
+)
 from Thunder.utils.file_properties import (
+    default_media_name,
     fetch_message,
-    get_fname,
     get_fsize,
     get_media,
     mime_from_media,
@@ -103,19 +107,20 @@ async def render_media_page(
     file_name: str,
     stream_url: str,
     *,
+    download_url: str | None = None,
     mime_type: str = "application/octet-stream",
     file_size: int = 0,
 ) -> str:
-    """Render one player page; stream_url must be encoded with ?disposition=inline."""
+    """Render one player page; pass download_url explicitly when stream_url has no query."""
     normalized = (mime_type or "application/octet-stream").strip().lower()
-    download_url = stream_url.split("?", 1)[0]
+    resolved_download = download_url if download_url is not None else stream_url.split("?", 1)[0]
     kind = classify_media(file_name, normalized)
 
     return template_env.render_template(
         "req.html",
         file_name=file_name,
         stream_url=stream_url,
-        download_url=download_url,
+        download_url=resolved_download,
         mime_type=normalized,
         size_formatted=humanbytes(file_size) if file_size else "Unknown",
         is_video=kind == "video",
@@ -128,7 +133,7 @@ async def render_media_page(
     )
 
 
-async def render_page(message_id: int, secure_hash: str) -> str:
+async def render_fallback_page(message_id: int, tag: str) -> str:
     try:
         deadline = Deadline(Var.OPERATION_SETUP_DEADLINE)
         message = await with_flood_retry(
@@ -143,17 +148,23 @@ async def render_page(message_id: int, secure_hash: str) -> str:
 
         media = get_media(message)
         file_unique_id = getattr(media, "file_unique_id", None) if media else None
-        file_name = get_fname(message)
+        if not file_unique_id or not hmac.compare_digest(
+            build_fallback_tag(message_id, file_unique_id), tag
+        ):
+            raise InvalidHash("Fallback token does not match file unique ID.")
 
-        if not file_unique_id or file_unique_id[:6] != secure_hash:
-            raise InvalidHash("File unique ID or secure hash mismatch during rendering.")
-
-        quoted_filename = quote_media_name(file_name)
-        src = urllib.parse.urljoin(Var.URL, f'{secure_hash}{message_id}/{quoted_filename}')
+        mime_type = mime_from_media(media)
+        file_name = default_media_name(
+            getattr(media, "file_name", None), mime_type, file_unique_id, message_id=message_id
+        )
+        token = build_fallback_token(message_id, file_unique_id)
+        download_path, stream_path, _ = build_media_paths(token, file_name)
+        base_url = Var.URL.rstrip("/")
         return await render_media_page(
             file_name,
-            f"{src}?disposition=inline",
-            mime_type=mime_from_media(media),
+            f"{base_url}{stream_path}",
+            download_url=f"{base_url}{download_path}",
+            mime_type=mime_type,
             file_size=get_fsize(message),
         )
     except (InvalidHash, FloodWait, FloodPremiumWait, TimeoutError, MessageIdInvalid):
@@ -161,7 +172,7 @@ async def render_page(message_id: int, secure_hash: str) -> str:
         raise
     except Exception as e:
         logger.error(
-            f"Error in render_page for message_id {message_id} and hash {secure_hash}: {e}",
+            f"Error in render_fallback_page for message_id {message_id}: {e}",
             exc_info=True
         )
         raise

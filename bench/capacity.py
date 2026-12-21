@@ -299,6 +299,7 @@ def _load_runtime() -> SimpleNamespace:
     from Thunder.bot.clients import cleanup_clients, close_client_storage, initialize_clients
     from Thunder.server import stream_routes as sr
     from Thunder.utils import logger as thunder_logger, preflight
+    from Thunder.utils.bot_utils import build_fallback_token, build_media_paths
     from Thunder.utils.canonical_files import drain_background_touch_tasks
     from Thunder.utils.custom_dl import CHUNK_SIZE, ByteStreamer
     from Thunder.utils.database import db
@@ -328,6 +329,8 @@ def _load_runtime() -> SimpleNamespace:
         close_client_storage=close_client_storage,
         initialize_clients=initialize_clients,
         sr=sr,
+        build_fallback_token=build_fallback_token,
+        build_media_paths=build_media_paths,
         preflight=preflight,
         drain_background_touch_tasks=drain_background_touch_tasks,
         CHUNK_SIZE=CHUNK_SIZE,
@@ -463,7 +466,7 @@ async def fetch_target(rt: SimpleNamespace, message_id: int) -> dict[str, Any]:
     if not unique_id:
         raise RuntimeError(f"Message {message_id} has no unique ID")
     return {
-        "secure_hash": str(unique_id)[:6],
+        "token": rt.build_fallback_token(message_id, str(unique_id)),
         "file_size": int(info.get("file_size") or 0),
     }
 
@@ -523,7 +526,8 @@ async def run_scenario(
     clamped_chunks = clamp_chunks(chunks, file_size, chunk_size)
     total_chunks = max(1, (file_size + chunk_size - 1) // chunk_size)
     max_start = max(0, total_chunks - clamped_chunks)
-    url = f"{base_url}/{target['secure_hash']}{message_id}/bench"
+    download_path, _, _ = rt.build_media_paths(target["token"], "bench")
+    url = f"{base_url}{download_path}"
 
     process = rt.psutil.Process()
     baseline_mb = process.memory_info().rss / (1024 * 1024)
@@ -729,7 +733,7 @@ async def amain(rt: SimpleNamespace, args: argparse.Namespace) -> int:
 
         target = await fetch_target(rt, args.message_id)
         metadata["file_size"] = target["file_size"]
-        if not target["secure_hash"] or target["file_size"] <= 0:
+        if not target["token"] or target["file_size"] <= 0:
             print("message has no streamable media", file=sys.stderr)
             return 1
         metadata["chunks_per_stream"] = clamp_chunks(

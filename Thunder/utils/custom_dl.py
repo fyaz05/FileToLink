@@ -31,6 +31,7 @@ from pyrogram.types import Message
 
 from Thunder.server.exceptions import FileNotFound, StreamRetryable, StreamThrottled
 from Thunder.utils.file_properties import (
+    default_media_name,
     extension_from_media_name,
     fetch_message,
     get_media,
@@ -411,14 +412,21 @@ class ByteStreamer:
             return {"message_id": message.id, "error": "No media"}
 
         media_type = type(media).__name__.lower()
-        file_name = getattr(media, 'file_name', None) or f"Thunder_{message.id}.{extension_from_media_name(media_type)}"
+        unique_id = getattr(media, 'file_unique_id', None)
         mime_type = optional_mime_from_media(media)
+        file_name = default_media_name(
+            getattr(media, 'file_name', None),
+            mime_type,
+            unique_id,
+            message_id=message.id,
+            fallback_ext=extension_from_media_name(media_type),
+        )
 
         return {
             "message_id": message.id,
             "file_size": getattr(media, 'file_size', 0) or 0,
             "file_name": file_name,
             "mime_type": mime_type,
-            "unique_id": getattr(media, 'file_unique_id', None),
+            "unique_id": unique_id,
             "media_type": media_type
         }

@@ -272,8 +272,11 @@ the file (see [Media Link Access](#media-link-access)).
 
 ### Media Link Access
 
-Media URLs (`/f/...`, `/watch/...`, and the legacy `/<hash><message-id>/...`
-form) have no authentication: possession of the URL is the only capability.
+Media URLs (`/d/<token>/<name>`, `/s/<token>/<name>`, `/w/<token>/<name>`, and
+the older `/f/<hash>/<name>` / `/watch/f/<hash>/<name>` compatibility links)
+have no authentication: possession of the URL is the only capability. Legacy
+`/<hash><message-id>/...` and `/watch/<hash><message-id>/...` links were
+removed and now return `404`.
 `TOKEN_ENABLED`, `/authorize` and the URL shortener apply to link generation
 inside the bot, not to media delivery. Download responses are long-lived
 (`Cache-Control: public, max-age=31536000`, one year) and readable from any
@@ -614,14 +617,13 @@ sudo systemctl reload nginx
 
 Your reverse proxy now streams files securely behind Cloudflare!
 
-> **Caching note:** media URLs share a path and differ only by the
-> `?disposition=inline|attachment` query, which changes `Content-Disposition`.
-> Only well-formed `video/*`, `audio/*`, and `image/*` types (excluding SVG and
-> other `+xml` types) honor `inline`; unsafe, unknown, and missing types stay
-> `attachment` even with `?disposition=inline`.
-> Any CDN or proxy cache in front of the bot must key on the full URL including
-> the query string (Cloudflare does by default). If yours ignores query strings,
-> disable caching for media paths or configure the cache key.
+> **Caching note:** new routes separate disposition by path (`/d/` for
+> `attachment`, `/s/` for `inline`, `/w/` for preview HTML), so proxies can
+> cache by path without query strings. Only well-formed `video/*`, `audio/*`,
+> and `image/*` types (excluding SVG and other `+xml` types) honor `inline`;
+> unsafe, unknown, and missing types stay `attachment`. Older `/f/...`
+> compatibility URLs still accept `?disposition=inline|attachment`, so if those
+> are cached behind a CDN or proxy, keep the query string in the cache key.
 
 </details>
 

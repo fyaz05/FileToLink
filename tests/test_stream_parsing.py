@@ -12,49 +12,112 @@ from Thunder.server.stream_routes import (
     build_content_disposition,
     get_content_disposition,
     normalize_mime_type,
-    parse_media_request,
+    parse_media_token,
     parse_range_header,
     resolve_media_disposition,
     select_optimal_client,
     validate_public_hash,
 )
+from Thunder.utils.bot_utils import build_fallback_token, build_media_paths, format_url_filename
 from Thunder.vars import Var
 
 
-class TestParseMediaRequest:
-    def test_hash_first(self):
-        message_id, secure_hash = parse_media_request("AbCdEf12345")
-        assert message_id == 12345
-        assert secure_hash == "AbCdEf"
+class TestParseMediaToken:
+    def test_accepts_canonical_20_hex(self):
+        token = "a" * 20
+        parsed = parse_media_token(token)
+        assert parsed.kind == "canonical"
+        assert parsed.value == token
 
-    def test_hash_first_with_filename(self):
-        message_id, secure_hash = parse_media_request("AbCdEf12345/video.mp4")
-        assert message_id == 12345
-        assert secure_hash == "AbCdEf"
+    def test_lowercases_canonical_hex(self):
+        parsed = parse_media_token("A" * 20)
+        assert parsed.kind == "canonical"
+        assert parsed.value == "a" * 20
 
-    def test_rejects_bare_id(self):
-        """The id?hash= form was removed; links always carry the hash in the path."""
+    def test_accepts_fallback_token(self):
+        token = build_fallback_token(4821, "unique-file-id")
+        parsed = parse_media_token(token)
+        assert parsed.kind == "fallback"
+        assert parsed.message_id == 4821
+        assert parsed.tag == token.split("-", 1)[1]
+
+    def test_accepts_max_int32_fallback_message_id(self):
+        parsed = parse_media_token("2147483647-deadbeef")
+        assert parsed.kind == "fallback"
+        assert parsed.message_id == 2_147_483_647
+        assert parsed.tag == "deadbeef"
+
+    @pytest.mark.parametrize(
+        "bad_token",
+        [
+            "12345",
+            "AbCdEf12345",
+            "0-deadbeef",
+            "2147483648-deadbeef",
+            "99999999999-deadbeef",
+            "4821-deadbee",
+            "4821-deadbeef1",
+            "4821-zzzzzzzz",
+            f"{'a' * 20}\n",
+            "4821-deadbeef\n",
+            f" {'a' * 20}",
+            "4821-dead beef",
+            f"{'9' * 5000}-deadbeef",
+        ],
+    )
+    def test_rejects_invalid_tokens(self, bad_token):
         with pytest.raises(InvalidHash):
-            parse_media_request("12345")
+            parse_media_token(bad_token)
 
-    def test_rejects_hash_with_no_message_id(self):
-        # A bare 6-character hash has no id to extract.
-        with pytest.raises(InvalidHash):
-            parse_media_request("AbCd12")
+    def test_build_media_paths_returns_matching_slugs(self):
+        download, stream, preview = build_media_paths("tok", "My Clip (HD).mp4")
+        assert download == "/d/tok/My-Clip-HD.mp4"
+        assert stream == "/s/tok/My-Clip-HD.mp4"
+        assert preview == "/w/tok/My-Clip-HD.mp4"
 
-    def test_rejects_illegal_hash_characters(self):
-        with pytest.raises(InvalidHash):
-            parse_media_request("ab.cd12345")
 
-    def test_unquotes_path(self):
-        message_id, secure_hash = parse_media_request("AbCdEf12345/my%20file.mp4")
-        assert message_id == 12345
-        assert secure_hash == "AbCdEf"
+class TestFormatUrlFilename:
+    def test_cleans_spaces_and_brackets_preserving_case_and_ext(self):
+        assert (
+            format_url_filename("Inception (2010) [1080p] Dual Audio.MKV")
+            == "Inception-2010-1080p-Dual-Audio.mkv"
+        )
 
-    def test_requires_slash_before_filename(self):
-        # Without the separator the id and filename are indistinguishable.
-        with pytest.raises(InvalidHash):
-            parse_media_request("AbCdEf12345name.mp4")
+    def test_preserves_compound_archive_extension(self):
+        assert format_url_filename("Python 3.15.0 (src).tar.gz") == "Python-3.15.0-src.tar.gz"
+
+    def test_collapses_dots_and_blocks_dot_segments(self):
+        assert format_url_filename("a..b.mp4") == "a.b.mp4"
+        assert format_url_filename("a-.-b.mp4") == "a.b.mp4"
+        assert format_url_filename("a-.-.b.mp4") == "a.b.mp4"
+        assert format_url_filename("movie/../../etc/passwd") == "movie.etc-passwd"
+        assert format_url_filename("a\u202ebcd.mp4") == "abcd.mp4"
+        assert format_url_filename("a\u200bbcd.mp4") == "abcd.mp4"
+        assert format_url_filename("a\u0301 (1).mp4") == "%C3%A1-1.mp4"
+        assert format_url_filename("file%20name.mp4") == "file-20name.mp4"
+        assert format_url_filename("Archive.TAR.GZ") == "Archive.tar.gz"
+        assert format_url_filename(".") == "file"
+        assert format_url_filename("..") == "file"
+        assert format_url_filename("().mp4") == "file.mp4"
+        assert format_url_filename("().tar.gz") == "file.tar.gz"
+
+    def test_preserves_unicode_and_bounds_encoded_length(self):
+        hindi = format_url_filename("फिल्म 2026 (HD).mp4")
+        assert hindi.endswith(".mp4")
+        assert "2026-HD.mp4" in hindi
+        assert "%" in hindi
+
+        long_name = format_url_filename("a" * 200 + ".mkv")
+        assert long_name.endswith(".mkv")
+        assert len(long_name) <= 180
+
+        long_unicode = format_url_filename("फ" * 80 + ".mp4")
+        assert long_unicode.endswith(".mp4")
+        assert len(long_unicode) <= 180
+
+    def test_fallback_token_binds_message_id(self):
+        assert build_fallback_token(10, "same") != build_fallback_token(11, "same")
+        assert build_fallback_token(10, "same") == build_fallback_token(10, "same")
 
 
 class TestValidatePublicHash:

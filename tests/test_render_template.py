@@ -38,6 +38,58 @@ def _config_blob(page: str) -> dict:
     return json.loads(match.group(1))
 
 
+async def test_video_page_embeds_explicit_download_url_without_query():
+    stream_url = "https://example.invalid/s/abc123/clip.mp4"
+    download_url = "https://example.invalid/d/abc123/clip.mp4"
+    page = await render_template.render_media_page(
+        "clip.mp4", stream_url, download_url=download_url, mime_type="video/mp4", file_size=1024
+    )
+
+    assert _config_blob(page)["src"] == stream_url
+    hrefs = [html.unescape(h) for h in re.findall(r'href="([^"]+)"', page)]
+    assert download_url in hrefs
+    assert stream_url not in hrefs
+
+
+async def test_render_fallback_page_embeds_d_and_s_and_checks_tag(monkeypatch):
+    from types import SimpleNamespace
+
+    from Thunder.server.exceptions import InvalidHash
+    from Thunder.utils.bot_utils import build_fallback_tag, build_fallback_token
+    from Thunder.vars import Var
+
+    monkeypatch.setattr(Var, "URL", "https://example.invalid/", raising=False)
+    monkeypatch.setattr(Var, "BIN_CHANNEL", -100123, raising=False)
+    media = SimpleNamespace(
+        file_unique_id="uniq-xyz",
+        file_name="My Clip (HD).mp4",
+        mime_type="video/mp4",
+        file_size=2048,
+    )
+    msg = SimpleNamespace(
+        id=77,
+        empty=False,
+        video=media,
+        audio=None, document=None, photo=None, sticker=None, animation=None, voice=None, video_note=None,
+    )
+
+    async def fake_fetch(_cli, _chat_id, _msg_id, deadline=None):
+        return msg
+
+    monkeypatch.setattr(render_template, "fetch_message", fake_fetch)
+
+    token = build_fallback_token(77, "uniq-xyz")
+    tag = build_fallback_tag(77, "uniq-xyz")
+    page = await render_template.render_fallback_page(77, tag)
+    assert _config_blob(page)["src"] == f"https://example.invalid/s/{token}/My-Clip-HD.mp4"
+    hrefs = [html.unescape(h) for h in re.findall(r'href="([^"]+)"', page)]
+    assert f"https://example.invalid/d/{token}/My-Clip-HD.mp4" in hrefs
+    assert "disposition=inline" not in page
+
+    with pytest.raises(InvalidHash):
+        await render_template.render_fallback_page(77, "00000000")
+
+
 async def test_video_page_embeds_stream_and_download_urls():
     page = await render_template.render_media_page(
         "clip.mp4", URL_WITH_AMPERSAND, mime_type="video/mp4", file_size=1024

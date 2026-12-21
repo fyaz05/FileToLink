@@ -605,7 +605,7 @@ async def test_amain_prints_results_before_returning_nonzero_on_unreleased_slots
         warnings = ()
 
     async def fake_fetch_target(_rt, _message_id):
-        return {"secure_hash": "a" * 20, "file_size": 1024}
+        return {"token": "1-abcdef12", "file_size": 1024}
 
     monkeypatch.setattr(capacity, "install_instrumentation", lambda _rt: SimpleNamespace())
     monkeypatch.setattr(capacity, "remove_instrumentation", lambda *_args: None)

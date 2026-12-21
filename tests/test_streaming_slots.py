@@ -6,6 +6,7 @@ the assertions cover the path a user actually takes rather than a mock of it.
 import asyncio
 import gzip
 from types import SimpleNamespace
+from urllib.parse import urlsplit
 
 import aiohttp
 import pytest
@@ -17,11 +18,18 @@ from pyrogram.errors import FloodWait
 from Thunder.bot import multi_clients, work_loads
 from Thunder.server import stream_routes as sr
 from Thunder.server.exceptions import FileNotFound, InvalidHash, StreamRetryable, StreamThrottled
+from Thunder.utils.bot_utils import build_fallback_token
 from Thunder.utils.flood_wait import FloodBudget
 from Thunder.vars import Var
 
 FILE_SIZE = 64 * 1024
 CHUNK = 16 * 1024
+FALLBACK_TOKEN = build_fallback_token(1, "abcdef123456")
+
+
+def _origin(url: str) -> str:
+    parts = urlsplit(url)
+    return f"{parts.scheme}://{parts.netloc}"
 
 
 class FakeStreamer:
@@ -94,7 +102,6 @@ class FakeStreamer:
 @pytest.fixture
 async def server(monkeypatch):
     """Localhost app serving the real routes with a controllable streamer."""
-    monkeypatch.setattr(sr, "parse_media_request", lambda path: (1, "abcdef"))
     monkeypatch.setattr(sr, "validate_public_hash", lambda h: "a" * 20)
     holder = {
         "streamer": FakeStreamer(),
@@ -129,7 +136,7 @@ async def server(monkeypatch):
     await site.start()
     port = site.port
 
-    yield f"http://127.0.0.1:{port}/1234567890abcdef", holder
+    yield f"http://127.0.0.1:{port}/d/{FALLBACK_TOKEN}/video.mp4", holder
 
     await runner.cleanup()
 
@@ -263,7 +270,7 @@ async def test_pre_payload_retryable_errors_return_503_with_retry_after(
 
 async def test_canonical_route_behaviours_and_errors(server):
     base, holder = server
-    root = base.rsplit("/", 1)[0]
+    root = _origin(base)
     canonical = f"{root}/f/{'a' * 20}/video.mp4"
 
     holder["streamer"] = FakeStreamer("throttled_fetch")
@@ -316,7 +323,7 @@ async def test_canonical_lookup_outage_returns_503(server, path, monkeypatch):
     monkeypatch.setattr(sr.logger, "error", lambda msg, *a, **kw: logged.append((msg, kw)))
     monkeypatch.setattr(sr.logger, "warning", lambda msg, *a, **kw: warnings.append(msg))
     holder["lookup_error"] = PyMongoError("mongodb://user:secret@host")
-    root = base.rsplit("/", 1)[0]
+    root = _origin(base)
     async with aiohttp.ClientSession() as session:
         async with session.get(f"{root}{path.format(hash='a' * 20)}") as response:
             body = await response.text()
@@ -339,7 +346,7 @@ async def test_canonical_record_decode_error_returns_500(server, monkeypatch):
     monkeypatch.setattr(sr.logger, "error", lambda msg, *a, **kw: logged.append((msg, kw)))
     monkeypatch.setattr(sr.logger, "warning", lambda msg, *a, **kw: warnings.append(msg))
     holder["lookup_error"] = InvalidBSON("corrupt record")
-    root = base.rsplit("/", 1)[0]
+    root = _origin(base)
     async with aiohttp.ClientSession() as session:
         async with session.get(f"{root}/f/{'a' * 20}/video.mp4") as response:
             body = await response.text()
@@ -356,7 +363,7 @@ async def test_canonical_preview_missing_record_returns_404(server, monkeypatch)
     holder["canonical_record"] = None
     warnings = []
     monkeypatch.setattr(sr.logger, "warning", lambda msg, *a, **kw: warnings.append(msg))
-    root = base.rsplit("/", 1)[0]
+    root = _origin(base)
     async with aiohttp.ClientSession() as session:
         async with session.get(f"{root}/watch/f/{'a' * 20}/video.mp4") as response:
             assert response.status == 404
@@ -369,7 +376,7 @@ async def test_canonical_preview_missing_record_returns_404(server, monkeypatch)
 
 async def test_conditional_get_returns_304_without_opening_a_stream(server):
     base, holder = server
-    root = base.rsplit("/", 1)[0]
+    root = _origin(base)
     canonical = f"{root}/f/{'a' * 20}/video.mp4"
     async with aiohttp.ClientSession() as session:
         async with session.get(canonical) as response:
@@ -414,7 +421,7 @@ async def test_conditional_get_returns_304_without_opening_a_stream(server):
 async def test_conditional_get_respects_capacity(server):
     """A 304 is only valid when the unconditioned response would be 2xx."""
     base, _ = server
-    root = base.rsplit("/", 1)[0]
+    root = _origin(base)
     canonical = f"{root}/f/{'a' * 20}/video.mp4"
     async with aiohttp.ClientSession() as session:
         async with session.get(canonical) as response:
@@ -435,7 +442,7 @@ async def test_conditional_get_respects_capacity(server):
 async def test_disposition_is_part_of_the_etag(server):
     base, holder = server
     holder["canonical_record"]["mime_type"] = "video/mp4"
-    root = base.rsplit("/", 1)[0]
+    root = _origin(base)
     canonical = f"{root}/f/{'a' * 20}/video.mp4"
     async with aiohttp.ClientSession() as session:
         async with session.get(canonical) as response:
@@ -473,7 +480,7 @@ async def test_disposition_is_part_of_the_etag(server):
 async def test_safe_inline_media_sets_csp_on_all_responses(server, mime_type):
     base, holder = server
     holder["canonical_record"]["mime_type"] = mime_type
-    root = base.rsplit("/", 1)[0]
+    root = _origin(base)
     canonical = f"{root}/f/{'a' * 20}/video.mp4?disposition=inline"
     async with aiohttp.ClientSession() as session:
         async with session.get(canonical) as response:
@@ -537,7 +544,7 @@ async def test_safe_inline_media_sets_csp_on_all_responses(server, mime_type):
 async def test_unsafe_inline_request_falls_back_to_attachment(server, mime_type):
     base, holder = server
     holder["canonical_record"]["mime_type"] = mime_type
-    root = base.rsplit("/", 1)[0]
+    root = _origin(base)
     canonical = f"{root}/f/{'a' * 20}/file"
     async with aiohttp.ClientSession() as session:
         async with session.get(canonical) as default_resp:
@@ -568,7 +575,7 @@ async def test_unsafe_inline_request_falls_back_to_attachment(server, mime_type)
 async def test_forced_attachment_head_and_range(server):
     base, holder = server
     holder["canonical_record"]["mime_type"] = "text/html"
-    root = base.rsplit("/", 1)[0]
+    root = _origin(base)
     canonical = f"{root}/f/{'a' * 20}/page.html?disposition=inline"
     async with aiohttp.ClientSession() as session:
         async with session.head(canonical) as response:
@@ -586,8 +593,134 @@ async def test_forced_attachment_head_and_range(server):
     await wait_for_release()
 
 
-async def test_legacy_route_inline_preserves_content_type_and_normalizes_fallback_ext(server, monkeypatch):
+async def test_legacy_routes_return_404(server):
+    base, _ = server
+    root = _origin(base)
+    async with aiohttp.ClientSession() as session:
+        for path in (
+            "/abcdef1",
+            "/abcdef1/video.mp4",
+            "/watch/abcdef1",
+            "/watch/abcdef1/video.mp4",
+            f"/d/{'a' * 20}",
+            f"/d/{'a' * 20}/",
+            f"/s/{'a' * 20}",
+            f"/w/{'a' * 20}",
+        ):
+            async with session.get(f"{root}{path}") as response:
+                assert response.status == 404
+                await response.read()
+
+
+async def test_new_routes_separate_disposition_by_path(server, monkeypatch):
     base, holder = server
+    holder["canonical_record"]["mime_type"] = "video/mp4"
+    root = _origin(base)
+    canonical_hash = "a" * 20
+    monkeypatch.setattr(Var, "URL", "https://example.invalid/", raising=False)
+    async with aiohttp.ClientSession() as session:
+        # /d/ always forces attachment even when ?disposition=inline is supplied.
+        async with session.get(f"{root}/d/{canonical_hash}/video.mp4?disposition=inline") as resp:
+            assert resp.status == 200
+            assert resp.headers["Content-Disposition"].startswith("attachment;")
+            assert "Content-Security-Policy" not in resp.headers
+            d_etag = resp.headers["ETag"]
+            await resp.read()
+
+        # /s/ serves inline for safe passive media even when ?disposition=attachment is supplied.
+        async with session.get(f"{root}/s/{canonical_hash}/video.mp4?disposition=attachment") as resp:
+            assert resp.status == 200
+            assert resp.headers["Content-Disposition"].startswith("inline;")
+            assert resp.headers["Content-Security-Policy"] == sr.INLINE_MEDIA_CSP
+            s_etag = resp.headers["ETag"]
+            await resp.read()
+
+        # Compatibility /f/ matches /d/ and /s/ ETags without redirecting.
+        async with session.get(f"{root}/f/{canonical_hash}/video.mp4") as resp:
+            assert resp.status == 200
+            assert resp.headers["ETag"] == d_etag
+            await resp.read()
+        async with session.get(f"{root}/f/{canonical_hash}/video.mp4?disposition=inline") as resp:
+            assert resp.status == 200
+            assert resp.headers["ETag"] == s_etag
+            await resp.read()
+
+        # Unsafe MIME types stay attachment even on /s/.
+        holder["canonical_record"]["mime_type"] = "image/svg+xml"
+        async with session.get(f"{root}/s/{canonical_hash}/icon.svg") as resp:
+            assert resp.status == 200
+            assert resp.headers["Content-Disposition"].startswith("attachment;")
+            assert "Content-Security-Policy" not in resp.headers
+            await resp.read()
+
+        # /w/ embeds /d/ for download and /s/ (no query) for stream.
+        holder["canonical_record"]["mime_type"] = "video/mp4"
+        async with session.get(f"{root}/w/{canonical_hash}/video.mp4") as resp:
+            assert resp.status == 200
+            assert resp.headers["Cache-Control"] == "no-store"
+            page = await resp.text()
+        assert f"https://example.invalid/s/{canonical_hash}/video.mp4" in page.replace("&#x2f;", "/")
+        assert f"https://example.invalid/d/{canonical_hash}/video.mp4" in page.replace("&#x2f;", "/")
+        assert "disposition=inline" not in page
+    await wait_for_release()
+
+
+async def test_fallback_route_rejects_mismatched_tag(server):
+    base, _ = server
+    root = _origin(base)
+    async with aiohttp.ClientSession() as session:
+        async with session.get(f"{root}/d/1-00000000/video.mp4") as resp:
+            assert resp.status == 404
+            await resp.read()
+    await wait_for_release()
+
+
+@pytest.mark.parametrize("bad_token", ["2147483648-deadbeef", f"{'9' * 100}-deadbeef"])
+async def test_overflow_fallback_message_id_returns_404_without_error_log(server, monkeypatch, bad_token):
+    base, _ = server
+    root = _origin(base)
+    errors = []
+    monkeypatch.setattr(sr.logger, "error", lambda msg, *a, **kw: errors.append(msg))
+    async with aiohttp.ClientSession() as session:
+        for prefix in ("/d", "/s", "/w"):
+            async with session.get(f"{root}{prefix}/{bad_token}/video.mp4") as resp:
+                assert resp.status == 404
+                await resp.read()
+    assert errors == []
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"file_unique_id": None},
+        {"canonical_message_id": None},
+        {"canonical_message_id": 0},
+        {"canonical_message_id": True},
+        {"canonical_message_id": "bad"},
+        {"canonical_message_id": sr.MAX_TELEGRAM_MESSAGE_ID + 1},
+    ],
+)
+async def test_malformed_canonical_record_returns_404_on_all_routes(server, patch):
+    base, holder = server
+    root = _origin(base)
+    canonical_hash = "a" * 20
+    holder["canonical_record"] = {**holder["canonical_record"], **patch}
+    async with aiohttp.ClientSession() as session:
+        for path in (
+            f"/d/{canonical_hash}/video.mp4",
+            f"/s/{canonical_hash}/video.mp4",
+            f"/w/{canonical_hash}/video.mp4",
+            f"/f/{canonical_hash}/video.mp4",
+            f"/watch/f/{canonical_hash}/video.mp4",
+        ):
+            async with session.get(f"{root}{path}") as resp:
+                assert resp.status == 404
+                await resp.read()
+
+
+async def test_fallback_inline_route_preserves_content_type_and_normalizes_fallback_ext(server, monkeypatch):
+    base, holder = server
+    root = _origin(base)
     monkeypatch.setattr(
         holder["streamer"],
         "get_file_info_sync",
@@ -599,7 +732,7 @@ async def test_legacy_route_inline_preserves_content_type_and_normalizes_fallbac
         },
     )
     async with aiohttp.ClientSession() as session:
-        async with session.get(f"{base}?disposition=inline") as response:
+        async with session.get(f"{root}/s/{FALLBACK_TOKEN}/video.mp4") as response:
             assert response.status == 200
             assert response.headers["Content-Type"] == "VIDEO/MP4; codecs=avc1"
             assert response.headers["Content-Disposition"].startswith("inline;")
@@ -620,7 +753,7 @@ async def test_legacy_route_inline_preserves_content_type_and_normalizes_fallbac
 )
 async def test_if_none_match_handles_quoted_asterisk_strictly(server, header_value, expected_status):
     base, _ = server
-    root = base.rsplit("/", 1)[0]
+    root = _origin(base)
     canonical = f"{root}/f/{'a' * 20}/video.mp4"
     async with aiohttp.ClientSession() as session:
         async with session.get(canonical, headers={"If-None-Match": header_value}) as response:
@@ -638,7 +771,7 @@ async def test_if_none_match_handles_quoted_asterisk_strictly(server, header_val
 )
 async def test_player_asset_negotiation_and_conditional_requests(server, asset_name, expected_type):
     base, _ = server
-    root = base.rsplit("/", 1)[0]
+    root = _origin(base)
     asset_url = f"{root}/assets/{asset_name}"
     async with aiohttp.ClientSession(auto_decompress=False) as session:
         async with session.get(asset_url, headers={"Accept-Encoding": "identity"}) as id_resp:
@@ -799,7 +932,7 @@ async def test_unsatisfiable_range_returns_416(server):
 
 async def test_if_range_controls_range_processing(server):
     base, holder = server
-    root = base.rsplit("/", 1)[0]
+    root = _origin(base)
     canonical = f"{root}/f/{'a' * 20}/video.mp4"
     async with aiohttp.ClientSession() as session:
         async with session.get(canonical) as response:
@@ -857,7 +990,7 @@ async def test_multiple_range_headers_fall_back_to_full_response(server):
 
 async def test_status_is_not_cached(server):
     base, _ = server
-    root = base.rsplit("/", 1)[0]
+    root = _origin(base)
     async with aiohttp.ClientSession() as session:
         for method in ("GET", "HEAD"):
             async with session.request(method, f"{root}/status") as response:
@@ -868,7 +1001,7 @@ async def test_status_is_not_cached(server):
 
 async def test_media_responses_omit_connection_keep_alive(server):
     base, _ = server
-    root = base.rsplit("/", 1)[0]
+    root = _origin(base)
     canonical = f"{root}/f/{'a' * 20}/video.mp4"
     async with aiohttp.ClientSession() as session:
         for method, url, headers in (
@@ -900,7 +1033,7 @@ async def test_head_with_range_matches_plain_head_headers(server):
 
 async def test_etag_is_stable_across_canonical_and_legacy_routes(server):
     base, _ = server
-    root = base.rsplit("/", 1)[0]
+    root = _origin(base)
     canonical = f"{root}/f/{'a' * 20}/video.mp4"
     async with aiohttp.ClientSession() as session:
         async with session.get(base) as response:
@@ -916,7 +1049,7 @@ async def test_etag_is_stable_across_canonical_and_legacy_routes(server):
 async def test_content_disposition_has_ascii_and_utf8_filenames(server):
     base, holder = server
     holder["canonical_record"]["file_name"] = 'naïve "clip"\r\n.mp4'
-    root = base.rsplit("/", 1)[0]
+    root = _origin(base)
     canonical = f"{root}/f/{'a' * 20}/video.mp4"
     async with aiohttp.ClientSession() as session:
         async with session.get(canonical) as response:
@@ -990,14 +1123,14 @@ async def test_a_hanging_stream_close_is_bounded(server, monkeypatch):
 
 async def test_a_watch_page_flood_returns_503_with_retry_after(server, monkeypatch):
     base, _ = server
-    root = base.rsplit("/", 1)[0]
+    root = _origin(base)
 
     async def throttled(*_args, **_kwargs):
         raise FloodWait(value=42)
 
-    monkeypatch.setattr(sr, "render_page", throttled)
+    monkeypatch.setattr(sr, "render_fallback_page", throttled)
     async with aiohttp.ClientSession() as session:
-        async with session.get(f"{root}/watch/1234567890abcdef") as response:
+        async with session.get(f"{root}/w/{FALLBACK_TOKEN}/video.mp4") as response:
             assert response.status == 503
             assert response.headers["Retry-After"] == "42"
             await response.read()
@@ -1005,42 +1138,43 @@ async def test_a_watch_page_flood_returns_503_with_retry_after(server, monkeypat
 
 async def test_a_watch_page_timeout_returns_503(server, monkeypatch):
     base, _ = server
-    root = base.rsplit("/", 1)[0]
+    root = _origin(base)
 
     async def timed_out(*_args, **_kwargs):
         raise TimeoutError
 
-    monkeypatch.setattr(sr, "render_page", timed_out)
+    monkeypatch.setattr(sr, "render_fallback_page", timed_out)
     async with aiohttp.ClientSession() as session:
-        async with session.get(f"{root}/watch/1234567890abcdef") as response:
+        async with session.get(f"{root}/w/{FALLBACK_TOKEN}/video.mp4") as response:
             assert response.status == 503
             await response.read()
 
 
 async def test_preview_pages_are_not_cached(server, monkeypatch):
     base, _ = server
-    root = base.rsplit("/", 1)[0]
+    root = _origin(base)
 
-    async def fake_render_page(message_id, secure_hash):
+    async def fake_render_fallback(message_id, tag):
         return "<html>preview</html>"
 
-    monkeypatch.setattr(sr, "render_page", fake_render_page)
+    monkeypatch.setattr(sr, "render_fallback_page", fake_render_fallback)
 
     async with aiohttp.ClientSession() as session:
-        async with session.get(f"{root}/watch/f/{'a' * 20}/video.mp4") as response:
-            assert response.status == 200
-            assert response.headers["Cache-Control"] == "no-store"
-            await response.read()
-        async with session.get(f"{root}/watch/1234567890abcdef") as response:
-            assert response.status == 200
-            assert response.headers["Cache-Control"] == "no-store"
-            await response.read()
+        for path in (
+            f"/watch/f/{'a' * 20}/video.mp4",
+            f"/w/{'a' * 20}/video.mp4",
+            f"/w/{FALLBACK_TOKEN}/video.mp4",
+        ):
+            async with session.get(f"{root}{path}") as response:
+                assert response.status == 200
+                assert response.headers["Cache-Control"] == "no-store"
+                await response.read()
 
 
 async def test_missing_file_name_gets_a_deterministic_fallback(server):
     base, holder = server
     del holder["canonical_record"]["file_name"]
-    root = base.rsplit("/", 1)[0]
+    root = _origin(base)
     canonical = f"{root}/f/{'a' * 20}/video.mp4"
     names = []
     async with aiohttp.ClientSession() as session:
@@ -1056,7 +1190,7 @@ async def test_canonical_media_needs_no_bot_token(server, monkeypatch):
     """Contract guard: TOKEN_* gates bot link generation, never media delivery."""
     base, _ = server
     monkeypatch.setattr(Var, "TOKEN_ENABLED", True, raising=False)
-    root = base.rsplit("/", 1)[0]
+    root = _origin(base)
     async with aiohttp.ClientSession() as session:
         async with session.get(f"{root}/f/{'a' * 20}/video.mp4") as response:
             assert response.status == 200
@@ -1329,13 +1463,39 @@ async def test_canonical_overflow_returns_429_before_database_lookup(server, mon
         raise AssertionError("overflow must not query the database")
 
     monkeypatch.setattr(sr, "get_file_by_hash", fail_lookup)
-    root = base.rsplit("/", 1)[0]
+    root = _origin(base)
     async with aiohttp.ClientSession() as session:
-        async with session.get(f"{root}/f/{'a' * 20}/video.mp4") as response:
-            await response.read()
-            assert response.status == 429
-            assert response.headers["Retry-After"] == str(sr.OVERLOAD_RETRY_AFTER_SECONDS)
-            assert response.headers["Access-Control-Allow-Origin"] == "*"
+        for path in (
+            f"/f/{'a' * 20}/video.mp4",
+            f"/d/{'a' * 20}/video.mp4",
+            f"/s/{'a' * 20}/video.mp4",
+        ):
+            async with session.get(f"{root}{path}") as response:
+                await response.read()
+                assert response.status == 429
+                assert response.headers["Retry-After"] == str(sr.OVERLOAD_RETRY_AFTER_SECONDS)
+                assert response.headers["Access-Control-Allow-Origin"] == "*"
+    assert lookups == []
+    assert work_loads[0] == 1
+
+
+async def test_new_routes_reject_invalid_token_before_global_cap(server, monkeypatch):
+    base, _ = server
+    monkeypatch.setattr(Var, "MAX_CONCURRENT_STREAMS_TOTAL", 1)
+    work_loads[0] = 1
+    lookups = []
+
+    async def record_lookup(secure_hash):
+        lookups.append(secure_hash)
+        return None
+
+    monkeypatch.setattr(sr, "get_file_by_hash", record_lookup)
+    root = _origin(base)
+    async with aiohttp.ClientSession() as session:
+        for path in ("/d/bad/video.mp4", "/s/bad/video.mp4"):
+            async with session.get(f"{root}{path}") as response:
+                await response.read()
+                assert response.status == 404
     assert lookups == []
     assert work_loads[0] == 1
 
@@ -1355,7 +1515,7 @@ async def test_canonical_invalid_hash_is_rejected_before_global_cap(server, monk
 
     monkeypatch.setattr(sr, "validate_public_hash", reject_hash)
     monkeypatch.setattr(sr, "get_file_by_hash", record_lookup)
-    root = base.rsplit("/", 1)[0]
+    root = _origin(base)
     async with aiohttp.ClientSession() as session:
         async with session.get(f"{root}/f/bad/video.mp4") as response:
             await response.read()
@@ -1382,7 +1542,7 @@ async def test_canonical_lookup_runs_outside_slot_and_rechecks_capacity(
 
     monkeypatch.setattr(sr, "get_file_by_hash", gated_lookup)
     monkeypatch.setattr(Var, "MAX_CONCURRENT_STREAMS_TOTAL", cap)
-    root = base.rsplit("/", 1)[0]
+    root = _origin(base)
     canonical = f"{root}/f/{'a' * 20}/video.mp4"
 
     async def fetch(session):
@@ -1451,7 +1611,7 @@ async def test_concurrent_burst_respects_global_cap(server, monkeypatch):
 
 async def test_head_and_conditional_get_respect_global_cap(server, monkeypatch):
     base, holder = server
-    root = base.rsplit("/", 1)[0]
+    root = _origin(base)
     canonical = f"{root}/f/{'a' * 20}/video.mp4"
     async with aiohttp.ClientSession() as session:
         async with session.get(canonical) as response:
@@ -1481,13 +1641,13 @@ async def test_head_and_conditional_get_respect_global_cap(server, monkeypatch):
 
 async def test_control_and_preview_routes_ignore_overload(server, monkeypatch):
     base, _ = server
-    root = base.rsplit("/", 1)[0]
+    root = _origin(base)
 
     async def render_html(*_args, **_kwargs):
         return "<html>ok</html>"
 
     monkeypatch.setattr(sr, "render_media_page", render_html)
-    monkeypatch.setattr(sr, "render_page", render_html)
+    monkeypatch.setattr(sr, "render_fallback_page", render_html)
     monkeypatch.setattr(Var, "MAX_CONCURRENT_STREAMS_TOTAL", 1)
     work_loads[0] = sr.MAX_CONCURRENT_PER_CLIENT
     try:
@@ -1496,9 +1656,14 @@ async def test_control_and_preview_routes_ignore_overload(server, monkeypatch):
                 ("GET", f"{root}/status"),
                 ("OPTIONS", f"{root}/status"),
                 ("OPTIONS", f"{root}/f/{'a' * 20}/video.mp4"),
+                ("OPTIONS", f"{root}/watch/f/{'a' * 20}/video.mp4"),
                 ("OPTIONS", base),
+                ("OPTIONS", f"{root}/s/{FALLBACK_TOKEN}/video.mp4"),
+                ("OPTIONS", f"{root}/w/{FALLBACK_TOKEN}/video.mp4"),
+                ("HEAD", f"{root}/w/{'a' * 20}/video.mp4"),
                 ("GET", f"{root}/watch/f/{'a' * 20}/video.mp4"),
-                ("GET", f"{root}/watch/1234567890abcdef"),
+                ("GET", f"{root}/w/{'a' * 20}/video.mp4"),
+                ("GET", f"{root}/w/{FALLBACK_TOKEN}/video.mp4"),
             ):
                 async with session.request(method, url) as response:
                     assert response.status == 200

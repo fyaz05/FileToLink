@@ -6,7 +6,6 @@ of the code one shape to work with.
 
 import asyncio
 from collections.abc import Sequence
-from datetime import datetime as dt
 from typing import Any
 
 from pyrogram import raw, utils
@@ -123,11 +122,6 @@ def get_uniqid(message: Message) -> str | None:
     return getattr(media, 'file_unique_id', None)
 
 
-def get_hash(media_msg: Message) -> str:
-    uniq_id = get_uniqid(media_msg)
-    return uniq_id[:6] if uniq_id else ''
-
-
 def get_fsize(message: Message) -> int:
     media = get_media(message)
     return getattr(media, 'file_size', 0) if media else 0
@@ -149,11 +143,46 @@ _FALLBACK_EXTENSIONS = {
     "videonote": "mp4",
     "sticker": "webp",
 }
+_MIME_EXT_MAP = {
+    "image/jpeg": "jpg",
+    "audio/mpeg": "mp3",
+    "video/mpeg": "mpg",
+    "application/octet-stream": "bin",
+}
 _MESSAGE_EXTENSION_ATTRS = ("photo", "audio", "voice", "video", "animation", "video_note", "sticker")
 
 
 def extension_from_media_name(name: str) -> str:
     return _FALLBACK_EXTENSIONS.get(name.lower(), "bin")
+
+
+def default_media_name(
+    file_name: str | None,
+    mime_type: str | None,
+    unique_id: str | None,
+    *,
+    message_id: int | None = None,
+    fallback_ext: str | None = None,
+) -> str:
+    """Return file_name if present, otherwise a deterministic ETag-safe fallback."""
+    if file_name:
+        return file_name
+    normalized = (mime_type or "application/octet-stream").split(";", 1)[0].strip().lower()
+    if normalized in _MIME_EXT_MAP:
+        ext = _MIME_EXT_MAP[normalized]
+    elif "/" in normalized:
+        ext = normalized.split("/")[-1]
+    else:
+        ext = "bin"
+    if normalized == "application/octet-stream" and fallback_ext:
+        ext = fallback_ext
+    if unique_id:
+        stem = f"file_{unique_id[:8]}"
+    elif message_id is not None:
+        stem = f"Thunder_{message_id}"
+    else:
+        stem = "file"
+    return f"{stem}.{ext}"
 
 
 def optional_mime_from_media(media: Any) -> str | None:
@@ -187,19 +216,19 @@ def parse_fid(message: Message) -> FileId | None:
 
 def get_fname(msg: Message) -> str:
     media = get_media(msg)
-    fname = getattr(media, 'file_name', None) if media else None
+    fallback_ext = "bin"
+    if media:
+        for attr in _MESSAGE_EXTENSION_ATTRS:
+            if getattr(msg, attr, None) is not None:
+                fallback_ext = extension_from_media_name(attr)
+                break
+        else:
+            fallback_ext = extension_from_media_name(type(media).__name__)
 
-    if not fname:
-        ext = "bin"
-        if media:
-            for attr in _MESSAGE_EXTENSION_ATTRS:
-                if getattr(msg, attr, None) is not None:
-                    ext = extension_from_media_name(attr)
-                    break
-            else:
-                ext = extension_from_media_name(type(media).__name__)
-
-        timestamp = dt.now().strftime("%Y%m%d%H%M%S")
-        fname = f"Thunder File To Link_{timestamp}.{ext}"
-
-    return fname
+    return default_media_name(
+        getattr(media, "file_name", None) if media else None,
+        mime_from_media(media),
+        getattr(media, "file_unique_id", None) if media else None,
+        message_id=getattr(msg, "id", None),
+        fallback_ext=fallback_ext,
+    )

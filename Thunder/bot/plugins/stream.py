@@ -334,6 +334,10 @@ async def channel_receive_handler(bot: Client, msg: Message):
                         logger.error(
                             f"Failed to forward media from channel {chat_id}. Ignoring.")
                         return
+                if not get_uniqid(stored_msg):
+                    logger.error(
+                        f"Media from channel {chat_id} has no file_unique_id. Ignoring.")
+                    return
                 links = await gen_links(stored_msg, shortener=shortener_val)
                 reply_to_message_id = stored_msg.id
             source_info = chat.title or "Unknown Channel"
@@ -451,6 +455,11 @@ async def process_single(
                     if status_msg:
                         await safe_edit_message(status_msg, MSG_ERROR_PROCESSING_MEDIA)
                     return None
+            if not get_uniqid(stored_msg):
+                logger.error(f"Message {file_msg.id} has no file_unique_id. Skipping.")
+                if status_msg:
+                    await safe_edit_message(status_msg, MSG_ERROR_PROCESSING_MEDIA)
+                return None
             links = await gen_links(stored_msg, shortener=shortener_val)
             canonical_reply_id = stored_msg.id
         if notification_msg:
