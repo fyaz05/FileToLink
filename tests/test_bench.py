@@ -724,3 +724,31 @@ async def test_player_viewer_follows_movi_ranges_and_caps_in_flight_at_two():
 def test_capacity_player_defaults_to_both_affinity_variants():
     assert capacity.parse_args(["--message-id", "1", "--player"]).affinity == "both"
     assert capacity.parse_args(["--message-id", "1"]).affinity is None
+
+
+async def test_session_invoke_counts_wrapped_get_messages(monkeypatch):
+    class GetFile:
+        pass
+
+    class GetMessages:
+        pass
+
+    class Wrapper:
+        def __init__(self, query):
+            self.query = query
+
+    async def real_invoke(self, query, *args, **kwargs):
+        return "ok"
+
+    rt = SimpleNamespace(raw=SimpleNamespace(functions=SimpleNamespace(
+        upload=SimpleNamespace(GetFile=GetFile),
+        channels=SimpleNamespace(GetMessages=GetMessages),
+        messages=SimpleNamespace(GetMessages=GetMessages),
+    )))
+    active = SimpleNamespace(runtime=rt, session_invoke=real_invoke)
+    monkeypatch.setattr(capacity, "_ACTIVE", active)
+    monkeypatch.setattr(capacity, "METRICS", capacity.Metrics())
+    assert await capacity._tracked_session_invoke(None, Wrapper(GetMessages())) == "ok"
+    assert await capacity._tracked_session_invoke(None, GetMessages()) == "ok"
+    assert await capacity._tracked_session_invoke(None, Wrapper(object())) == "ok"
+    assert capacity.METRICS.get_messages == 2

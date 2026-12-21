@@ -272,7 +272,7 @@ async def test_token_queries_by_user_have_a_matching_index(monkeypatch):
     db = make_db(FakeCollection())
     assert await db.ensure_indexes() is True
     compound = [args[0] for args, _ in db.token_col.indexes if isinstance(args[0], list)]
-    assert compound == [[("user_id", 1), ("activated", 1), ("expires_at", 1)]]
+    assert compound == [[("user_id", 1), ("activated", 1), ("expires_at", -1)]]
     index_fields = [field for field, _ in compound[0]]
 
     queries = []

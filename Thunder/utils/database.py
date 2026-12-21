@@ -165,10 +165,11 @@ class Database:
              partial(self.token_col.create_index, "expires_at", expireAfterSeconds=0)),
             ("tokens.activated",
              partial(self.token_col.create_index, "activated")),
-            # check(), generate() and get_user() look tokens up by user.
+            # check(), generate() and get_user() look tokens up by user. Matches the
+            # index existing deployments already have, so the build is a no-op there.
             ("tokens.user_id_activated_expires_at",
              partial(self.token_col.create_index,
-                     [("user_id", 1), ("activated", 1), ("expires_at", 1)])),
+                     [("user_id", 1), ("activated", 1), ("expires_at", -1)])),
             ("restart_message.message_id",
              partial(self.restart_message_col.create_index, "message_id", unique=True)),
             ("restart_message.timestamp",

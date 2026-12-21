@@ -160,7 +160,9 @@ async def _tracked_session_invoke(self: Any, query: Any, *args: Any, **kwargs: A
     active = _active_instrumentation()
     rt = active.runtime
     if not isinstance(query, rt.raw.functions.upload.GetFile):
-        if isinstance(query, (rt.raw.functions.channels.GetMessages,
+        # wzgram wraps calls such as GetMessages in InvokeWithoutUpdates.
+        inner = getattr(query, "query", query)
+        if isinstance(inner, (rt.raw.functions.channels.GetMessages,
                               rt.raw.functions.messages.GetMessages)):
             METRICS.get_messages += 1
         return await active.session_invoke(self, query, *args, **kwargs)
