@@ -155,6 +155,7 @@ _MIME_EXT_MAP = {
     "video/quicktime": "mov",
     "video/x-msvideo": "avi",
     "video/3gpp": "3gp",
+    "text/plain": "txt",
     "application/octet-stream": "bin",
 }
 _SAFE_MIME_SUBTYPE_RE = re.compile(r"^[0-9a-z][0-9a-z.\-+]{0,31}\Z")
@@ -163,6 +164,13 @@ _MESSAGE_EXTENSION_ATTRS = ("photo", "audio", "voice", "video", "animation", "vi
 
 def extension_from_media_name(name: str) -> str:
     return _FALLBACK_EXTENSIONS.get(name.lower(), "bin")
+
+
+def normalize_mime_type(mime_type: str | None) -> str:
+    """Return lowercased type/subtype without parameters, defaulting to octet-stream."""
+    if not isinstance(mime_type, str):
+        return "application/octet-stream"
+    return mime_type.split(";", 1)[0].strip(" \t").lower() or "application/octet-stream"
 
 
 def default_media_name(
@@ -174,12 +182,15 @@ def default_media_name(
     fallback_ext: str | None = None,
 ) -> str:
     """Return file_name if present, otherwise a deterministic ETag-safe fallback."""
-    if file_name:
+    if isinstance(file_name, str) and file_name.strip():
         return file_name
-    normalized = (mime_type or "application/octet-stream").split(";", 1)[0].strip().lower()
+    normalized = normalize_mime_type(mime_type)
     if normalized in _MIME_EXT_MAP:
         ext = _MIME_EXT_MAP[normalized]
-    elif normalized.count("/") == 1:
+    elif (
+        not any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in normalized)
+        and normalized.count("/") == 1
+    ):
         subtype = normalized.split("/", 1)[1]
         ext = subtype if _SAFE_MIME_SUBTYPE_RE.fullmatch(subtype) else "bin"
     else:

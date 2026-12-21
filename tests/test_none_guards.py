@@ -1701,8 +1701,11 @@ def test_default_media_name_handles_video_mpeg_and_deterministic_fallback():
     assert classify_media(svg, "image/svg+xml") == "other"
     assert default_media_name(None, "video/mp4\r\nX-Evil: 1", "uid123456") == "file_uid12345.bin"
     assert classify_media("file_uid12345.bin", "video/mp4\r\nX-Evil: 1") == "other"
+    assert default_media_name(None, "vid\r\neo/mp4", "uid123456") == "file_uid12345.bin"
     assert default_media_name(None, "video/foo/bar", "uid123456") == "file_uid12345.bin"
     assert classify_media("file_uid12345.bin", "video/foo/bar") == "other"
+    assert default_media_name(None, "text/plain", "uid123456") == "file_uid12345.txt"
+    assert default_media_name("   ", "video/mp4", "uid123456") == "file_uid12345.mp4"
     assert default_media_name(None, "image/jpeg", "uid123456") == "file_uid12345.jpg"
     assert default_media_name(None, "application/pdf", "uid123456", fallback_ext="bin") == "file_uid12345.pdf"
     assert (

@@ -11,7 +11,6 @@ from Thunder.bot import StreamBot
 from Thunder.server.exceptions import InvalidHash
 from Thunder.utils.bot_utils import (
     build_fallback_tag,
-    build_fallback_token,
     build_media_paths,
 )
 from Thunder.utils.file_properties import (
@@ -20,6 +19,7 @@ from Thunder.utils.file_properties import (
     get_fsize,
     get_media,
     mime_from_media,
+    normalize_mime_type,
 )
 from Thunder.utils.flood_wait import (
     DEFAULT_MAX_FLOOD_WAIT_SECONDS,
@@ -88,7 +88,7 @@ def classify_media(file_name: str, mime_type: str) -> str:
         if extension in extensions:
             return kind
 
-    media_type = (mime_type or "").split(";", 1)[0].strip().lower()
+    media_type = normalize_mime_type(mime_type)
     if (
         any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in media_type)
         or media_type.count("/") != 1
@@ -159,7 +159,7 @@ async def render_fallback_page(message_id: int, tag: str) -> str:
 
         mime_type = mime_from_media(media)
         file_name = get_fname(message)
-        token = build_fallback_token(message_id, file_unique_id)
+        token = f"{message_id}-{tag}"
         download_path, stream_path, _ = build_media_paths(token, file_name)
         base_url = Var.URL.rstrip("/")
         return await render_media_page(

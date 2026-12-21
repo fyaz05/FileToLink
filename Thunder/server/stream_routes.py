@@ -32,7 +32,7 @@ from Thunder.utils.canonical_files import (
     get_file_by_hash,
 )
 from Thunder.utils.custom_dl import CHUNK_SIZE, ByteStreamer
-from Thunder.utils.file_properties import default_media_name
+from Thunder.utils.file_properties import default_media_name, normalize_mime_type
 from Thunder.utils.flood_wait import (
     FLOOD_WAIT_ERRORS,
     Deadline,
@@ -101,22 +101,30 @@ def get_streamer(client_id: int) -> ByteStreamer:
     return streamer
 
 
-class ParsedToken(NamedTuple):
-    kind: Literal["canonical", "fallback"]
+class CanonicalToken(NamedTuple):
     value: str
-    message_id: int | None = None
-    tag: str | None = None
+    kind: Literal["canonical"] = "canonical"
 
 
-def parse_media_token(token: str) -> ParsedToken:
+class FallbackToken(NamedTuple):
+    value: str
+    message_id: int
+    tag: str
+    kind: Literal["fallback"] = "fallback"
+
+
+MediaToken = CanonicalToken | FallbackToken
+
+
+def parse_media_token(token: str) -> MediaToken:
     normalized = token.lower()
     if VALID_PUBLIC_HASH_REGEX.match(normalized):
-        return ParsedToken("canonical", normalized)
+        return CanonicalToken(normalized)
     match = VALID_FALLBACK_TOKEN_REGEX.match(normalized)
     if match:
         message_id = int(match.group(1))
         if message_id <= MAX_TELEGRAM_MESSAGE_ID:
-            return ParsedToken("fallback", normalized, message_id, match.group(2))
+            return FallbackToken(normalized, message_id, match.group(2))
     raise InvalidHash("Invalid media token")
 
 
@@ -228,13 +236,6 @@ def select_optimal_client() -> tuple[int, ByteStreamer]:
 def get_content_disposition(query: Mapping[str, str]) -> str:
     disposition = query.get("disposition", "attachment").strip().lower()
     return disposition if disposition in VALID_DISPOSITIONS else "attachment"
-
-
-def normalize_mime_type(mime_type: str | None) -> str:
-    """Return lowercased type/subtype without parameters, defaulting to octet-stream."""
-    if not isinstance(mime_type, str):
-        return "application/octet-stream"
-    return mime_type.split(";", 1)[0].strip(" \t").lower() or "application/octet-stream"
 
 
 def _is_safe_inline_mime(normalized: str) -> bool:
@@ -962,10 +963,8 @@ async def _render_canonical_preview(secure_hash: str) -> web.Response:
 async def media_preview_page(request: web.Request):
     try:
         parsed = parse_media_token(request.match_info["token"])
-        if parsed.kind == "canonical":
+        if isinstance(parsed, CanonicalToken):
             return await _render_canonical_preview(parsed.value)
-        assert parsed.message_id is not None
-        assert parsed.tag is not None
         return _render_preview_html(await render_fallback_page(parsed.message_id, parsed.tag))
     except (InvalidHash, FileNotFound, MessageIdInvalid) as e:
         logger.debug(f"Preview client error: {type(e).__name__} - {e}")
@@ -1073,12 +1072,10 @@ async def _deliver_token_media(
     except InvalidHash as e:
         logger.debug(f"Client error: {type(e).__name__} - {e}", exc_info=True)
         raise web.HTTPNotFound(text="Resource not found", headers=CORS_HEADERS) from e
-    if parsed.kind == "canonical":
+    if isinstance(parsed, CanonicalToken):
         return await _deliver_canonical_media(
             request, parsed.value, forced_disposition=forced_disposition
         )
-    assert parsed.message_id is not None
-    assert parsed.tag is not None
     return await _deliver_fallback_media(
         request, parsed.message_id, parsed.tag, forced_disposition=forced_disposition
     )

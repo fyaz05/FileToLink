@@ -159,7 +159,7 @@ async def test_completed_download_releases_slot(server):
     assert len(body) == FILE_SIZE
     await wait_for_release()
     streamer = holder["streamer"]
-    assert len(streamer.get_message_calls) == 1, "media_delivery must fetch Message only once"
+    assert len(streamer.get_message_calls) == 1, "fallback route must fetch Message only once"
     assert streamer.stream_calls[0][0] is streamer.message
     assert isinstance(streamer.get_message_calls[0][1], FloodBudget)
     assert streamer.get_message_calls[0][1] is streamer.stream_calls[0][3]
