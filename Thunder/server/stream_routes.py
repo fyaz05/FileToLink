@@ -9,7 +9,7 @@ import os
 import re
 import secrets
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Literal, NamedTuple, NoReturn
@@ -51,11 +51,15 @@ routes = web.RouteTableDef()
 MAX_CONCURRENT_PER_CLIENT = 8
 OVERLOAD_RETRY_AFTER_SECONDS = 2
 STREAM_CLOSE_TIMEOUT_SECONDS = 5
-# A bot silent for this long, while the others deliver, hands its stream to another. The total
-# pause must stay under players' ~30s timeout.
+# A bot silent for this long, or longer on a slow link, hands its stream to another. The total
+# pause should stay under players' ~30s timeout.
 STALL_SWITCH_SECONDS = 15
 # The viewer has already waited once, so a replacement that is silent too gets less time.
 NEXT_STALL_SWITCH_SECONDS = 8
+# wzgram fetches 15 MiB in parallel, so on a full link that much per stream can pass before the
+# first piece is complete. With some margin, this is what a healthy bot may need to deliver.
+SLOW_LINK_BYTES_PER_STREAM = 20 * 1024 * 1024
+RATE_WINDOW_SECONDS = 30
 # Any bot can fail and recover, so a failing one is only picked last, and only this long.
 CLIENT_REST_SECONDS = 60
 _SWITCH_ERRORS = (StreamRetryable, *RETRYABLE_STREAM_ERRORS)
@@ -96,6 +100,8 @@ _file_affinity: OrderedDict[int, int] = OrderedDict()
 _client_failures: dict[int, tuple[int, float]] = {}
 # client ID -> loop time until which a reply that came late counts as evidence of a slow link
 _late_replies: dict[int, float] = {}
+# (loop time, bytes) recently sent to viewers
+_delivered: deque[tuple[float, int]] = deque()
 
 HEADERS_SENT_KEY = web.RequestKey("thunder_media_headers_sent", bool)
 
@@ -106,6 +112,7 @@ def reset_selection_state() -> None:
     _file_affinity.clear()
     _client_failures.clear()
     _late_replies.clear()
+    _delivered.clear()
     _selection_sequence = 0
 
 
@@ -326,21 +333,25 @@ class _ClientLease:
         ]
         return min(candidates)[1] if candidates else None
 
-    def _link_is_slow(self) -> bool:
-        """Whether most other busy clients are silent or late too: the link is at fault, not a bot.
-
-        Slow links deliver in bursts, so a late reply counts for a while after it arrives.
-        """
+    def _patience(self) -> float:
+        """Seconds of silence that show this client is broken rather than its link slow."""
+        patience = STALL_SWITCH_SECONDS if len(self._tried) == 1 else NEXT_STALL_SWITCH_SECONDS
         now = asyncio.get_running_loop().time()
         others = [lease for lease in _leases if lease.client_id != self.client_id]
+        # Slow links deliver in bursts, so a late reply counts for a while after it arrives.
         slow = {lease.client_id for lease in others
                 if now < _late_replies.get(lease.client_id, 0)
                 or (lease._silent_since is not None
                     and now - lease._silent_since >= NEXT_STALL_SWITCH_SECONDS)}
-        return bool(slow) and 2 * len(slow) >= len({lease.client_id for lease in others})
+        if not slow or 2 * len(slow) < len({lease.client_id for lease in others}):
+            return patience
+        sent = sum(size for when, size in _delivered if now - when <= RATE_WINDOW_SECONDS)
+        if not sent:
+            return math.inf
+        return max(patience, SLOW_LINK_BYTES_PER_STREAM * len(_leases) * RATE_WINDOW_SECONDS / sent)
 
     async def fetch[T](self, call: Awaitable[T], window: Deadline) -> T:
-        """Await one Telegram reply within `window`, giving up early on a bot that alone is silent.
+        """Await one Telegram reply within `window`, giving up early on a broken client.
 
         A reply that is only slow must not be cancelled: Telegram sends it anyway, so asking
         another client for it would load a slow link twice.
@@ -352,10 +363,12 @@ class _ClientLease:
 
         def check() -> None:
             nonlocal handle
-            if self._alternate() is not None and not self._link_is_slow():
-                timer.reschedule(loop.time())
+            left = started + self._patience() - loop.time()
+            # Timers can fire slightly early.
+            if left > 0.01 or self._alternate() is None:
+                handle = loop.call_later(min(left, 1) if left > 0.01 else 1, check)
             else:
-                handle = loop.call_later(1, check)
+                timer.reschedule(loop.time())
 
         handle = loop.call_later(
             STALL_SWITCH_SECONDS if len(self._tried) == 1 else NEXT_STALL_SWITCH_SECONDS, check)
@@ -373,18 +386,16 @@ class _ClientLease:
 
     def recover(self, window: Deadline) -> bool:
         """Rest the failed client; True when the request can go on, here or on another client."""
-        stalled = self.stalled_for is not None
-        # Neither a slow link nor a replacement cut short by the window shows a broken bot.
-        blameless = stalled and (self._link_is_slow() or (
-            len(self._tried) > 1 and self.stalled_for < NEXT_STALL_SWITCH_SECONDS))
-        if self.client_id in work_loads and not blameless:
+        # Out of time is not broken: the link may be slow, or the window nearly over.
+        blamed = self.stalled_for is None or self.stalled_for >= self._patience() - 0.1
+        if self.client_id in work_loads and blamed:
             _client_failures[self.client_id] = (
                 _failure_state(self.client_id)[0] + 1, time.monotonic() + CLIENT_REST_SECONDS)
         # uvloop timers can fire early, so a sliver of time left still means the window ended.
         if window.remaining() <= 0.1:
             return False
         # The others may have filled up since the timer fired; go on here then.
-        return self._switch() or stalled
+        return self._switch() or self.stalled_for is not None
 
     def _switch(self) -> bool:
         client_id = self._alternate()
@@ -397,8 +408,12 @@ class _ClientLease:
         _remember_affinity(self.message_id, client_id)
         return True
 
-    def progressed(self) -> None:
+    def progressed(self, size: int) -> None:
         self._tried = {self.client_id}
+        now = asyncio.get_running_loop().time()
+        _delivered.append((now, size))
+        while now - _delivered[0][0] > RATE_WINDOW_SECONDS:
+            _delivered.popleft()
 
     def release(self) -> None:
         _leases.discard(self)
@@ -892,7 +907,7 @@ async def _serve_media_response(
                     client_timed_out = True
                     break
                 bytes_sent += len(view)
-                lease.progressed()
+                lease.progressed(len(view))
                 window = Deadline(idle_timeout)
 
             if bytes_sent >= content_length:

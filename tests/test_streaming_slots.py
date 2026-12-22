@@ -1975,6 +1975,23 @@ async def test_slow_link_does_not_switch_or_blame_clients(bots, evidence):
         lease.release()
 
 
+async def test_patience_scales_with_the_measured_speed(bots, monkeypatch):
+    """Regression: on a full but fast link a broken bot was never replaced."""
+    monkeypatch.setattr(sr, "SLOW_LINK_BYTES_PER_STREAM", 100)
+    monkeypatch.setattr(sr, "RATE_WINDOW_SECONDS", 10)
+    bots(_bot(), _bot(), _bot())
+    mine, *others = [sr._ClientLease(i) for i in range(3)]
+    for other in others:
+        other._silent_since = asyncio.get_running_loop().time() - 60
+    others[0].progressed(6000)
+    assert mine._patience() == pytest.approx(0.5), "3 streams x 100 bytes at 600 bytes/s"
+    assert await _silent(mine) == pytest.approx(0.5, abs=0.15)
+    assert mine.recover(Deadline(5))
+    assert set(sr._client_failures) == {0}
+    for lease in (mine, *others):
+        lease.release()
+
+
 async def test_one_silent_client_is_replaced_while_the_others_deliver(bots):
     bots(_bot(), _bot(), _bot(), _bot())
     leases = [sr._ClientLease(i) for i in range(4)]
@@ -2001,7 +2018,7 @@ async def test_window_end_is_final_and_blames_no_client_cut_short(bots):
     first = lease.client_id
     lease.stalled_for = 0.2
     assert lease.recover(Deadline(5))
-    lease.stalled_for = 0.1
+    lease.stalled_for = 0.05
     assert not lease.recover(Deadline(0.05)), "uvloop can fire the window's timer slightly early"
     assert set(sr._client_failures) == {first}, "a client cut short by the window is not blamed"
     lease.release()
