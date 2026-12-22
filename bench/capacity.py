@@ -741,7 +741,6 @@ async def run_player_scenario(
     viewers: int,
     budget: int,
     seeks: int,
-    affinity: bool,
 ) -> dict[str, Any]:
     rt.work_loads.clear()
     for client_id in active_ids:
@@ -755,7 +754,6 @@ async def run_player_scenario(
     offsets = seek_offsets(file_size, seeks, rt.CHUNK_SIZE)
 
     original_select = rt.sr.select_optimal_client
-    original_entries = rt.sr.MAX_AFFINITY_ENTRIES
     picks: Counter[int] = Counter()
 
     def tracked_select(affinity_key: int | None = None) -> Any:
@@ -764,9 +762,6 @@ async def run_player_scenario(
         return selected
 
     rt.sr.select_optimal_client = tracked_select
-    if not affinity:
-        rt.sr.MAX_AFFINITY_ENTRIES = 0
-
     METRICS.reset_run(0.0)
     barrier = asyncio.Event()
     connector = rt.aiohttp.TCPConnector(limit=0)
@@ -790,7 +785,6 @@ async def run_player_scenario(
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         rt.sr.select_optimal_client = original_select
-        rt.sr.MAX_AFFINITY_ENTRIES = original_entries
     wall = time.monotonic() - wall_started
 
     by_kind: dict[str, list[Outcome]] = {}
@@ -809,7 +803,6 @@ async def run_player_scenario(
     return {
         "clients": len(active_ids),
         "viewers": viewers,
-        "affinity": affinity,
         "requests": len(every),
         "ok": summary["ok"],
         "statuses": dict(sorted(summary["statuses"].items())),
@@ -837,18 +830,18 @@ def print_player_markdown(results: list[dict[str, Any]], meta: dict[str, Any]) -
           f"{meta['player_mib']} MiB per position, {meta['seeks']} seek(s), "
           f"clients available {meta['clients_available']}; each run starts cold")
     print()
-    print("| clients | viewers | affinity | requests | 2xx | statuses | errors | MiB/s | "
+    print("| clients | viewers | requests | 2xx | statuses | errors | MiB/s | "
           "start TTFB p50 s | start TTFB p95 s | seek TTFB p50 s | seek TTFB p95 s | "
           "cont TTFB p50 s | cont TTFB p95 s | GetMessages | clients used | flood errors | "
           "flood log waits | slots left |")
-    print("| ---: | ---: | :--- | ---: | ---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | "
+    print("| ---: | ---: | ---: | ---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | "
           "---: | ---: | ---: | ---: | ---: | ---: | :--- |")
     for row in results:
         errors_str = ", ".join(f"{k}:{v}" for k, v in sorted(row.get("errors", {}).items())) or "-"
         left_str = ", ".join(f"{k}:{v}" for k, v in row.get("slots_left", {}).items() if v) or "0"
         rate = "-" if row["mib_per_s"] is None else f"{row['mib_per_s']:.1f}"
         print(
-            f"| {row['clients']} | {row['viewers']} | {'on' if row['affinity'] else 'off'} | "
+            f"| {row['clients']} | {row['viewers']} | "
             f"{row['requests']} | {row['ok']} | {format_statuses(row['statuses'])} | {errors_str} | "
             f"{rate} | {format_seconds(row['start_ttfb_p50_s'])} | "
             f"{format_seconds(row['start_ttfb_p95_s'])} | {format_seconds(row['seek_ttfb_p50_s'])} | "
@@ -1016,9 +1009,7 @@ async def amain(rt: SimpleNamespace, args: argparse.Namespace) -> int:
                   file=sys.stderr)
 
         exit_code = 0
-        variants: tuple[bool, ...] = ()
         if args.player:
-            variants = {"on": (True,), "off": (False,), "both": (False, True)}[args.affinity]
             metadata["player_mib"] = args.player_mib
             metadata["seeks"] = args.seeks
         for client_count, streams in pairs:
@@ -1027,24 +1018,21 @@ async def amain(rt: SimpleNamespace, args: argparse.Namespace) -> int:
                       file=sys.stderr)
                 continue
             active_ids = available_ids[:client_count]
-            rows: list[dict[str, Any]] = []
             if args.player:
-                for affinity in variants:
-                    rows.append(await run_player_scenario(
-                        rt, base_url, target, active_ids, streams,
-                        args.player_mib * 1024 * 1024, args.seeks, affinity))
+                row = await run_player_scenario(
+                    rt, base_url, target, active_ids, streams,
+                    args.player_mib * 1024 * 1024, args.seeks)
             else:
-                rows.append(await run_scenario(rt, base_url, args.message_id, target, active_ids,
-                                               streams, args.chunks))
-            for row in rows:
-                results.append(row)
-                ttfb_key = "seek_ttfb_p95_s" if args.player else "ttfb_p95_s"
-                print(f"done clients={client_count} streams={streams} "
-                      f"statuses={format_statuses(row['statuses'])} "
-                      f"ttfb_p95={format_seconds(row[ttfb_key])}s",
-                      file=sys.stderr, flush=True)
-            if any(any(row["slots_left"].values()) for row in rows):
-                print(f"aborting: unreleased slots {rows[-1]['slots_left']}", file=sys.stderr)
+                row = await run_scenario(rt, base_url, args.message_id, target, active_ids,
+                                         streams, args.chunks)
+            results.append(row)
+            ttfb_key = "seek_ttfb_p95_s" if args.player else "ttfb_p95_s"
+            print(f"done clients={client_count} streams={streams} "
+                  f"statuses={format_statuses(row['statuses'])} "
+                  f"ttfb_p95={format_seconds(row[ttfb_key])}s",
+                  file=sys.stderr, flush=True)
+            if any(row["slots_left"].values()):
+                print(f"aborting: unreleased slots {row['slots_left']}", file=sys.stderr)
                 exit_code = 1
                 break
 
@@ -1084,8 +1072,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--player-mib", type=int, default=32,
                         help="MiB each viewer reads at the start and after each seek")
     parser.add_argument("--seeks", type=int, default=3, help="seeks per viewer")
-    parser.add_argument("--affinity", choices=("on", "off", "both"), default=None,
-                        help="client affinity in --player runs (default: both)")
     args = parser.parse_args(argv)
     if args.chunks < 1:
         parser.error("--chunks must be >= 1")
@@ -1093,10 +1079,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--player-mib must be >= 1")
     if args.seeks < 0:
         parser.error("--seeks must be >= 0")
-    if args.affinity is not None and not args.player:
-        parser.error("--affinity requires --player")
-    if args.player and args.affinity is None:
-        args.affinity = "both"
     if args.warmup_clients < 1:
         parser.error("--warmup-clients must be >= 1")
     if args.pairs:
@@ -1141,9 +1123,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         loop = _new_loop()
         asyncio.set_event_loop(loop)
+        if args.session_dir and not Path(session_dir).exists():
+            Path(session_dir).mkdir(mode=0o700, parents=True)
         rt = _load_runtime()
         if args.session_dir:
-            Path(session_dir).chmod(0o700)
             persist_secondary_sessions(sys.modules["Thunder.bot.clients"], session_dir)
         return loop.run_until_complete(amain(rt, args))
     except Exception as exc:

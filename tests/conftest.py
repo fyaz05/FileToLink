@@ -62,7 +62,7 @@ def clean_workloads():
             rate_limiter_mod.rate_limiter.invalidate_auth_cache()
         database_mod = sys.modules.get("Thunder.utils.database")
         if database_mod is not None:
-            database_mod.db.invalidate_ban_cache()
+            database_mod.db._ban_cache.clear()
         force_channel_mod = sys.modules.get("Thunder.utils.force_channel")
         if force_channel_mod is not None:
             force_channel_mod._member_cache.clear()

@@ -108,12 +108,9 @@ class Database:
             BAN_CACHE_TTL_SECONDS, BAN_CACHE_MAX_ITEMS)
         self._ban_generation = 0
 
-    def invalidate_ban_cache(self, user_id: int | None = None) -> None:
+    def invalidate_ban_cache(self, user_id: int) -> None:
         self._ban_generation += 1
-        if user_id is None:
-            self._ban_cache.clear()
-        else:
-            self._ban_cache.pop(user_id)
+        self._ban_cache.pop(user_id)
 
     async def _deduplicate_users(self) -> None:
         pipeline = [
@@ -165,8 +162,7 @@ class Database:
              partial(self.token_col.create_index, "expires_at", expireAfterSeconds=0)),
             ("tokens.activated",
              partial(self.token_col.create_index, "activated")),
-            # check(), generate() and get_user() look tokens up by user. Matches the
-            # index existing deployments already have, so the build is a no-op there.
+            # check(), generate() and get_user() look tokens up by user.
             ("tokens.user_id_activated_expires_at",
              partial(self.token_col.create_index,
                      [("user_id", 1), ("activated", 1), ("expires_at", -1)])),

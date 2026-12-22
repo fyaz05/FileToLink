@@ -196,8 +196,12 @@ async def _load_canonical_record(secure_hash: str) -> dict:
     return record
 
 
+def _failure_state(cid: int) -> tuple[int, float]:
+    return _client_failures.get(cid, (0, 0.0))
+
+
 def _is_resting(cid: int) -> bool:
-    return time.monotonic() < _client_failures.get(cid, (0, 0.0))[1]
+    return time.monotonic() < _failure_state(cid)[1]
 
 
 def _selection_key(cid: int, load: int) -> tuple[bool, int, int]:
@@ -321,8 +325,9 @@ class _ClientLease:
 
     def switch(self) -> bool:
         """Rest the failed client and move to the best one not tried since the last progress."""
-        failures = _client_failures.get(self.client_id, (0, 0.0))[0]
-        _client_failures[self.client_id] = failures + 1, time.monotonic() + CLIENT_REST_SECONDS
+        if self.client_id in work_loads:
+            _client_failures[self.client_id] = (
+                _failure_state(self.client_id)[0] + 1, time.monotonic() + CLIENT_REST_SECONDS)
         client_id = self._alternate()
         if client_id is None:
             return False
@@ -780,7 +785,8 @@ async def _serve_media_response(
                 failure = "ended early"
             except _SWITCH_ERRORS as e:
                 # The other clients may have filled up while this one stalled; reopen here then.
-                if not lease.switch() and not (timer.expired() and window.remaining() > 0):
+                # uvloop timers can fire early, so a sliver of time left still means the window ended.
+                if not lease.switch() and not (timer.expired() and window.remaining() > 1):
                     raise
                 failure = "stalled" if timer.expired() else type(e).__name__
             else:
@@ -975,7 +981,7 @@ async def status_endpoint(request):
         "resources": {
             "total_workload": total_load,
             "workload_distribution": workload_distribution,
-            "stream_failures": {str(cid): _client_failures.get(cid, (0, 0.0))[0] for cid in sorted(work_loads)},
+            "stream_failures": {str(cid): _failure_state(cid)[0] for cid in sorted(work_loads)},
         }
     }
     if configuration is not None:

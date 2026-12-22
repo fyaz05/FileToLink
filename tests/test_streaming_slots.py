@@ -1897,3 +1897,48 @@ async def test_second_silent_client_is_given_up_sooner_until_progress(bots, monk
     assert lease.fetch_wait(60) == 15
     lease.release()
     assert not any(work_loads.values())
+
+
+async def test_removed_client_leaves_no_failure_record(bots):
+    bots(_bot(), _bot())
+    lease = sr._ClientLease(1)
+    removed = lease.client_id
+    work_loads.pop(removed)
+    sr.forget_client(removed)
+    assert lease.switch()
+    assert sr._client_failures == {}
+    lease.release()
+
+
+async def test_early_timer_at_the_end_of_the_window_does_not_reopen(bots, monkeypatch):
+    """Regression: uvloop fires timers slightly early, which reopened a stream that had timed out."""
+    monkeypatch.setattr(sr._ClientLease, "fetch_wait", lambda self, remaining: 0.1)
+    monkeypatch.setattr(Var, "STREAM_IDLE_TIMEOUT", 1)
+    stalled = _bot(1, "stall")
+    url = bots(stalled)
+    async with aiohttp.ClientSession() as session:
+        with pytest.raises(aiohttp.ClientPayloadError):
+            async with session.get(url) as response:
+                await response.read()
+    assert len(stalled.calls) == 1
+    await wait_for_release()
+
+
+async def test_stall_reopens_on_the_same_client_when_the_others_filled_up(bots):
+    class FillsOther(PatternStreamer):
+        async def stream_file(self, *args, **kwargs):
+            work_loads[1] = sr.MAX_CONCURRENT_PER_CLIENT if self.calls else work_loads[1]
+            async for chunk in super().stream_file(*args, **kwargs):
+                yield chunk
+                if len(self.calls) == 1 and chunk == SWITCH_DATA[CHUNK:2 * CHUNK]:
+                    asyncio.get_running_loop().call_later(
+                        0.05, work_loads.__setitem__, 1, sr.MAX_CONCURRENT_PER_CLIENT)
+
+    stalled, other = FillsOther(SWITCH_DATA, CHUNK, 2, "stall"), _bot()
+    url = bots(stalled, other)
+    async with aiohttp.ClientSession() as session:
+        async with session.get(url) as response:
+            assert await response.read() == SWITCH_DATA
+    assert (len(stalled.calls), other.calls) == (2, [])
+    work_loads[1] = 0
+    await wait_for_release()

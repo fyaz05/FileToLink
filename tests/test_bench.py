@@ -650,7 +650,7 @@ def test_seek_offsets_are_aligned_distinct_and_inside_the_file():
 
 
 @pytest.mark.parametrize("argv", [
-    ["--player-mib", "0"], ["--seeks", "-1"], ["--affinity", "x"], ["--affinity", "on"],
+    ["--player-mib", "0"], ["--seeks", "-1"],
 ])
 def test_capacity_parse_args_rejects_invalid_player_values(argv):
     with pytest.raises(SystemExit) as exc_info:
@@ -721,11 +721,6 @@ async def test_player_viewer_follows_movi_ranges_and_caps_in_flight_at_two():
     assert peak <= 2
 
 
-def test_capacity_player_defaults_to_both_affinity_variants():
-    assert capacity.parse_args(["--message-id", "1", "--player"]).affinity == "both"
-    assert capacity.parse_args(["--message-id", "1"]).affinity is None
-
-
 async def test_session_invoke_counts_wrapped_get_messages(monkeypatch):
     class GetFile:
         pass
@@ -761,3 +756,28 @@ def test_persist_secondary_sessions_stores_each_bot_on_disk():
     clients.Client(name="1", bot_token="t", in_memory=True)
     assert created == [
         {"name": "client-1", "bot_token": "t", "in_memory": False, "workdir": "/sessions"}]
+
+
+@pytest.mark.parametrize("exists", [True, False])
+def test_session_dir_is_created_but_an_existing_one_keeps_its_mode(tmp_path, monkeypatch, exists):
+    """Regression: --session-dir made an existing directory private."""
+    target = tmp_path / "sessions"
+    if exists:
+        target.mkdir(mode=0o755)
+    mode = target.stat().st_mode if exists else None
+
+    def stop():
+        target.mkdir(exist_ok=True)
+        raise RuntimeError("runtime not needed")
+
+    changed = []
+    monkeypatch.setattr(Path, "chmod", lambda self, mode: changed.append(self))
+    monkeypatch.setattr(capacity, "_load_runtime", stop)
+    monkeypatch.setattr(capacity, "_stop_logger", lambda _module: None)
+    assert capacity.main(["--message-id", "1", "--session-dir", str(target)]) == 1
+    assert target.is_dir()
+    assert changed == []
+    if exists:
+        assert target.stat().st_mode == mode
+    elif os.name != "nt":
+        assert target.stat().st_mode & 0o777 == 0o700

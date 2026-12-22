@@ -4,6 +4,7 @@ The limiter is disabled by default in production, so these tests drive it
 directly with an enabled instance rather than through the bot.
 """
 import asyncio
+import time
 from collections import OrderedDict, deque
 from types import SimpleNamespace
 from typing import cast
@@ -954,3 +955,25 @@ async def test_untrackable_head_does_not_block_tracked_users_behind_it(limiter, 
 
     assert ran == ["tracked"]
     assert [r["user_id"] for r in limiter.request_queue] == [NON_OWNER_ID]
+
+
+def test_queue_pass_scans_a_full_table_once(limiter):
+    """Regression: each queued request rescanned the table, blocking the event loop."""
+    scans = []
+
+    class CountingTable(OrderedDict):
+        def items(self):
+            scans.append(1)
+            return super().items()
+
+    limiter.max_tracked_keys = 2
+    now = time.time()
+    limiter.user_requests = CountingTable({900: deque([now]), 901: deque([now])})
+    limiter.request_queue.extend({"user_id": NON_OWNER_ID + i} for i in range(5))
+    assert limiter._pop_next_eligible() is None
+    assert len(scans) == 1
+
+    limiter.user_requests[901] = deque([now - 2 * limiter.rate_limit_period_seconds])
+    picked = limiter._pop_next_eligible()
+    assert picked is not None, "a stale user makes room"
+    assert picked[0]["user_id"] == NON_OWNER_ID

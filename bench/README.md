@@ -13,7 +13,7 @@ python bench/capacity.py --message-id <id from BIN_CHANNEL> --chunks 4 --warmup 
 
 Current defaults: `MAX_CONCURRENT_STREAMS_TOTAL=max(16, N)`, `WZGRAM_MAX_READ_AHEAD=max(64, 16 × N)`, `MAX_CONCURRENT_CLIENT_STARTUPS=4`. `MAX_CONCURRENT_STREAMS_TOTAL=0` disables the global cap; wzgram `rate_limits` stays unset (`None`). Overflow returns `429 + Retry-After: 2`; per-client saturation (8 streams) returns `503 + Retry-After: 2`.
 
-Each run logs every bot in again. Pass `--session-dir <private dir>` to keep the sessions and skip that on later runs; the directory then holds credentials, so keep it private and use it from one process at a time.
+Each run logs every bot in again. Pass `--session-dir <dir>` to keep the sessions and skip that on later runs. The directory then holds credentials: a new one is created private, but an existing one keeps its permissions. Use it from one process at a time.
 
 ### Capacity at the 16-stream floor
 
@@ -37,7 +37,7 @@ With 16 admitted streams: read-ahead peaks at 49 (<64), setup at 16, GetFile RPC
 
 ### Player pattern
 
-`--player` replays movi-player 0.4.1's request pattern per viewer: `HEAD`, a 4 MiB range, then 8 MiB ranges with the next one requested halfway through the current one (two in flight at most), and `--seeks` restarts at evenly spaced offsets. In `--pairs`, the second number counts viewers. Each run drops message caches and idle media sessions first, so it measures a cold start; `--affinity both` (default) runs affinity off, then on.
+`--player` replays movi-player 0.4.1's request pattern per viewer: `HEAD`, a 4 MiB range, then 8 MiB ranges with the next one requested halfway through the current one (two in flight at most), and `--seeks` restarts at evenly spaced offsets. In `--pairs`, the second number counts viewers. Each run drops message caches and idle media sessions first, so it measures a cold start.
 
 ```bash
 python bench/capacity.py --message-id <id> --player --player-mib 32 --seeks 3 --pairs "4:1,8:1,8:4"
