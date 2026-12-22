@@ -128,65 +128,23 @@ class TestForceChannelCache:
         assert len(calls) == 2
 
 
-async def test_validate_request_runs_ban_and_auth_reads_together(monkeypatch):
+@pytest.mark.parametrize(("tokens_on", "shorten", "ban_cached", "reads"), [
+    (False, False, True, 0),
+    (True, False, True, 1),
+    (False, True, True, 1),
+    (True, True, False, 1),
+])
+async def test_database_outage_costs_one_timeout(monkeypatch, tokens_on, shorten, ban_cached, reads):
+    """Regression: a prefetch and the check after it each waited for the database to time out."""
     from Thunder.bot.plugins import stream
 
-    monkeypatch.setattr(Var, "TOKEN_ENABLED", False, raising=False)
+    monkeypatch.setattr(Var, "TOKEN_ENABLED", tokens_on, raising=False)
+    monkeypatch.setattr(Var, "SHORTEN_MEDIA_LINKS", shorten)
     monkeypatch.setattr(Var, "FORCE_CHANNEL_ID", None)
-    both_started = asyncio.Event()
-    started: list[str] = []
-    reads: list[str] = []
-
-    async def wait_for_partner(name):
-        started.append(name)
-        reads.append(name)
-        if len(started) == 2:
-            both_started.set()
-        await asyncio.wait_for(both_started.wait(), 1.0)
-
-    async def ban_find(query):
-        await wait_for_partner("ban")
-
-    async def auth_find(query, *args, **kwargs):
-        await wait_for_partner("auth")
-
-    monkeypatch.setattr(db.banned_users_col, "find_one", ban_find)
-    monkeypatch.setattr(db.authorized_users_col, "find_one", auth_find)
-    message = SimpleNamespace(from_user=SimpleNamespace(id=USER))
-    result = await stream.validate_request_common(cast(Any, SimpleNamespace()), cast(Any, message))
-    assert result is Var.SHORTEN_MEDIA_LINKS
-    assert sorted(reads) == ["auth", "ban"]
-
-
-async def test_prefetch_does_not_duplicate_the_auth_outage_error(monkeypatch, caplog):
-    from Thunder.bot.plugins import stream
-
-    monkeypatch.setattr(Var, "TOKEN_ENABLED", False, raising=False)
-    monkeypatch.setattr(Var, "FORCE_CHANNEL_ID", None)
-
-    async def not_banned(query):
-        return None
+    calls = []
 
     async def down(*args, **kwargs):
-        raise RuntimeError("database down")
-
-    monkeypatch.setattr(db.banned_users_col, "find_one", not_banned)
-    monkeypatch.setattr(db.authorized_users_col, "find_one", down)
-    message = SimpleNamespace(from_user=SimpleNamespace(id=USER))
-    result = await stream.validate_request_common(cast(Any, SimpleNamespace()), cast(Any, message))
-    assert result is Var.SHORTEN_MEDIA_LINKS
-    auth_errors = [r for r in caplog.records if "Error in allowed" in r.getMessage()]
-    assert len(auth_errors) == 1
-
-
-async def test_failed_ban_read_is_not_repeated(monkeypatch):
-    """Regression: a database outage made the user wait for two timeouts instead of one."""
-    from Thunder.bot.plugins import stream
-
-    reads = []
-
-    async def down(*args, **kwargs):
-        reads.append(args)
+        calls.append(args)
         raise TimeoutError
 
     async def reply_text(*args, **kwargs):
@@ -194,6 +152,9 @@ async def test_failed_ban_read_is_not_repeated(monkeypatch):
 
     monkeypatch.setattr(db.banned_users_col, "find_one", down)
     monkeypatch.setattr(db.authorized_users_col, "find_one", down)
+    if ban_cached:
+        db._ban_cache.set(USER, None)
     message = SimpleNamespace(from_user=SimpleNamespace(id=USER), reply_text=reply_text)
-    assert await stream.validate_request_common(cast(Any, None), cast(Any, message)) is None
-    assert len(reads) == 2, "one ban read and one authorization read"
+    result = await stream.validate_request_common(cast(Any, None), cast(Any, message))
+    assert result is (None if tokens_on else shorten)
+    assert len(calls) == reads

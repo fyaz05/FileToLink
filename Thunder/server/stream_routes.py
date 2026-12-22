@@ -392,9 +392,12 @@ class _ClientLease:
                 _late_replies[self.client_id] = loop.time() + CLIENT_REST_SECONDS
             return reply
         except asyncio.CancelledError:
-            # The viewer left. On a slow link that says nothing about the client.
-            if loop.time() - started >= ABANDONED_SECONDS and self._patience() <= STALL_SWITCH_SECONDS:
-                self._rest(failures=0)
+            # The viewer left. A slow link may be to blame, so then only the retry goes elsewhere.
+            if loop.time() - started >= ABANDONED_SECONDS:
+                if self._patience() <= STALL_SWITCH_SECONDS:
+                    self._rest(failures=0)
+                else:
+                    _file_affinity.pop(self.message_id, None)
             raise
         finally:
             handle.cancel()
@@ -402,10 +405,10 @@ class _ClientLease:
             if timer.expired():
                 self.stalled_for = loop.time() - started
 
-    def recover(self, window: Deadline) -> bool:
+    def recover(self, window: Deadline, *, blame: bool = True) -> bool:
         """Rest the failed client; True when the request can go on, here or on another client."""
         # Out of time is not broken: the link may be slow, or the window nearly over.
-        if self.stalled_for is None or self.stalled_for >= self._patience() - 0.1:
+        if blame and (self.stalled_for is None or self.stalled_for >= self._patience() - 0.1):
             self._rest(failures=1)
         # uvloop timers can fire early, so a sliver of time left still means the window ended.
         if window.remaining() <= 0.1:
@@ -875,7 +878,8 @@ async def _serve_media_response(
             try:
                 chunk = await lease.fetch(anext(stream), window)
             except StopAsyncIteration:
-                if not lease.recover(window):
+                # The stored size may be wrong, which is no client's fault.
+                if not lease.recover(window, blame=False):
                     break
                 failure = "ended early"
             except _SWITCH_ERRORS as e:
@@ -890,7 +894,8 @@ async def _serve_media_response(
                     f"Client {old_client} {failure} for message {lease.message_id} after "
                     f"{bytes_sent} bytes; continuing on client {lease.client_id}")
                 await _close_media_stream(stream)
-                if lease.stalled_for is not None and not work_loads.get(old_client):
+                own_slot = lease.client_id == old_client
+                if lease.stalled_for is not None and work_loads.get(old_client, 0) <= own_slot:
                     old_streamer.reset_connections()
                 stream = open_stream(lease.message_id)
                 bytes_to_skip = (prepared.start + bytes_sent) % CHUNK_SIZE

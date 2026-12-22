@@ -57,7 +57,7 @@ from Thunder.utils.messages import (
     MSG_PROCESSING_RESULT,
     MSG_PROCESSING_STATUS,
 )
-from Thunder.utils.rate_limiter import handle_rate_limited_request, rate_limiter
+from Thunder.utils.rate_limiter import handle_rate_limited_request
 from Thunder.vars import Var
 
 BATCH_SIZE = 10
@@ -88,12 +88,7 @@ def get_link_buttons(links):
     ]])
 
 async def validate_request_common(client: Client, message: Message) -> bool | None:
-    checks = [check_banned(client, message)]
-    user = message.from_user
-    if user and user.id != Var.OWNER_ID:
-        # Read alongside the ban check for the checks below, which retry it and report a failure.
-        checks.append(rate_limiter.lookup_authorized(user.id))
-    if (await asyncio.gather(*checks, return_exceptions=True))[0] is not True:
+    if not await check_banned(client, message):
         return None
     if not await require_token(client, message):
         return None

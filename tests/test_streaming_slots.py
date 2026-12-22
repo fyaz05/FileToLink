@@ -2079,3 +2079,55 @@ async def test_connections_are_kept_while_another_stream_uses_the_client(bots):
         async with session.get(url) as response:
             assert await response.read() == SWITCH_DATA
     assert (len(broken.calls), broken.resets) == (1, 0)
+
+
+async def test_impatient_viewer_leaves_a_dead_client_even_when_the_link_seems_slow(bots, monkeypatch):
+    """Regression: another client's late reply kept every retry on the same dead bot."""
+    monkeypatch.setattr(sr, "ABANDONED_SECONDS", 0.05)
+    bots(*[_bot() for _ in range(4)])
+    other = sr._ClientLease(2)
+    sr._late_replies[other.client_id] = asyncio.get_running_loop().time() + 60
+    other.progressed(1024)
+    used = []
+    for _ in range(3):
+        lease = sr._ClientLease(1)
+        used.append(lease.client_id)
+        waiting = asyncio.create_task(lease.fetch(asyncio.Event().wait(), Deadline(5)))
+        await asyncio.sleep(0.1)
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        lease.release()
+    other.release()
+    assert len(set(used)) == 3
+    assert sr._client_failures == {}
+
+
+async def test_file_shorter_than_stored_blames_no_client(bots):
+    """Regression: a wrong stored size rested every bot for a minute."""
+    clients = [_bot(0, "short") for _ in range(3)]
+    url = bots(*clients)
+    async with aiohttp.ClientSession() as session:
+        async with session.get(url) as response:
+            assert response.status == 500
+    assert [len(client.calls) for client in clients] == [1, 1, 1]
+    assert sr._client_failures == {}
+
+
+async def test_lone_stalled_client_gets_new_connections_when_the_others_fill_up(bots, monkeypatch):
+    stalled, other = _bot(1, "stall"), _bot()
+    url = bots(stalled, other)
+    recover = sr._ClientLease.recover
+
+    def filled_up(self, window, **kwargs):
+        work_loads[1] = sr.MAX_CONCURRENT_PER_CLIENT
+        return recover(self, window, **kwargs)
+
+    monkeypatch.setattr(sr._ClientLease, "recover", filled_up)
+    async with aiohttp.ClientSession() as session:
+        async with session.get(url) as response:
+            work_loads[1] = 0
+            stalled.good_chunks = None
+            assert await response.read() == SWITCH_DATA
+    assert (len(stalled.calls), stalled.resets, other.calls) == (2, 1, [])
+    work_loads[1] = 0

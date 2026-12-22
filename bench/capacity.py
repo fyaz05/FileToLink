@@ -696,9 +696,10 @@ async def player_viewer(
             if current is not None:
                 results.append((label, await current))
     finally:
-        for task in (previous, current):
-            if task is not None:
-                task.cancel()
+        tasks = [task for task in (previous, current) if task is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
     return results
 
 
@@ -1009,7 +1010,9 @@ async def amain(rt: SimpleNamespace, args: argparse.Namespace) -> int:
                 row = await run_scenario(rt, base_url, args.message_id, target, active_ids,
                                          streams, args.chunks)
             results.append(row)
-            ttfb_key = ("seek_" if args.seeks else "start_") * args.player + "ttfb_p95_s"
+            ttfb_key = "ttfb_p95_s"
+            if args.player:
+                ttfb_key = "seek_ttfb_p95_s" if args.seeks else "start_ttfb_p95_s"
             print(f"done clients={client_count} streams={streams} "
                   f"statuses={format_statuses(row['statuses'])} "
                   f"ttfb_p95={format_seconds(row[ttfb_key])}s",
