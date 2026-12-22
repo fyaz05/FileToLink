@@ -1827,3 +1827,35 @@ async def test_single_client_keeps_the_full_idle_timeout(bots, monkeypatch):
         async with session.get(url) as response:
             assert await response.read() == SWITCH_DATA
     await wait_for_release()
+
+
+async def test_failed_client_rests_for_every_file_then_returns(bots, monkeypatch):
+    """Regression: only the stalled file avoided a bad bot; the next file waited on it too."""
+    clock = [1000.0]
+    monkeypatch.setattr(sr.time, "monotonic", lambda: clock[0])
+    broken, healthy = _bot(0, StreamThrottled(30)), _bot()
+    url = bots(broken, healthy)
+    async with aiohttp.ClientSession() as session:
+        async with session.get(url) as response:
+            assert await response.read() == SWITCH_DATA
+        async with session.get(f"{_origin(url)}/status") as response:
+            assert (await response.json())["resources"]["stream_failures"] == {"0": 1, "1": 0}
+    await wait_for_release()
+
+    other_file = 99
+    assert sr.select_optimal_client(other_file)[0] == 1
+    work_loads[1] = sr.MAX_CONCURRENT_PER_CLIENT
+    assert sr.select_optimal_client(other_file)[0] == 0, "a resting client still serves when the rest are full"
+    work_loads[1] = 0
+    assert sr.select_optimal_client(other_file)[0] == 1, "affinity does not hold a file on a resting client"
+    clock[0] += sr.CLIENT_REST_SECONDS
+    assert sr.select_optimal_client(7)[0] == 0
+
+
+async def test_failures_are_counted_without_another_client(bots):
+    url = bots(_bot(0, StreamThrottled(30)))
+    async with aiohttp.ClientSession() as session:
+        async with session.get(url) as response:
+            assert response.status == 503
+        async with session.get(f"{_origin(url)}/status") as response:
+            assert (await response.json())["resources"]["stream_failures"] == {"0": 1}

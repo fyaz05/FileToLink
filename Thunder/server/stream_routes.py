@@ -8,6 +8,7 @@ import math
 import os
 import re
 import secrets
+import time
 from collections import OrderedDict
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
@@ -53,6 +54,8 @@ STREAM_CLOSE_TIMEOUT_SECONDS = 5
 # A bot silent for this long hands its stream to another. Measured with 16 streams on 8 bots:
 # 10s switched needlessly and cost throughput; the total pause must stay under players' ~30s timeout.
 STALL_SWITCH_SECONDS = 15
+# Any bot can fail and recover, so a failing one is only picked last, and only this long.
+CLIENT_REST_SECONDS = 60
 _SWITCH_ERRORS = (
     StreamThrottled, StreamRetryable, *TRANSIENT_STREAM_ERRORS, *FLOOD_WAIT_ERRORS)
 MAX_TELEGRAM_MESSAGE_ID = 2_147_483_647
@@ -88,6 +91,8 @@ streamers = {}
 _client_last_used: dict[int, int] = {}
 _selection_sequence = 0
 _file_affinity: OrderedDict[int, int] = OrderedDict()
+# client ID -> (failed streams since start, monotonic end of its rest)
+_client_failures: dict[int, tuple[int, float]] = {}
 
 HEADERS_SENT_KEY = web.RequestKey("thunder_media_headers_sent", bool)
 
@@ -96,13 +101,15 @@ def reset_selection_state() -> None:
     global _selection_sequence
     _client_last_used.clear()
     _file_affinity.clear()
+    _client_failures.clear()
     _selection_sequence = 0
 
 
 def forget_client(client_id: int) -> None:
-    """Drop cached streamer, tie-break, and affinity state for a removed client."""
+    """Drop cached streamer and selection state for a removed client."""
     streamers.pop(client_id, None)
     _client_last_used.pop(client_id, None)
+    _client_failures.pop(client_id, None)
     for key in [key for key, cid in _file_affinity.items() if cid == client_id]:
         del _file_affinity[key]
 
@@ -188,6 +195,14 @@ async def _load_canonical_record(secure_hash: str) -> dict:
     return record
 
 
+def _is_resting(cid: int) -> bool:
+    return time.monotonic() < _client_failures.get(cid, (0, 0.0))[1]
+
+
+def _selection_key(cid: int, load: int) -> tuple[bool, int, int]:
+    return _is_resting(cid), load, _client_last_used.get(cid, 0)
+
+
 def _inspect_work_loads() -> tuple[int, int, int, int | None]:
     """Single-pass scan returning (total, min_load, max_load, best_client_id)."""
     total = 0
@@ -195,7 +210,7 @@ def _inspect_work_loads() -> tuple[int, int, int, int | None]:
     max_load = 0
     first = True
     best_cid: int | None = None
-    best_key: tuple[int, int] | None = None
+    best_key: tuple[bool, int, int] | None = None
     for cid, load in work_loads.items():
         total += load
         if first:
@@ -207,7 +222,7 @@ def _inspect_work_loads() -> tuple[int, int, int, int | None]:
             if load > max_load:
                 max_load = load
         if load < MAX_CONCURRENT_PER_CLIENT:
-            key = (load, _client_last_used.get(cid, 0))
+            key = _selection_key(cid, load)
             if best_key is None or key < best_key:
                 best_key = key
                 best_cid = cid
@@ -241,7 +256,7 @@ def _affine_client(affinity_key: int | None, min_load: int) -> int | None:
     if affinity_key is None:
         return None
     cid = _file_affinity.get(affinity_key)
-    if cid is None:
+    if cid is None or _is_resting(cid):
         return None
     load = work_loads.get(cid)
     if load is None or load >= MAX_CONCURRENT_PER_CLIENT or load > min_load + AFFINITY_LOAD_SLACK:
@@ -291,16 +306,18 @@ class _ClientLease:
 
     def _alternate(self) -> int | None:
         candidates = [
-            (load, _client_last_used.get(cid, 0), cid) for cid, load in work_loads.items()
+            (_selection_key(cid, load), cid) for cid, load in work_loads.items()
             if cid not in self._tried and load < MAX_CONCURRENT_PER_CLIENT
         ]
-        return min(candidates)[2] if candidates else None
+        return min(candidates)[1] if candidates else None
 
     def can_switch(self) -> bool:
         return self._alternate() is not None
 
     def switch(self) -> bool:
-        """Move to the least-loaded client not tried since the last progress."""
+        """Rest the failed client and move to the best one not tried since the last progress."""
+        failures = _client_failures.get(self.client_id, (0, 0.0))[0]
+        _client_failures[self.client_id] = failures + 1, time.monotonic() + CLIENT_REST_SECONDS
         client_id = self._alternate()
         if client_id is None:
             return False
@@ -956,7 +973,8 @@ async def status_endpoint(request):
         },
         "resources": {
             "total_workload": total_load,
-            "workload_distribution": workload_distribution
+            "workload_distribution": workload_distribution,
+            "stream_failures": {str(cid): _client_failures.get(cid, (0, 0.0))[0] for cid in sorted(work_loads)},
         }
     }
     if configuration is not None:

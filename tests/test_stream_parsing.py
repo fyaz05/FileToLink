@@ -698,9 +698,11 @@ class TestGetStreamer:
         streamer = sr.get_streamer(1)
         sr._client_last_used[1] = 7
         sr._file_affinity.update({10: 1, 11: 2, 12: 1})
+        sr._client_failures[1] = (3, 0.0)
         sr.forget_client(1)
         assert 1 not in sr.streamers
         assert 1 not in sr._client_last_used
         assert sr._file_affinity == {11: 2}
+        assert 1 not in sr._client_failures
         assert sr.get_streamer(1) is not streamer
         assert sr.get_streamer(1).client is client

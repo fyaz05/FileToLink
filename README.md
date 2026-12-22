@@ -184,7 +184,7 @@ Read by wzgram from the environment; restart after changes. `WZGRAM_MAX_READ_AHE
 
 Thunder uses `max_concurrent_transmissions=1000` and leaves wzgram `rate_limits` unset. Admission allows 8 streams per client (`503 + Retry-After`) and up to `MAX_CONCURRENT_STREAMS_TOTAL` process-wide (`429 + Retry-After`, `0` disables). With the 16-stream minimum cap, global `429` needs at least 3 active clients.
 
-Requests for one file stay on the client that last served it while its load allows. If that client delivers nothing for 15 seconds or fails, the stream continues on another client from the same byte.
+Requests for one file stay on the client that last served it while its load allows. If that client delivers nothing for 15 seconds or fails, the stream continues on another client from the same byte. The failed client is picked last for 60 seconds, and `resources.stream_failures` in `/status` counts such failures per client since start.
 
 **Tuning:** defaults scale with configured token count `N` (primary plus valid `MULTI_TOKEN` slots): stream cap `max(16, N)`, read-ahead `max(64, 16 × N)`. Set `auto` or leave unset for this; set a number to override. Each token sustains about `15 MiB/s`; size tokens to the link (`≈ link MiB/s / 15`). Short 4-chunk requests use ~3 read-ahead slots; long streams use ~15, so auto fits one long stream per token (`80`/`160`/`240`/`400`/`768` for 5/10/15/25/48 tokens).
 
