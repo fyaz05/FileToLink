@@ -76,7 +76,7 @@ class FakeClient:
         self._resolved_peer = chat_id
         return raw.types.InputPeerChannel(channel_id=abs(chat_id), access_hash=1)
 
-    async def invoke(self, rpc, sleep_threshold=None):
+    async def invoke(self, rpc, sleep_threshold=None, **_kwargs):
         self.message_calls.append((self._resolved_peer, [m.id for m in getattr(rpc, "id", [])]))
         self.sleep_thresholds.append(sleep_threshold)
         if self._messages_error:
@@ -652,7 +652,7 @@ async def test_secondary_member_and_history_checks_overlap():
                 pass
             return await super().get_chat_member(chat_id, user_id)
 
-        async def invoke(self, rpc, sleep_threshold=None):
+        async def invoke(self, rpc, sleep_threshold=None, **_kwargs):
             history_started.set()
             return await super().invoke(rpc, sleep_threshold)
 
@@ -669,7 +669,7 @@ async def test_secondary_member_and_history_checks_overlap():
 )
 async def test_secondary_member_failure_makes_no_history_call(monkeypatch, error, status):
     class NoHistoryClient(FakeClient):
-        async def invoke(self, rpc, sleep_threshold=None):
+        async def invoke(self, rpc, sleep_threshold=None, **_kwargs):
             raise AssertionError("a decisive member result must not call history")
 
     created = []
@@ -696,7 +696,7 @@ async def test_secondary_member_failure_cancels_blocked_history():
             await asyncio.wait_for(history_started.wait(), timeout=0.5)
             return chat_member(ChatMemberStatus.MEMBER)
 
-        async def invoke(self, rpc, sleep_threshold=None):
+        async def invoke(self, rpc, sleep_threshold=None, **_kwargs):
             history_started.set()
             await asyncio.Event().wait()
 
@@ -719,7 +719,7 @@ async def test_secondary_member_failure_cancels_blocked_history():
 )
 async def test_secondary_history_failures_keep_their_classification(error, status, fragment):
     class HistoryErrorClient(FakeClient):
-        async def invoke(self, rpc, sleep_threshold=None):
+        async def invoke(self, rpc, sleep_threshold=None, **_kwargs):
             raise error
 
     client = HistoryErrorClient(member_result=chat_member(ChatMemberStatus.ADMINISTRATOR))
@@ -733,7 +733,7 @@ async def test_secondary_check_outer_cancellation_propagates():
     started = asyncio.Event()
 
     class BlockingHistoryClient(FakeClient):
-        async def invoke(self, rpc, sleep_threshold=None):
+        async def invoke(self, rpc, sleep_threshold=None, **_kwargs):
             started.set()
             await asyncio.Event().wait()
 
@@ -748,7 +748,7 @@ async def test_secondary_check_outer_cancellation_propagates():
 
 async def test_secondary_history_cancelled_error_propagates():
     class CancellingHistoryClient(FakeClient):
-        async def invoke(self, rpc, sleep_threshold=None):
+        async def invoke(self, rpc, sleep_threshold=None, **_kwargs):
             raise asyncio.CancelledError
 
     client = CancellingHistoryClient(member_result=chat_member(ChatMemberStatus.ADMINISTRATOR))

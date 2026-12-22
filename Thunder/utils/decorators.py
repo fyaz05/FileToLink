@@ -69,7 +69,7 @@ async def require_token(client, message: Message):
             return True
 
         user_id = message.from_user.id
-        if user_id == Var.OWNER_ID or await allowed(user_id) or await check(user_id):
+        if await check(user_id):
             return True
 
         temp_token_string = None

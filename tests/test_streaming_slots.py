@@ -1714,6 +1714,10 @@ class PatternStreamer:
         self.failure = failure
         self.calls = []
         self.closed = 0
+        self.resets = 0
+
+    def reset_connections(self):
+        self.resets += 1
 
     async def stream_file(self, media_ref, offset=0, limit=0, budget=None, max_flood_wait=None,
                           deadline=None, expected_unique_id=None):
@@ -1780,6 +1784,7 @@ async def test_stream_continues_on_another_client(bots, good_chunks, failure):
         async with session.get(url, headers={"Range": "bytes=0-9"}) as response:
             assert await response.read() == SWITCH_DATA[:10]
     assert len(broken.calls) == 1, "later requests for the file stay on the healthy client"
+    assert broken.resets == (failure == "stall"), "a silent bot's connections are replaced"
     await wait_for_release()
     assert work_loads == {0: 0, 1: 0}
 
@@ -1884,24 +1889,6 @@ async def test_fallback_lookup_moves_to_another_client(server, monkeypatch, mode
     await wait_for_release()
 
 
-async def test_second_silent_client_is_given_up_sooner_until_progress(bots, monkeypatch):
-    bots(_bot(), _bot(), _bot())
-    monkeypatch.setattr(sr, "STALL_SWITCH_SECONDS", 15)
-    monkeypatch.setattr(sr, "NEXT_STALL_SWITCH_SECONDS", 8)
-    lease = sr._ClientLease(1)
-    window = Deadline(60)
-    assert lease.fetch_wait(60) == 15
-    assert lease.recover(window)
-    assert lease.fetch_wait(60) == 8
-    assert lease.fetch_wait(3) == 3
-    assert lease.recover(window)
-    assert lease.fetch_wait(60) == 60, "the last client gets all the time left"
-    lease.progressed()
-    assert lease.fetch_wait(60) == 15
-    lease.release()
-    assert not any(work_loads.values())
-
-
 async def test_removed_client_leaves_no_failure_record(bots):
     bots(_bot(), _bot())
     lease = sr._ClientLease(1)
@@ -1910,51 +1897,6 @@ async def test_removed_client_leaves_no_failure_record(bots):
     sr.forget_client(removed)
     assert lease.recover(Deadline(60))
     assert sr._client_failures == {}
-    lease.release()
-
-
-async def test_stream_is_not_reopened_when_the_timer_fires_early(bots, monkeypatch):
-    """Regression: uvloop fires timers slightly early, which reopened a stream that had timed out."""
-    monkeypatch.setattr(sr._ClientLease, "fetch_wait", lambda self, remaining: remaining - 0.05)
-    monkeypatch.setattr(Var, "STREAM_IDLE_TIMEOUT", 1)
-    stalled = _bot(1, "stall")
-    url = bots(stalled)
-    async with aiohttp.ClientSession() as session:
-        with pytest.raises(aiohttp.ClientPayloadError):
-            async with session.get(url) as response:
-                await response.read()
-    assert len(stalled.calls) == 1
-    await wait_for_release()
-
-
-async def test_stall_reopens_on_the_same_client_when_the_others_filled_up(bots):
-    class FillsOther(PatternStreamer):
-        async def stream_file(self, *args, **kwargs):
-            work_loads[1] = sr.MAX_CONCURRENT_PER_CLIENT if self.calls else work_loads[1]
-            async for chunk in super().stream_file(*args, **kwargs):
-                yield chunk
-                if len(self.calls) == 1 and chunk == SWITCH_DATA[CHUNK:2 * CHUNK]:
-                    asyncio.get_running_loop().call_later(
-                        0.05, work_loads.__setitem__, 1, sr.MAX_CONCURRENT_PER_CLIENT)
-
-    stalled, other = FillsOther(SWITCH_DATA, CHUNK, 2, "stall"), _bot()
-    url = bots(stalled, other)
-    async with aiohttp.ClientSession() as session:
-        async with session.get(url) as response:
-            assert await response.read() == SWITCH_DATA
-    assert (len(stalled.calls), other.calls) == (2, [])
-    work_loads[1] = 0
-    await wait_for_release()
-
-
-async def test_client_cut_short_by_the_window_is_not_blamed(bots):
-    """Regression: the last client got the window's leftover moments and was rested for it."""
-    bots(_bot(), _bot(), _bot())
-    lease = sr._ClientLease(1)
-    first = lease.client_id
-    assert lease.recover(Deadline(60), stalled_for=0.2)
-    assert not lease.recover(Deadline(0), stalled_for=0.1)
-    assert set(sr._client_failures) == {first}
     lease.release()
 
 
@@ -1993,10 +1935,73 @@ async def test_first_stream_checks_the_stored_file_identity(bots):
     await wait_for_release()
 
 
-async def test_switching_works_with_the_shortest_idle_timeout(bots, monkeypatch):
-    monkeypatch.setattr(Var, "STREAM_IDLE_TIMEOUT", 1)
-    url = bots(_bot(2, ConnectionResetError("lost")), _bot())
-    async with aiohttp.ClientSession() as session:
-        async with session.get(url) as response:
-            assert await response.read() == SWITCH_DATA
-    await wait_for_release()
+async def _silent(lease, window=5.0):
+    """Seconds the lease waited on a reply that never comes."""
+    started = asyncio.get_running_loop().time()
+    with pytest.raises(TimeoutError):
+        await lease.fetch(asyncio.Event().wait(), Deadline(window))
+    return asyncio.get_running_loop().time() - started
+
+
+async def test_silence_is_judged_sooner_for_a_replacement(bots, monkeypatch):
+    bots(_bot(), _bot(), _bot())
+    monkeypatch.setattr(sr, "STALL_SWITCH_SECONDS", 0.4)
+    monkeypatch.setattr(sr, "NEXT_STALL_SWITCH_SECONDS", 0.1)
+    lease = sr._ClientLease(1)
+    assert await _silent(lease) == pytest.approx(0.4, abs=0.1)
+    assert lease.recover(Deadline(5))
+    assert await _silent(lease) == pytest.approx(0.1, abs=0.08)
+    assert lease.recover(Deadline(5))
+    assert await _silent(lease, 0.6) == pytest.approx(0.6, abs=0.1), "the last client gets all the time left"
+    lease.release()
+    assert not sr._leases
+
+
+@pytest.mark.parametrize("evidence", ["silent", "late"])
+async def test_slow_link_does_not_switch_or_blame_clients(bots, evidence):
+    """Regression: on a slow link every bot looked silent, and switching made downloads fail."""
+    bots(_bot(), _bot(), _bot())
+    now = asyncio.get_running_loop().time()
+    mine, *others = [sr._ClientLease(i) for i in range(3)]
+    for other in others:
+        if evidence == "silent":
+            other._silent_since = now - 60
+        else:
+            sr._late_replies[other.client_id] = now + 60
+    assert await _silent(mine, 0.6) == pytest.approx(0.6, abs=0.1)
+    assert not mine.recover(Deadline(0))
+    assert sr._client_failures == {}
+    for lease in (mine, *others):
+        lease.release()
+
+
+async def test_one_silent_client_is_replaced_while_the_others_deliver(bots):
+    bots(_bot(), _bot(), _bot(), _bot())
+    leases = [sr._ClientLease(i) for i in range(4)]
+    leases[1]._silent_since = asyncio.get_running_loop().time() - 60
+    assert await _silent(leases[0]) < 1, "one other silent bot of three is no slow link"
+    assert leases[0].recover(Deadline(5))
+    assert set(sr._client_failures) == {0}
+    for lease in leases:
+        lease.release()
+
+
+async def test_late_reply_is_kept_and_remembered_as_a_slow_link(bots):
+    bots(_bot(), _bot())
+    lease = sr._ClientLease(1)
+    work_loads[1] = sr.MAX_CONCURRENT_PER_CLIENT
+    assert await lease.fetch(asyncio.sleep(0.3, "reply"), Deadline(5)) == "reply"
+    assert lease.client_id in sr._late_replies
+    lease.release()
+
+
+async def test_window_end_is_final_and_blames_no_client_cut_short(bots):
+    bots(_bot(), _bot(), _bot())
+    lease = sr._ClientLease(1)
+    first = lease.client_id
+    lease.stalled_for = 0.2
+    assert lease.recover(Deadline(5))
+    lease.stalled_for = 0.1
+    assert not lease.recover(Deadline(0.05)), "uvloop can fire the window's timer slightly early"
+    assert set(sr._client_failures) == {first}, "a client cut short by the window is not blamed"
+    lease.release()

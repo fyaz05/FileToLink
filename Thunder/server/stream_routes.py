@@ -51,14 +51,14 @@ routes = web.RouteTableDef()
 MAX_CONCURRENT_PER_CLIENT = 8
 OVERLOAD_RETRY_AFTER_SECONDS = 2
 STREAM_CLOSE_TIMEOUT_SECONDS = 5
-# A bot silent for this long hands its stream to another. Measured with 16 streams on 8 bots:
-# 10s switched needlessly and cost throughput; the total pause must stay under players' ~30s timeout.
+# A bot silent for this long, while the others deliver, hands its stream to another. The total
+# pause must stay under players' ~30s timeout.
 STALL_SWITCH_SECONDS = 15
 # The viewer has already waited once, so a replacement that is silent too gets less time.
 NEXT_STALL_SWITCH_SECONDS = 8
 # Any bot can fail and recover, so a failing one is only picked last, and only this long.
 CLIENT_REST_SECONDS = 60
-_SWITCH_ERRORS = (StreamThrottled, StreamRetryable, *RETRYABLE_STREAM_ERRORS)
+_SWITCH_ERRORS = (StreamRetryable, *RETRYABLE_STREAM_ERRORS)
 MAX_TELEGRAM_MESSAGE_ID = 2_147_483_647
 RANGE_SPEC_REGEX = re.compile(r"^(?P<start>[0-9]*)-(?P<end>[0-9]*)$")
 VALID_PUBLIC_HASH_REGEX = re.compile(rf"^[0-9a-f]{{{PUBLIC_HASH_LENGTH}}}\Z")
@@ -94,6 +94,8 @@ _selection_sequence = 0
 _file_affinity: OrderedDict[int, int] = OrderedDict()
 # client ID -> (failed streams since start, monotonic end of its rest)
 _client_failures: dict[int, tuple[int, float]] = {}
+# client ID -> loop time until which a reply that came late counts as evidence of a slow link
+_late_replies: dict[int, float] = {}
 
 HEADERS_SENT_KEY = web.RequestKey("thunder_media_headers_sent", bool)
 
@@ -103,6 +105,7 @@ def reset_selection_state() -> None:
     _client_last_used.clear()
     _file_affinity.clear()
     _client_failures.clear()
+    _late_replies.clear()
     _selection_sequence = 0
 
 
@@ -111,6 +114,7 @@ def forget_client(client_id: int) -> None:
     streamers.pop(client_id, None)
     _client_last_used.pop(client_id, None)
     _client_failures.pop(client_id, None)
+    _late_replies.pop(client_id, None)
     for key in [key for key, cid in _file_affinity.items() if cid == client_id]:
         del _file_affinity[key]
 
@@ -299,10 +303,12 @@ def select_optimal_client(affinity_key: int | None = None) -> tuple[int, ByteStr
 class _ClientLease:
     """One request's stream slot, movable to another client when its bot stops delivering."""
 
-    __slots__ = ("message_id", "client_id", "streamer", "_slot", "_tried")
+    __slots__ = ("message_id", "client_id", "streamer", "stalled_for", "_silent_since", "_slot", "_tried")
 
     def __init__(self, message_id: int) -> None:
         self.message_id = message_id
+        self.stalled_for: float | None = None
+        self._silent_since: float | None = None
         self._take(*select_optimal_client(message_id))
         self._tried = {self.client_id}
 
@@ -311,6 +317,7 @@ class _ClientLease:
         self.streamer = streamer
         self._slot = streamers.get(client_id)
         work_loads[client_id] += 1
+        _leases.add(self)
 
     def _alternate(self) -> int | None:
         candidates = [
@@ -319,30 +326,65 @@ class _ClientLease:
         ]
         return min(candidates)[1] if candidates else None
 
-    def fetch_wait(self, remaining: float) -> float:
-        """How long to wait for this client; all of `remaining` when no other can take over."""
-        if not any(cid not in self._tried and load < MAX_CONCURRENT_PER_CLIENT
-                   for cid, load in work_loads.items()):
-            return remaining
-        first = len(self._tried) == 1
-        return min(remaining, STALL_SWITCH_SECONDS if first else NEXT_STALL_SWITCH_SECONDS)
+    def _link_is_slow(self) -> bool:
+        """Whether most other busy clients are silent or late too: the link is at fault, not a bot.
 
-    def recover(self, window: Deadline, *, stalled_for: float | None = None) -> bool:
-        """Rest the failed client; True when the request can go on, here or on another client.
-
-        `stalled_for` is how long a silent client was given; None when it failed outright.
+        Slow links deliver in bursts, so a late reply counts for a while after it arrives.
         """
-        # A replacement cut short by the window has not shown that it is broken.
-        cut_short = (stalled_for is not None and stalled_for < NEXT_STALL_SWITCH_SECONDS
-                     and len(self._tried) > 1)
-        if self.client_id in work_loads and not cut_short:
+        now = asyncio.get_running_loop().time()
+        others = [lease for lease in _leases if lease.client_id != self.client_id]
+        slow = {lease.client_id for lease in others
+                if now < _late_replies.get(lease.client_id, 0)
+                or (lease._silent_since is not None
+                    and now - lease._silent_since >= NEXT_STALL_SWITCH_SECONDS)}
+        return bool(slow) and 2 * len(slow) >= len({lease.client_id for lease in others})
+
+    async def fetch[T](self, call: Awaitable[T], window: Deadline) -> T:
+        """Await one Telegram reply within `window`, giving up early on a bot that alone is silent.
+
+        A reply that is only slow must not be cancelled: Telegram sends it anyway, so asking
+        another client for it would load a slow link twice.
+        """
+        loop = asyncio.get_running_loop()
+        started = self._silent_since = loop.time()
+        self.stalled_for = None
+        timer = asyncio.timeout(window.remaining())
+
+        def check() -> None:
+            nonlocal handle
+            if self._alternate() is not None and not self._link_is_slow():
+                timer.reschedule(loop.time())
+            else:
+                handle = loop.call_later(1, check)
+
+        handle = loop.call_later(
+            STALL_SWITCH_SECONDS if len(self._tried) == 1 else NEXT_STALL_SWITCH_SECONDS, check)
+        try:
+            async with timer:
+                reply = await call
+            if loop.time() - started >= NEXT_STALL_SWITCH_SECONDS:
+                _late_replies[self.client_id] = loop.time() + CLIENT_REST_SECONDS
+            return reply
+        finally:
+            handle.cancel()
+            self._silent_since = None
+            if timer.expired():
+                self.stalled_for = loop.time() - started
+
+    def recover(self, window: Deadline) -> bool:
+        """Rest the failed client; True when the request can go on, here or on another client."""
+        stalled = self.stalled_for is not None
+        # Neither a slow link nor a replacement cut short by the window shows a broken bot.
+        blameless = stalled and (self._link_is_slow() or (
+            len(self._tried) > 1 and self.stalled_for < NEXT_STALL_SWITCH_SECONDS))
+        if self.client_id in work_loads and not blameless:
             _client_failures[self.client_id] = (
                 _failure_state(self.client_id)[0] + 1, time.monotonic() + CLIENT_REST_SECONDS)
         # uvloop timers can fire early, so a sliver of time left still means the window ended.
         if window.remaining() <= 0.1:
             return False
-        # The others may have filled up while this client stalled; go on here then.
-        return self._switch() or stalled_for is not None
+        # The others may have filled up since the timer fired; go on here then.
+        return self._switch() or stalled
 
     def _switch(self) -> bool:
         client_id = self._alternate()
@@ -359,9 +401,13 @@ class _ClientLease:
         self._tried = {self.client_id}
 
     def release(self) -> None:
+        _leases.discard(self)
         # A replaced or removed client's load was reset with it.
         if self.client_id in work_loads and streamers.get(self.client_id) is self._slot:
             work_loads[self.client_id] = max(0, work_loads[self.client_id] - 1)
+
+
+_leases: set[_ClientLease] = set()
 
 
 def get_content_disposition(query: Mapping[str, str]) -> str:
@@ -791,24 +837,20 @@ async def _serve_media_response(
     window = deadline
     try:
         while True:
-            remaining = window.remaining()
-            if remaining <= 0:
+            if window.remaining() <= 0:
                 raise TimeoutError("no media chunk arrived in time")
 
-            old_client = lease.client_id
-            wait = lease.fetch_wait(remaining)
-            timer = asyncio.timeout(wait)
+            old_client, old_streamer = lease.client_id, lease.streamer
             try:
-                async with timer:
-                    chunk = await anext(stream)
+                chunk = await lease.fetch(anext(stream), window)
             except StopAsyncIteration:
                 if not lease.recover(window):
                     break
                 failure = "ended early"
             except _SWITCH_ERRORS as e:
-                if not lease.recover(window, stalled_for=wait if timer.expired() else None):
+                if not lease.recover(window):
                     raise
-                failure = "stalled" if timer.expired() else type(e).__name__
+                failure = "stalled" if lease.stalled_for is not None else type(e).__name__
             else:
                 failure = None
 
@@ -817,6 +859,8 @@ async def _serve_media_response(
                     f"Client {old_client} {failure} for message {lease.message_id} after "
                     f"{bytes_sent} bytes; continuing on client {lease.client_id}")
                 await _close_media_stream(stream)
+                if lease.stalled_for is not None and not work_loads.get(old_client):
+                    old_streamer.reset_connections()
                 stream = open_stream(lease.message_id)
                 bytes_to_skip = (prepared.start + bytes_sent) % CHUNK_SIZE
                 continue
@@ -1185,25 +1229,21 @@ async def _deliver_fallback_media(
             budget = FloodBudget()
             # resolve_peer() has no flood threshold of its own; the deadline is the
             # only wall-clock bound when the peer is not cached yet.
-            remaining = deadline.remaining()
-            if remaining <= 0:
+            if deadline.remaining() <= 0:
                 raise TimeoutError("the setup deadline expired before the metadata fetch")
             old_client = lease.client_id
-            wait = lease.fetch_wait(remaining)
-            timer = asyncio.timeout(wait)
             try:
-                async with timer:
-                    target = await lease.streamer.get_message(
-                        message_id,
-                        budget,
-                        max_flood_wait=float(Var.STREAM_IDLE_TIMEOUT),
-                        deadline=deadline,
-                    )
+                target = await lease.fetch(lease.streamer.get_message(
+                    message_id,
+                    budget,
+                    max_flood_wait=float(Var.STREAM_IDLE_TIMEOUT),
+                    deadline=deadline,
+                ), deadline)
                 break
             except _SWITCH_ERRORS as e:
-                if not lease.recover(deadline, stalled_for=wait if timer.expired() else None):
+                if not lease.recover(deadline):
                     raise
-                failure = "stalled" if timer.expired() else type(e).__name__
+                failure = "stalled" if lease.stalled_for is not None else type(e).__name__
                 logger.warning(
                     f"Client {old_client} {failure} looking up message {message_id}; "
                     f"trying client {lease.client_id}")

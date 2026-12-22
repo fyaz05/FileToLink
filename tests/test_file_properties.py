@@ -2,7 +2,7 @@
 import ast
 import asyncio
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import pytest
 from pyrogram import raw
@@ -10,6 +10,7 @@ from pyrogram.client import Client
 from pyrogram.errors import FloodWait
 from pyrogram.types import Message
 
+from Thunder.utils import file_properties
 from Thunder.utils.file_properties import (
     as_messages,
     fetch_message,
@@ -63,7 +64,7 @@ class RecordingClient:
     async def resolve_peer(self, chat_id):
         return raw.types.InputPeerChannel(channel_id=abs(chat_id), access_hash=1)
 
-    async def invoke(self, rpc, sleep_threshold=None):
+    async def invoke(self, rpc, sleep_threshold=None, **_kwargs):
         self.invokes.append((rpc, sleep_threshold))
         if self.error:
             raise self.error
@@ -106,7 +107,7 @@ async def test_a_slow_peer_resolution_is_bounded_by_the_deadline():
         async def resolve_peer(self, chat_id):
             await asyncio.sleep(10)
 
-        async def invoke(self, rpc, sleep_threshold=None):
+        async def invoke(self, rpc, sleep_threshold=None, **_kwargs):
             raise AssertionError("must not reach the invoke after a peer timeout")
 
     with pytest.raises(TimeoutError):
@@ -142,7 +143,7 @@ async def test_fetch_messages_fails_fast_when_deadline_expired():
         async def resolve_peer(self, chat_id):
             raise AssertionError("must not resolve a peer after deadline expired")
 
-        async def invoke(self, rpc, sleep_threshold=None):
+        async def invoke(self, rpc, sleep_threshold=None, **_kwargs):
             raise AssertionError("must not invoke after deadline expired")
 
     with pytest.raises(TimeoutError):
@@ -161,3 +162,25 @@ async def test_fetch_messages_chunks_requests_at_200_ids():
         ids[400:],
     ]
     assert len(messages) == 3
+
+
+async def test_stream_lookup_times_out_before_the_stall_switch():
+    """Regression: the switch cancelled lookups before wzgram's timeout could reconnect a dead session."""
+    from Thunder.server.stream_routes import STALL_SWITCH_SECONDS
+    from Thunder.utils.flood_wait import Deadline
+
+    timeouts = []
+
+    class Recorder:
+        me = None
+
+        async def resolve_peer(self, _chat_id):
+            return raw.types.InputPeerChannel(channel_id=1, access_hash=1)
+
+        async def invoke(self, _rpc, sleep_threshold=None, **kwargs):
+            timeouts.append(kwargs["timeout"])
+            raise ConnectionResetError
+
+    with pytest.raises(ConnectionResetError):
+        await file_properties.fetch_message(cast(Any, Recorder()), -1001, 1, deadline=Deadline(60))
+    assert timeouts[0] < STALL_SWITCH_SECONDS

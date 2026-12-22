@@ -167,7 +167,7 @@ class ByteStreamer:
         '_eviction_seq',
         '_evicted_floor',
         '_active_fetches',
-        '_inflight_messages',
+        '_reset_task',
     )
 
     def __init__(self, client: Client) -> None:
@@ -178,7 +178,7 @@ class ByteStreamer:
         self._eviction_seq = 0
         self._evicted_floor = 0
         self._active_fetches: dict[int, int] = {}
-        self._inflight_messages: dict[int, asyncio.Task[Message]] = {}
+        self._reset_task: asyncio.Task[None] | None = None
 
     def _message_generation(self, message_id: int) -> int:
         return self._cache_generations.get(message_id, self._evicted_floor)
@@ -204,8 +204,7 @@ class ByteStreamer:
         if message_id is None:
             return
         had_cache = self._message_cache.pop(message_id, None) is not None
-        had_inflight = self._inflight_messages.pop(message_id, None) is not None
-        if had_cache or had_inflight or message_id in self._active_fetches:
+        if had_cache or message_id in self._active_fetches:
             self._eviction_seq += 1
             self._cache_generations[message_id] = self._eviction_seq
             self._cache_generations.move_to_end(message_id)
@@ -272,27 +271,22 @@ class ByteStreamer:
         cached = self._cached_message(message_id)
         if cached is not None:
             return cached
-        active_budget = budget or FloodBudget()
-        if budget is not None or max_flood_wait is not None or deadline is not None:
-            return await self._fetch_message_uncached(
-                message_id, active_budget, max_flood_wait=max_flood_wait, deadline=deadline
-            )
-        task = self._inflight_messages.get(message_id)
-        if task is None or task.done():
-            task = asyncio.create_task(
-                self._fetch_message_uncached(message_id, active_budget),
-                name=f"fetch_message_{message_id}",
-            )
-            self._inflight_messages[message_id] = task
+        return await self._fetch_message_uncached(
+            message_id, budget or FloodBudget(), max_flood_wait=max_flood_wait, deadline=deadline)
 
-            def _cleanup(done: asyncio.Task[Message]) -> None:
-                if self._inflight_messages.get(message_id) is done:
-                    self._inflight_messages.pop(message_id, None)
-                if not done.cancelled():
-                    done.exception()
+    def reset_connections(self) -> None:
+        """Close idle media sessions in the background, so a dead one is not used again.
 
-            task.add_done_callback(_cleanup)
-        return await asyncio.shield(task)
+        wzgram replaces a silent session only after a 60s request timeout, which a switched
+        stream never reaches.
+        """
+        async def reset() -> None:
+            try:
+                await self.client.reap_media_sessions(idle_timeout=0)
+            except Exception as e:
+                logger.debug(f"Media session reset failed: {type(e).__name__}", exc_info=True)
+
+        self._reset_task = asyncio.create_task(reset(), name="media_session_reset")
 
     async def stream_file(
         self,
