@@ -60,6 +60,13 @@ NEXT_STALL_SWITCH_SECONDS = 8
 # first piece is complete. With some margin, this is what a healthy bot may need to deliver.
 SLOW_LINK_BYTES_PER_STREAM = 20 * 1024 * 1024
 RATE_WINDOW_SECONDS = 30
+# Beyond this many streams per bot, wzgram's request limits keep a healthy bot's silence from growing.
+MAX_SLOW_STREAMS_PER_CLIENT = 3
+# Patience when no viewer receives anything, so the speed is unknown.
+DEAD_LINK_SECONDS = 45
+# Some players give up after about 8s. Silence this long before a viewer leaves rests the client,
+# so the retry goes to another one.
+ABANDONED_SECONDS = 5
 # Any bot can fail and recover, so a failing one is only picked last, and only this long.
 CLIENT_REST_SECONDS = 60
 _SWITCH_ERRORS = (StreamRetryable, *RETRYABLE_STREAM_ERRORS)
@@ -347,8 +354,14 @@ class _ClientLease:
             return patience
         sent = sum(size for when, size in _delivered if now - when <= RATE_WINDOW_SECONDS)
         if not sent:
-            return math.inf
-        return max(patience, SLOW_LINK_BYTES_PER_STREAM * len(_leases) * RATE_WINDOW_SECONDS / sent)
+            return DEAD_LINK_SECONDS
+        streams = min(len(_leases), MAX_SLOW_STREAMS_PER_CLIENT * len(work_loads))
+        return max(patience, SLOW_LINK_BYTES_PER_STREAM * streams * RATE_WINDOW_SECONDS / sent)
+
+    def _rest(self, failures: int) -> None:
+        if self.client_id in work_loads:
+            _client_failures[self.client_id] = (
+                _failure_state(self.client_id)[0] + failures, time.monotonic() + CLIENT_REST_SECONDS)
 
     async def fetch[T](self, call: Awaitable[T], window: Deadline) -> T:
         """Await one Telegram reply within `window`, giving up early on a broken client.
@@ -378,6 +391,11 @@ class _ClientLease:
             if loop.time() - started >= NEXT_STALL_SWITCH_SECONDS:
                 _late_replies[self.client_id] = loop.time() + CLIENT_REST_SECONDS
             return reply
+        except asyncio.CancelledError:
+            # The viewer left. On a slow link that says nothing about the client.
+            if loop.time() - started >= ABANDONED_SECONDS and self._patience() <= STALL_SWITCH_SECONDS:
+                self._rest(failures=0)
+            raise
         finally:
             handle.cancel()
             self._silent_since = None
@@ -387,10 +405,8 @@ class _ClientLease:
     def recover(self, window: Deadline) -> bool:
         """Rest the failed client; True when the request can go on, here or on another client."""
         # Out of time is not broken: the link may be slow, or the window nearly over.
-        blamed = self.stalled_for is None or self.stalled_for >= self._patience() - 0.1
-        if self.client_id in work_loads and blamed:
-            _client_failures[self.client_id] = (
-                _failure_state(self.client_id)[0] + 1, time.monotonic() + CLIENT_REST_SECONDS)
+        if self.stalled_for is None or self.stalled_for >= self._patience() - 0.1:
+            self._rest(failures=1)
         # uvloop timers can fire early, so a sliver of time left still means the window ended.
         if window.remaining() <= 0.1:
             return False

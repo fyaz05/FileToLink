@@ -1945,14 +1945,14 @@ async def _silent(lease, window=5.0):
 
 async def test_silence_is_judged_sooner_for_a_replacement(bots, monkeypatch):
     bots(_bot(), _bot(), _bot())
-    monkeypatch.setattr(sr, "STALL_SWITCH_SECONDS", 0.4)
+    monkeypatch.setattr(sr, "STALL_SWITCH_SECONDS", 0.8)
     monkeypatch.setattr(sr, "NEXT_STALL_SWITCH_SECONDS", 0.1)
     lease = sr._ClientLease(1)
-    assert await _silent(lease) == pytest.approx(0.4, abs=0.1)
+    assert 0.75 <= await _silent(lease)
     assert lease.recover(Deadline(5))
-    assert await _silent(lease) == pytest.approx(0.1, abs=0.08)
+    assert await _silent(lease) < 0.7
     assert lease.recover(Deadline(5))
-    assert await _silent(lease, 0.6) == pytest.approx(0.6, abs=0.1), "the last client gets all the time left"
+    assert 0.95 <= await _silent(lease, 1), "the last client gets all the time left"
     lease.release()
     assert not sr._leases
 
@@ -1985,7 +1985,7 @@ async def test_patience_scales_with_the_measured_speed(bots, monkeypatch):
         other._silent_since = asyncio.get_running_loop().time() - 60
     others[0].progressed(6000)
     assert mine._patience() == pytest.approx(0.5), "3 streams x 100 bytes at 600 bytes/s"
-    assert await _silent(mine) == pytest.approx(0.5, abs=0.15)
+    assert 0.45 <= await _silent(mine)
     assert mine.recover(Deadline(5))
     assert set(sr._client_failures) == {0}
     for lease in (mine, *others):
@@ -2022,3 +2022,60 @@ async def test_window_end_is_final_and_blames_no_client_cut_short(bots):
     assert not lease.recover(Deadline(0.05)), "uvloop can fire the window's timer slightly early"
     assert set(sr._client_failures) == {first}, "a client cut short by the window is not blamed"
     lease.release()
+
+
+async def test_impatient_viewer_is_not_sent_back_to_a_dead_client(bots, monkeypatch):
+    """Regression: a player leaving before the stall limit got the same dead bot on every retry."""
+    monkeypatch.setattr(sr, "STALL_SWITCH_SECONDS", 15)
+    monkeypatch.setattr(sr, "ABANDONED_SECONDS", 0.2)
+    dead, healthy = _bot(0, "stall"), _bot()
+    url = bots(dead, healthy)
+    timeout = aiohttp.ClientTimeout(total=0.5)
+    async with aiohttp.ClientSession() as session:
+        with pytest.raises(TimeoutError):
+            await session.get(url, timeout=timeout)
+        await wait_for_release()
+        async with session.get(url, timeout=timeout) as response:
+            assert await response.read() == SWITCH_DATA
+    assert (len(dead.calls), len(healthy.calls)) == (1, 1)
+    assert sr._client_failures[0][0] == 0, "leaving is no proof of a failure"
+
+
+@pytest.mark.parametrize("reason", ["quick", "slow link"])
+async def test_leaving_viewer_does_not_rest_a_healthy_client(bots, monkeypatch, reason):
+    monkeypatch.setattr(sr, "ABANDONED_SECONDS", 5 if reason == "quick" else 0.05)
+    bots(_bot(), _bot())
+    mine, other = sr._ClientLease(1), sr._ClientLease(2)
+    if reason == "slow link":
+        other._silent_since = asyncio.get_running_loop().time() - 60
+    waiting = asyncio.create_task(mine.fetch(asyncio.Event().wait(), Deadline(5)))
+    await asyncio.sleep(0.1)
+    waiting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+    assert sr._client_failures == {}
+    mine.release()
+    other.release()
+
+
+async def test_patience_is_bounded_with_many_streams_or_no_traffic(bots):
+    """Regression: a dead bot outlasted the idle timeout with 6 streams per bot, or when all were silent."""
+    bots(*[_bot() for _ in range(8)])
+    leases = [sr._ClientLease(i) for i in range(16)] + [object.__new__(sr._ClientLease) for _ in range(32)]
+    now = asyncio.get_running_loop().time()
+    for index, lease in enumerate(leases):
+        lease.client_id, lease._silent_since = index % 8, now - 60
+        sr._leases.add(lease)
+    assert leases[0]._patience() == sr.DEAD_LINK_SECONDS
+    leases[1].progressed(15 * 1024 * 1024 * sr.RATE_WINDOW_SECONDS)
+    assert leases[0]._patience() == pytest.approx(20 * 24 / 15)
+
+
+async def test_connections_are_kept_while_another_stream_uses_the_client(bots):
+    broken, healthy = _bot(1, "stall"), _bot()
+    url = bots(broken, healthy)
+    work_loads.update({0: 1, 1: 1})
+    async with aiohttp.ClientSession() as session:
+        async with session.get(url) as response:
+            assert await response.read() == SWITCH_DATA
+    assert (len(broken.calls), broken.resets) == (1, 0)

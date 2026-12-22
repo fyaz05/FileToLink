@@ -56,6 +56,7 @@ def clean_workloads():
         stream_routes = sys.modules.get("Thunder.server.stream_routes")
         if stream_routes is not None:
             stream_routes.streamers.clear()
+            stream_routes._leases.clear()
             stream_routes.reset_selection_state()
         rate_limiter_mod = sys.modules.get("Thunder.utils.rate_limiter")
         if rate_limiter_mod is not None:
