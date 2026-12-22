@@ -1859,3 +1859,41 @@ async def test_failures_are_counted_without_another_client(bots):
             assert response.status == 503
         async with session.get(f"{_origin(url)}/status") as response:
             assert (await response.json())["resources"]["stream_failures"] == {"0": 1}
+
+
+@pytest.mark.parametrize("mode", ["throttled_fetch", "stall"])
+async def test_fallback_lookup_moves_to_another_client(server, monkeypatch, mode):
+    """Regression: a fallback link failed when the one client looking up its message did."""
+    class StalledLookup(FakeStreamer):
+        async def get_message(self, *args, **kwargs):
+            self.get_message_calls.append(args)
+            await asyncio.Event().wait()
+
+    base, _ = server
+    broken = StalledLookup() if mode == "stall" else FakeStreamer(mode)
+    healthy = FakeStreamer()
+    monkeypatch.setattr(sr, "STALL_SWITCH_SECONDS", 0.2)
+    monkeypatch.setattr(sr, "get_streamer", lambda client_id: [broken, healthy][client_id])
+    work_loads.update({0: 0, 1: 0})
+    async with aiohttp.ClientSession() as session:
+        async with session.get(base) as response:
+            assert response.status == 200
+            assert len(await response.read()) == FILE_SIZE
+    assert (len(broken.get_message_calls), len(healthy.stream_calls)) == (1, 1)
+    await wait_for_release()
+
+
+async def test_second_silent_client_is_given_up_sooner_until_progress(bots, monkeypatch):
+    monkeypatch.setattr(sr, "STALL_SWITCH_SECONDS", 15)
+    bots(_bot(), _bot(), _bot())
+    lease = sr._ClientLease(1)
+    assert lease.fetch_wait(60) == 15
+    assert lease.switch()
+    assert lease.fetch_wait(60) == sr.NEXT_STALL_SWITCH_SECONDS
+    assert lease.fetch_wait(3) == 3
+    assert lease.switch()
+    assert lease.fetch_wait(60) == 60, "the last client gets all the time left"
+    lease.progressed()
+    assert lease.fetch_wait(60) == 15
+    lease.release()
+    assert not any(work_loads.values())

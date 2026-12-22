@@ -54,6 +54,8 @@ STREAM_CLOSE_TIMEOUT_SECONDS = 5
 # A bot silent for this long hands its stream to another. Measured with 16 streams on 8 bots:
 # 10s switched needlessly and cost throughput; the total pause must stay under players' ~30s timeout.
 STALL_SWITCH_SECONDS = 15
+# The viewer has already waited once, so a replacement that is silent too gets less time.
+NEXT_STALL_SWITCH_SECONDS = 8
 # Any bot can fail and recover, so a failing one is only picked last, and only this long.
 CLIENT_REST_SECONDS = 60
 _SWITCH_ERRORS = (
@@ -311,8 +313,12 @@ class _ClientLease:
         ]
         return min(candidates)[1] if candidates else None
 
-    def can_switch(self) -> bool:
-        return self._alternate() is not None
+    def fetch_wait(self, remaining: float) -> float:
+        """How long to wait for this client; all of `remaining` when no other can take over."""
+        if self._alternate() is None:
+            return remaining
+        first = len(self._tried) == 1
+        return min(remaining, STALL_SWITCH_SECONDS if first else NEXT_STALL_SWITCH_SECONDS)
 
     def switch(self) -> bool:
         """Rest the failed client and move to the best one not tried since the last progress."""
@@ -760,14 +766,12 @@ async def _serve_media_response(
     window = deadline
     try:
         while True:
-            fetch_wait = window.remaining()
-            if fetch_wait <= 0:
+            remaining = window.remaining()
+            if remaining <= 0:
                 raise TimeoutError("no media chunk arrived in time")
-            if lease.can_switch():
-                fetch_wait = min(fetch_wait, STALL_SWITCH_SECONDS)
 
             old_client = lease.client_id
-            timer = asyncio.timeout(fetch_wait)
+            timer = asyncio.timeout(lease.fetch_wait(remaining))
             try:
                 async with timer:
                     chunk = await anext(stream)
@@ -808,9 +812,7 @@ async def _serve_media_response(
                 view = view[bytes_to_skip:]
                 bytes_to_skip = 0
 
-            remaining = content_length - bytes_sent
-            if len(view) > remaining:
-                view = view[:remaining]
+            view = view[:content_length - bytes_sent]
 
             if len(view):
                 try:
@@ -1162,19 +1164,29 @@ async def _deliver_fallback_media(
     forced_disposition: Literal["inline", "attachment"],
 ) -> web.StreamResponse:
     async def serve(lease: _ClientLease, deadline: Deadline) -> web.StreamResponse:
-        budget = FloodBudget()
-        # resolve_peer() has no flood threshold of its own; the deadline is the
-        # only wall-clock bound when the peer is not cached yet.
-        remaining = deadline.remaining()
-        if remaining <= 0:
-            raise TimeoutError("the setup deadline expired before the metadata fetch")
-        async with asyncio.timeout(remaining):
-            target = await lease.streamer.get_message(
-                message_id,
-                budget,
-                max_flood_wait=float(Var.STREAM_IDLE_TIMEOUT),
-                deadline=deadline,
-            )
+        while True:
+            budget = FloodBudget()
+            # resolve_peer() has no flood threshold of its own; the deadline is the
+            # only wall-clock bound when the peer is not cached yet.
+            remaining = deadline.remaining()
+            if remaining <= 0:
+                raise TimeoutError("the setup deadline expired before the metadata fetch")
+            old_client = lease.client_id
+            try:
+                async with asyncio.timeout(lease.fetch_wait(remaining)):
+                    target = await lease.streamer.get_message(
+                        message_id,
+                        budget,
+                        max_flood_wait=float(Var.STREAM_IDLE_TIMEOUT),
+                        deadline=deadline,
+                    )
+                break
+            except _SWITCH_ERRORS as e:
+                if not lease.switch():
+                    raise
+                logger.warning(
+                    f"Client {old_client} could not look up message {message_id} "
+                    f"({type(e).__name__}); trying client {lease.client_id}")
         file_info = lease.streamer.get_file_info_sync(target)
         unique_id = _resolve_unique_id(file_info)
 
