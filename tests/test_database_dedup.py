@@ -263,3 +263,38 @@ async def test_an_unmatched_replacement_returns_false():
         {"file_unique_id": "uid-1", "canonical_message_id": 88},
         expected_canonical_message_id=77,
     ) is False
+
+
+async def test_token_queries_by_user_have_a_matching_index(monkeypatch):
+    from Thunder.utils import tokens
+    from Thunder.vars import Var
+
+    db = make_db(FakeCollection())
+    assert await db.ensure_indexes() is True
+    compound = [args[0] for args, _ in db.token_col.indexes if isinstance(args[0], list)]
+    assert compound == [[("user_id", 1), ("activated", 1), ("expires_at", -1)]]
+    index_fields = [field for field, _ in compound[0]]
+
+    queries = []
+
+    async def find_one(query, *args, **kwargs):
+        queries.append(query)
+        return None
+
+    async def not_authorized(_user_id):
+        return False
+
+    monkeypatch.setattr(Var, "TOKEN_ENABLED", True, raising=False)
+    monkeypatch.setattr(tokens.db.token_col, "find_one", find_one)
+    monkeypatch.setattr(tokens, "allowed", not_authorized)
+    await tokens.check(4242)
+    await tokens.get_user(4242)
+    monkeypatch.setattr(tokens.db, "save_main_token", lambda **kwargs: asyncio.sleep(0))
+    await tokens.generate(4242)
+    assert len(queries) == 3
+    for query in queries:
+        fields = list(query)
+        # Equality/range fields form a prefix of the index, so no query scans other users.
+        assert fields[0] == "user_id"
+        assert set(fields) <= set(index_fields)
+        assert index_fields[:len(fields)] == sorted(fields, key=index_fields.index)

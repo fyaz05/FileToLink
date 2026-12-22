@@ -50,13 +50,17 @@ async def sleep_flood_wait(
 
 
 class FloodBudget:
-    """Caps one operation's flood retries and total sleep, however many calls it spans."""
+    """Caps one operation's flood retries and total sleep until it makes progress."""
 
     __slots__ = ("max_retries", "max_seconds", "retries", "total_wait")
 
     def __init__(self, *, max_retries: int = 3, max_seconds: float = 300) -> None:
         self.max_retries = max_retries
         self.max_seconds = max_seconds
+        self.retries = 0
+        self.total_wait = 0.0
+
+    def reset(self) -> None:
         self.retries = 0
         self.total_wait = 0.0
 

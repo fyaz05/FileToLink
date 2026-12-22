@@ -184,6 +184,8 @@ Read by wzgram from the environment; restart after changes. `WZGRAM_MAX_READ_AHE
 
 Thunder uses `max_concurrent_transmissions=1000` and leaves wzgram `rate_limits` unset. Admission allows 8 streams per client (`503 + Retry-After`) and up to `MAX_CONCURRENT_STREAMS_TOTAL` process-wide (`429 + Retry-After`, `0` disables). With the 16-stream minimum cap, global `429` needs at least 3 active clients.
 
+Requests for one file stay on the client that last served it while its load allows. If that client fails, or delivers nothing for 15 seconds (8 for a replacement), the stream continues on another client from the same byte. On a slow server link the wait is longer. A failed client is picked last for 60 seconds, and `resources.stream_failures` in `/status` counts failures per client since start.
+
 **Tuning:** defaults scale with configured token count `N` (primary plus valid `MULTI_TOKEN` slots): stream cap `max(16, N)`, read-ahead `max(64, 16 × N)`. Set `auto` or leave unset for this; set a number to override. Each token sustains about `15 MiB/s`; size tokens to the link (`≈ link MiB/s / 15`). Short 4-chunk requests use ~3 read-ahead slots; long streams use ~15, so auto fits one long stream per token (`80`/`160`/`240`/`400`/`768` for 5/10/15/25/48 tokens).
 
 ## Usage and Commands
@@ -284,6 +286,12 @@ Canonical metadata is cached per process for 10 minutes without refresh (4096
 entries); reuse refreshes expiry. Run one bot process per database; another
 process can serve a replaced message ID until its entry expires or refreshes.
 
+Access checks are cached per process too. `/ban`, `/unban`, `/authorize` and
+`/deauthorize` apply at once in the process that runs them; another process sees
+a ban change within 60 seconds and an authorization change within 5 minutes. A
+confirmed `FORCE_CHANNEL_ID` membership is reused for 5 minutes, so a user who
+leaves keeps access that long; a refusal is always rechecked.
+
 ### URL Shortening
 
 Configure URL shortening for cleaner links:
@@ -296,6 +304,7 @@ URL_SHORTENER_SITE=shortener.example.com
 ```
 
 Cloudflare JavaScript challenges are not solved; such shorteners fall back to the original URL.
+Successful short links are reused for 24 hours per site, API key and URL; failures are retried.
 
 ### Rate Limiting System
 
@@ -315,7 +324,7 @@ Thunder uses a multi-tier rate limiting system:
 
 #### **Smart Queue Management**
 
-- **Automatic Re-queuing**: Rate-limited requests are re-queued.
+- **Automatic Re-queuing**: Rate-limited requests are re-queued; the next request within its limits runs first, so one over-limit user does not hold up the rest.
 - **Queue Size Limits**: Configurable max queue size.
 - **Flood Protection**: Guards against Telegram flood waits.
 

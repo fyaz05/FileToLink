@@ -581,6 +581,78 @@ class TestSelectOptimalClient:
         assert client_id == 2
         assert work_loads[2] == 1
 
+    def test_same_file_stays_on_its_client_while_others_rotate(self, monkeypatch):
+        work_loads.clear()
+        work_loads.update({0: 0, 1: 0, 2: 0})
+        monkeypatch.setattr(sr, "get_streamer", lambda cid: object())
+        assert [select_optimal_client(42)[0] for _ in range(3)] == [0, 0, 0]
+        assert [select_optimal_client()[0] for _ in range(2)] == [1, 2]
+        assert select_optimal_client(42)[0] == 0
+        assert select_optimal_client(7)[0] == 1
+
+    def test_affinity_holds_within_load_slack(self, monkeypatch):
+        work_loads.clear()
+        work_loads.update({0: 0, 1: 0})
+        monkeypatch.setattr(sr, "get_streamer", lambda cid: object())
+        assert select_optimal_client(42)[0] == 0
+        work_loads[0] = sr.AFFINITY_LOAD_SLACK
+        assert select_optimal_client(42)[0] == 0
+
+    def test_affinity_moves_when_client_exceeds_slack(self, monkeypatch):
+        work_loads.clear()
+        work_loads.update({0: 0, 1: 0})
+        monkeypatch.setattr(sr, "get_streamer", lambda cid: object())
+        assert select_optimal_client(42)[0] == 0
+        work_loads[0] = sr.AFFINITY_LOAD_SLACK + 1
+        assert select_optimal_client(42)[0] == 1
+        work_loads[0] = 0
+        assert select_optimal_client(42)[0] == 1
+        assert sr._file_affinity[42] == 1
+
+    def test_affinity_never_exceeds_per_client_cap(self, monkeypatch):
+        monkeypatch.setattr(Var, "MAX_CONCURRENT_STREAMS_TOTAL", 0)
+        work_loads.clear()
+        work_loads.update({0: 0, 1: 0})
+        monkeypatch.setattr(sr, "get_streamer", lambda cid: object())
+        assert select_optimal_client(42)[0] == 0
+        work_loads.update({0: MAX_CONCURRENT_PER_CLIENT, 1: MAX_CONCURRENT_PER_CLIENT - 1})
+        assert select_optimal_client(42)[0] == 1
+
+    def test_affinity_ignores_removed_client(self, monkeypatch):
+        work_loads.clear()
+        work_loads.update({0: 0, 1: 0})
+        monkeypatch.setattr(sr, "get_streamer", lambda cid: object())
+        assert select_optimal_client(42)[0] == 0
+        work_loads.pop(0)
+        assert select_optimal_client(42)[0] == 1
+
+    def test_affinity_entries_are_bounded(self, monkeypatch):
+        monkeypatch.setattr(sr, "MAX_AFFINITY_ENTRIES", 2)
+        work_loads.clear()
+        work_loads[0] = 0
+        monkeypatch.setattr(sr, "get_streamer", lambda cid: object())
+        for key in (1, 2, 3):
+            select_optimal_client(key)
+        assert list(sr._file_affinity) == [2, 3]
+
+    def test_affinity_does_not_bypass_global_cap(self, monkeypatch):
+        monkeypatch.setattr(Var, "MAX_CONCURRENT_STREAMS_TOTAL", 1)
+        work_loads.clear()
+        work_loads.update({0: 0, 1: 0})
+        monkeypatch.setattr(sr, "get_streamer", lambda cid: object())
+        assert select_optimal_client(42)[0] == 0
+        work_loads[0] = 1
+        with pytest.raises(web.HTTPTooManyRequests):
+            select_optimal_client(42)
+
+    def test_reset_selection_state_clears_affinity(self, monkeypatch):
+        work_loads.clear()
+        work_loads.update({0: 0, 1: 0})
+        monkeypatch.setattr(sr, "get_streamer", lambda cid: object())
+        select_optimal_client(42)
+        sr.reset_selection_state()
+        assert sr._file_affinity == {}
+
     def test_per_client_saturation_takes_precedence_over_global_cap(self, monkeypatch):
         monkeypatch.setattr(Var, "MAX_CONCURRENT_STREAMS_TOTAL", 1)
         work_loads.clear()
@@ -625,8 +697,12 @@ class TestGetStreamer:
         multi_clients[1] = client
         streamer = sr.get_streamer(1)
         sr._client_last_used[1] = 7
+        sr._file_affinity.update({10: 1, 11: 2, 12: 1})
+        sr._client_failures[1] = (3, 0.0)
         sr.forget_client(1)
         assert 1 not in sr.streamers
         assert 1 not in sr._client_last_used
+        assert sr._file_affinity == {11: 2}
+        assert 1 not in sr._client_failures
         assert sr.get_streamer(1) is not streamer
         assert sr.get_streamer(1).client is client

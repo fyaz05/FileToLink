@@ -755,7 +755,7 @@ async def check_shortener(enabled: bool, site: str, key: str) -> list[Result]:
 
     sample = "https://t.me/thunder_untested"
     try:
-        result = await _timed(shorten(sample), seconds=15)
+        result = await _timed(shorten(sample, cached=False), seconds=15)
     except Exception as e:
         return [(WARN, f"⚠ URL_SHORTENER_SITE: check failed ({_describe(e, 'the provider')}).")]
     if not result or result == sample:

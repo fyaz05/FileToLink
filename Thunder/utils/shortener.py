@@ -14,6 +14,7 @@ from urllib.parse import quote, urlparse
 from curl_cffi.requests import AsyncSession
 
 from Thunder.utils.logger import logger
+from Thunder.utils.ttl_cache import TTLCache
 from Thunder.vars import Var
 
 REQUEST_TIMEOUT_SECONDS = 10
@@ -304,6 +305,8 @@ class ShortenerSystem:
         self._drained = asyncio.Event()
         self._drained.set()
         self._close_task: asyncio.Task[None] | None = None
+        # Keyed by API key too: a new account must not reuse the old one's links.
+        self._short_links: TTLCache[tuple[str, str, str], str] = TTLCache(24 * 3600, 4096)
 
     def _get_plugin_class(self, domain: str) -> type[ShortenerPlugin]:
         # Register new providers here; Generic is the fallback.
@@ -373,17 +376,23 @@ class ShortenerSystem:
                 logger.error(f"Failed to initialize ShortenerSystem: {type(e).__name__}")
                 return False
 
-    async def short_url(self, url: str) -> str:
+    async def short_url(self, url: str, *, cached: bool = True) -> str:
         if self._closed or not self.ready:
             return url
         plugin = self.plugin
         if plugin is None:
             return url
+        api_key = Var.URL_SHORTENER_API_KEY
+        key = (getattr(plugin, "domain", ""), api_key, url)
+        # A plugin without a session builds links locally, so there is no request to save.
+        cached = cached and plugin.uses_session
+        if cached and (short := self._short_links.get(key, None)) is not None:
+            return short
 
         self._in_flight += 1
         self._drained.clear()
         try:
-            result = await plugin.shorten(url, Var.URL_SHORTENER_API_KEY)
+            result = await plugin.shorten(url, api_key)
         except Exception as e:
             # Provider errors can embed the request URL (and its API key).
             logger.error(f"Shortener {type(plugin).__name__} failed: {type(e).__name__}")
@@ -392,7 +401,12 @@ class ShortenerSystem:
             self._in_flight -= 1
             if self._in_flight == 0:
                 self._drained.set()
-        return result if isinstance(result, str) and result else url
+        if not isinstance(result, str) or not result:
+            return url
+        if cached and result != url:
+            # Failures fall back to the original URL and are never cached.
+            self._short_links.set(key, result)
+        return result
 
     async def _close_owned_session(self) -> None:
         # Drain concurrent requests so session.close() never cancels active handles.
@@ -432,12 +446,13 @@ class ShortenerSystem:
 _system = ShortenerSystem()
 
 
-async def shorten(url: str) -> str:
+async def shorten(url: str, *, cached: bool = True) -> str:
+    """Shorten `url`; `cached=False` always asks the provider."""
     if _system._closed:
         return url
     if not _system.ready:
         await _system.initialize()
-    return await _system.short_url(url)
+    return await _system.short_url(url, cached=cached)
 
 
 def begin_close_shortener() -> None:

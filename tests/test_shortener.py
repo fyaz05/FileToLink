@@ -772,3 +772,52 @@ class TestPlugins:
 def test_extract_origin_allows_single_label_while_normalize_link_rejects_it():
     assert shortener._extract_origin("shortener") == "https://shortener"
     assert shortener._normalize_link("https://shortener/abc") == ""
+
+
+class TestShortLinkCache:
+    @staticmethod
+    def _counting_system(results):
+        system, _session = make_system(GenericShortenerPlugin, FakeResponse())
+        calls = []
+
+        async def shorten(url, api_key):
+            calls.append(url)
+            outcome = results.pop(0)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        cast(Any, system.plugin).shorten = shorten
+        return system, calls
+
+    async def test_repeat_url_reuses_the_short_link(self):
+        system, calls = self._counting_system(["https://sh.example/a"])
+        assert await system.short_url(ORIGINAL) == "https://sh.example/a"
+        assert await system.short_url(ORIGINAL) == "https://sh.example/a"
+        assert calls == [ORIGINAL]
+
+    async def test_failures_are_not_cached(self):
+        system, calls = self._counting_system([RuntimeError("down"), ORIGINAL, "https://sh.example/b"])
+        assert await system.short_url(ORIGINAL) == ORIGINAL
+        assert await system.short_url(ORIGINAL) == ORIGINAL
+        assert await system.short_url(ORIGINAL) == "https://sh.example/b"
+        assert len(calls) == 3
+
+    async def test_new_api_key_does_not_reuse_old_links(self, monkeypatch):
+        system, calls = self._counting_system(["https://sh.example/old", "https://sh.example/new"])
+        monkeypatch.setattr(Var, "URL_SHORTENER_API_KEY", "old-account", raising=False)
+        assert await system.short_url(ORIGINAL) == "https://sh.example/old"
+        monkeypatch.setattr(Var, "URL_SHORTENER_API_KEY", "new-account", raising=False)
+        assert await system.short_url(ORIGINAL) == "https://sh.example/new"
+        assert len(calls) == 2
+
+    async def test_uncached_call_always_asks_the_provider(self):
+        """Regression: /doctor reported a dead shortener as working from the cache."""
+        system, calls = self._counting_system(["https://sh.example/a", ORIGINAL])
+        assert await system.short_url(ORIGINAL, cached=False) == "https://sh.example/a"
+        assert await system.short_url(ORIGINAL, cached=False) == ORIGINAL
+        assert len(calls) == 2
+
+    async def test_locally_built_links_are_not_cached(self):
+        system, _session = make_system(LinkvertisePlugin, FakeResponse())
+        assert await system.short_url(ORIGINAL) != await system.short_url(ORIGINAL)

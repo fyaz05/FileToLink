@@ -4,6 +4,7 @@ The limiter is disabled by default in production, so these tests drive it
 directly with an enabled instance rather than through the bot.
 """
 import asyncio
+import time
 from collections import OrderedDict, deque
 from types import SimpleNamespace
 from typing import cast
@@ -49,7 +50,7 @@ class TestOwnershipAndPriority:
         assert await limiter.get_user_priority(Var.OWNER_ID) == "owner"
 
     async def test_authorized_user_priority(self, limiter, monkeypatch):
-        async def fake_find_one(query):
+        async def fake_find_one(query, *args):
             return {"user_id": query["user_id"]}
 
         monkeypatch.setattr(
@@ -58,7 +59,7 @@ class TestOwnershipAndPriority:
         assert await limiter.get_user_priority(NON_OWNER_ID) == "authorized"
 
     async def test_regular_user_priority(self, limiter, monkeypatch):
-        async def fake_find_one(query):
+        async def fake_find_one(query, *args):
             return None
 
         monkeypatch.setattr(
@@ -126,7 +127,7 @@ class TestQueueing:
         assert called == [True]
 
     async def test_owner_and_regular_land_in_separate_queues(self, limiter, monkeypatch):
-        async def fake_find_one(query):
+        async def fake_find_one(query, *args):
             return None
 
         monkeypatch.setattr(
@@ -142,7 +143,7 @@ class TestQueueing:
         assert len(limiter.priority_queue) == 0
 
     async def test_authorized_user_gets_priority_queue(self, limiter, monkeypatch):
-        async def fake_find_one(query):
+        async def fake_find_one(query, *args):
             return {"user_id": query["user_id"]}
 
         monkeypatch.setattr(
@@ -157,7 +158,7 @@ class TestQueueing:
         assert len(limiter.request_queue) == 0
 
     async def test_queue_full_raises(self, limiter, monkeypatch):
-        async def fake_find_one(query):
+        async def fake_find_one(query, *args):
             return None
 
         monkeypatch.setattr(
@@ -173,7 +174,7 @@ class TestQueueing:
             await limiter.add_to_queue(work, NON_OWNER_ID)
 
     async def test_shutdown_clears_queues(self, limiter, monkeypatch):
-        async def fake_find_one(query):
+        async def fake_find_one(query, *args):
             return None
 
         monkeypatch.setattr(
@@ -299,7 +300,7 @@ class TestExecutor:
     async def test_priority_queue_drains_before_regular(self, limiter, monkeypatch):
         order = []
 
-        async def fake_find_one(query):
+        async def fake_find_one(query, *args):
             return {"user_id": query["user_id"]}
 
         monkeypatch.setattr(
@@ -313,7 +314,7 @@ class TestExecutor:
             order.append("priority")
 
         # Bypass the priority lookup for the regular one.
-        async def no_auth(query):
+        async def no_auth(query, *args):
             return None
 
         monkeypatch.setattr(
@@ -343,7 +344,7 @@ class TestExecutor:
 async def test_auth_cache_bounds_size_and_evicts_expired_or_oldest(limiter, monkeypatch):
     queries = []
 
-    async def fake_find_one(query):
+    async def fake_find_one(query, *args):
         queries.append(query["user_id"])
         return {"user_id": query["user_id"]}
 
@@ -533,7 +534,7 @@ async def test_invalidate_auth_cache_targeted_and_full(limiter, monkeypatch):
     auth_state = {1: True, 2: True}
     queries = []
 
-    async def fake_find_one(query):
+    async def fake_find_one(query, *args):
         uid = query["user_id"]
         queries.append(uid)
         return {"user_id": uid} if auth_state[uid] else None
@@ -713,7 +714,7 @@ async def test_invalidate_auth_cache_prevents_in_flight_stale_repopulate(limiter
     release = asyncio.Event()
     calls = 0
 
-    async def fake_find_one(query):
+    async def fake_find_one(query, *args):
         nonlocal calls
         calls += 1
         if calls == 1:
@@ -857,3 +858,122 @@ async def test_notify_dropped_request_retries_flood_wait(limiter, monkeypatch):
     assert attempts == 2
     assert slept == [1]
     assert len(edits) == 1
+
+
+async def test_over_limit_head_does_not_block_eligible_users_behind_it(limiter, monkeypatch):
+    async def no_auth(query, *args):
+        return None
+
+    monkeypatch.setattr("Thunder.utils.rate_limiter.db.authorized_users_col.find_one", no_auth)
+    for _ in range(limiter.max_requests_per_period):
+        assert await limiter.check_limits(NON_OWNER_ID, record=True)
+    ran = []
+    done = asyncio.Event()
+
+    async def blocked():
+        ran.append("blocked")
+
+    async def eligible():
+        ran.append("eligible")
+        done.set()
+
+    await limiter.add_to_queue(blocked, NON_OWNER_ID)
+    await limiter.add_to_queue(eligible, OTHER_NON_OWNER_ID)
+    task = asyncio.create_task(limiter.request_executor())
+    try:
+        await asyncio.wait_for(done.wait(), timeout=1.0)
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    assert ran == ["eligible"]
+    assert [r["user_id"] for r in limiter.request_queue] == [NON_OWNER_ID]
+
+
+async def test_eligible_priority_request_still_runs_before_regular(limiter, monkeypatch):
+    async def auth_for_other(query, *args):
+        return {"user_id": query["user_id"]} if query["user_id"] == OTHER_NON_OWNER_ID else None
+
+    monkeypatch.setattr(
+        "Thunder.utils.rate_limiter.db.authorized_users_col.find_one", auth_for_other)
+    order = []
+    done = asyncio.Event()
+
+    async def regular():
+        order.append("regular")
+        done.set()
+
+    async def priority():
+        order.append("priority")
+
+    await limiter.add_to_queue(regular, NON_OWNER_ID)
+    await limiter.add_to_queue(priority, OTHER_NON_OWNER_ID)
+    task = asyncio.create_task(limiter.request_executor())
+    try:
+        await asyncio.wait_for(done.wait(), timeout=1.0)
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    assert order == ["priority", "regular"]
+
+
+async def test_untrackable_head_does_not_block_tracked_users_behind_it(limiter, monkeypatch):
+    async def no_auth(query, *args):
+        return None
+
+    monkeypatch.setattr("Thunder.utils.rate_limiter.db.authorized_users_col.find_one", no_auth)
+    limiter.max_tracked_keys = 1
+    assert await limiter.check_limits(OTHER_NON_OWNER_ID, record=True)
+    ran = []
+    done = asyncio.Event()
+
+    async def untrackable():
+        ran.append("untrackable")
+
+    async def tracked():
+        ran.append("tracked")
+        done.set()
+
+    await limiter.add_to_queue(untrackable, NON_OWNER_ID)
+    await limiter.add_to_queue(tracked, OTHER_NON_OWNER_ID)
+    task = asyncio.create_task(limiter.request_executor())
+    try:
+        await asyncio.wait_for(done.wait(), timeout=1.0)
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    assert ran == ["tracked"]
+    assert [r["user_id"] for r in limiter.request_queue] == [NON_OWNER_ID]
+
+
+def test_queue_pass_scans_a_full_table_once(limiter):
+    """Regression: each queued request rescanned the table, blocking the event loop."""
+    scans = []
+
+    class CountingTable(OrderedDict):
+        def items(self):
+            scans.append(1)
+            return super().items()
+
+    limiter.max_tracked_keys = 2
+    now = time.time()
+    limiter.user_requests = CountingTable({900: deque([now]), 901: deque([now])})
+    limiter.request_queue.extend({"user_id": NON_OWNER_ID + i} for i in range(5))
+    assert limiter._pop_next_eligible() is None
+    assert len(scans) == 1
+
+    limiter.user_requests[901] = deque([now - 2 * limiter.rate_limit_period_seconds])
+    picked = limiter._pop_next_eligible()
+    assert picked is not None, "a stale user makes room"
+    assert picked[0]["user_id"] == NON_OWNER_ID

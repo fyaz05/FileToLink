@@ -32,6 +32,9 @@ def first_message(result: Message | Sequence[Message | None] | None) -> Message 
 
 
 _MAX_GET_MESSAGES_IDS = 200
+# wzgram reconnects a silent session when this ends, so it must be shorter than the 15s after
+# which a stream moves to another bot.
+_LOOKUP_TIMEOUT_SECONDS = 10
 
 
 async def _fetch_messages_chunk(
@@ -57,7 +60,7 @@ async def _fetch_messages_chunk(
     if remaining <= 0:
         raise TimeoutError("deadline expired before message fetch")
     async with asyncio.timeout(remaining):
-        raw_result = await client.invoke(rpc, sleep_threshold=0)
+        raw_result = await client.invoke(rpc, sleep_threshold=0, timeout=_LOOKUP_TIMEOUT_SECONDS)
         # Parsing can still resolve peers for incomplete service messages.
         parsed = await utils.parse_messages(client, raw_result, replies=0)
     return as_messages(parsed)

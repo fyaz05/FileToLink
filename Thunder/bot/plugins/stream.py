@@ -255,8 +255,10 @@ async def private_receive_handler(bot: Client, msg: Message, **kwargs):
 
         notification_msg = handler_kwargs.get('notification_msg')
 
-        await log_newusr(client, message.from_user.id, message.from_user.first_name or "")
-        status_msg = await with_flood_retry(lambda: message.reply_text(MSG_PROCESSING_FILE, quote=True))
+        _, status_msg = await asyncio.gather(
+            log_newusr(client, message.from_user.id, message.from_user.first_name or ""),
+            with_flood_retry(lambda: message.reply_text(MSG_PROCESSING_FILE, quote=True)),
+        )
         await process_single(client, message, message, status_msg, shortener_val, notification_msg=notification_msg)
 
     await handle_rate_limited_request(bot, msg, _actual_private_receive_handler, **kwargs)

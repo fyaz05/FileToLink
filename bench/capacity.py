@@ -91,11 +91,13 @@ class Metrics:
     ra_waiters_peak: int = 0
     setup_waiters: int = 0
     setup_waiters_peak: int = 0
+    get_messages: int = 0
     rss_peak_mb: float = 0.0
     status_counts: Counter[int] = field(default_factory=Counter)
 
     def reset_run(self, baseline_mb: float) -> None:
         self.rpc_peak = self.rpc_active
+        self.get_messages = 0
         self.flood_errors = 0
         self.flood_wait_seconds = 0.0
         self.flood_log_waits = 0
@@ -158,6 +160,11 @@ async def _tracked_session_invoke(self: Any, query: Any, *args: Any, **kwargs: A
     active = _active_instrumentation()
     rt = active.runtime
     if not isinstance(query, rt.raw.functions.upload.GetFile):
+        # wzgram wraps calls such as GetMessages in InvokeWithoutUpdates.
+        inner = getattr(query, "query", query)
+        if isinstance(inner, (rt.raw.functions.channels.GetMessages,
+                              rt.raw.functions.messages.GetMessages)):
+            METRICS.get_messages += 1
         return await active.session_invoke(self, query, *args, **kwargs)
     METRICS.rpc_active += 1
     METRICS.rpc_peak = max(METRICS.rpc_peak, METRICS.rpc_active)
@@ -217,11 +224,12 @@ def _tracked_stream_file(
     budget: Any = None,
     max_flood_wait: Any = None,
     deadline: Any = None,
+    expected_unique_id: str | None = None,
 ) -> _TrackedStream:
     active = _active_instrumentation()
     return _TrackedStream(active.stream_file(
         self, media_ref, offset=offset, limit=limit, budget=budget,
-        max_flood_wait=max_flood_wait, deadline=deadline,
+        max_flood_wait=max_flood_wait, deadline=deadline, expected_unique_id=expected_unique_id,
     ))
 
 
@@ -340,6 +348,17 @@ def _load_runtime() -> SimpleNamespace:
         close_shortener=close_shortener,
         Var=Var,
     )
+
+
+def persist_secondary_sessions(clients: Any, session_dir: str) -> None:
+    """Keep secondary bots, normally in-memory, on disk so later runs skip their logins."""
+    create = clients.Client
+
+    def create_persistent(**kwargs: Any) -> Any:
+        kwargs.update(in_memory=False, workdir=session_dir, name=f"client-{kwargs['name']}")
+        return create(**kwargs)
+
+    clients.Client = create_persistent
 
 
 def _new_loop() -> asyncio.AbstractEventLoop:
@@ -477,7 +496,9 @@ async def request_stream(
     byte_range: str,
     start_barrier: asyncio.Event,
     expected_bytes: int | None = None,
+    half: asyncio.Event | None = None,
 ) -> Outcome:
+    """GET one range; `half` is set once half the expected bytes arrive or the request ends."""
     await start_barrier.wait()
     started = time.monotonic()
     status = 0
@@ -495,6 +516,8 @@ async def request_stream(
                     if first_byte_at is None:
                         first_byte_at = time.monotonic() - started
                     received += len(chunk)
+                    if half is not None and expected_bytes is not None and received * 2 >= expected_bytes:
+                        half.set()
             total = time.monotonic() - started
             error = None
             if expected_bytes is not None:
@@ -505,6 +528,9 @@ async def request_stream(
             return status, received, first_byte_at, total, error, retry_after
     except Exception as exc:
         return status, received, first_byte_at, time.monotonic() - started, type(exc).__name__, None
+    finally:
+        if half is not None:
+            half.set()
 
 
 async def run_scenario(
@@ -599,6 +625,214 @@ async def run_scenario(
         "slots_left": leftovers,
     }
     return result
+
+
+# movi-player 0.4.1 HttpSource: 4 MiB first range, 8 MiB after, next range requested at
+# the current one's halfway point (at most two in flight); a seek restarts at 8 MiB.
+PLAYER_FIRST_RANGE = 4 * 1024 * 1024
+PLAYER_RANGE = 8 * 1024 * 1024
+
+
+def plan_player_ranges(file_size: int, start: int, budget: int, first: int) -> list[tuple[int, int]]:
+    """Inclusive (start, end) ranges covering `budget` bytes from `start`."""
+    ranges: list[tuple[int, int]] = []
+    position = start
+    stop = min(file_size, start + budget)
+    size = first
+    while position < stop:
+        end = min(stop, position + size) - 1
+        ranges.append((position, end))
+        position = end + 1
+        size = PLAYER_RANGE
+    return ranges
+
+
+def seek_offsets(file_size: int, seeks: int, align: int) -> list[int]:
+    """Evenly spaced, chunk-aligned seek targets after the opening position."""
+    offsets = []
+    for index in range(1, seeks + 1):
+        offset = (file_size * index // (seeks + 1)) // align * align
+        if 0 < offset < file_size and offset not in offsets:
+            offsets.append(offset)
+    return offsets
+
+
+async def player_viewer(
+    session: Any,
+    url: str,
+    file_size: int,
+    budget: int,
+    seeks: list[int],
+    barrier: asyncio.Event,
+) -> list[tuple[str, Outcome]]:
+    """One viewer: HEAD, an opening read, then each seek, two ranges in flight at most."""
+    await barrier.wait()
+    results: list[tuple[str, Outcome]] = []
+    started = time.monotonic()
+    try:
+        async with session.head(url) as response:
+            results.append(("head", (response.status, 0, None, time.monotonic() - started, None,
+                                     response.headers.get("Retry-After"))))
+    except Exception as exc:
+        results.append(("head", (0, 0, None, time.monotonic() - started, type(exc).__name__, None)))
+        return results
+
+    positions = [("start", 0, PLAYER_FIRST_RANGE)] + [("seek", offset, PLAYER_RANGE) for offset in seeks]
+    previous: asyncio.Task[Outcome] | None = None
+    current: asyncio.Task[Outcome] | None = None
+    try:
+        for kind, position, first in positions:
+            current, label = None, kind
+            half = asyncio.Event()
+            for start, end in plan_player_ranges(file_size, position, budget, first):
+                if current is not None:
+                    await half.wait()
+                half = asyncio.Event()
+                previous, current = current, asyncio.create_task(request_stream(
+                    session, url, f"bytes={start}-{end}", barrier, end - start + 1, half))
+                if previous is not None:
+                    results.append((label, await previous))
+                    label = "cont"
+            if current is not None:
+                results.append((label, await current))
+    finally:
+        tasks = [task for task in (previous, current) if task is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+    return results
+
+
+async def reset_client_state(rt: SimpleNamespace) -> None:
+    """Drop message caches and idle media sessions so each player run starts cold."""
+    rt.sr.streamers.clear()
+    for client in list(rt.multi_clients.values()):
+        reap = getattr(client, "reap_media_sessions", None)
+        if reap is None:
+            continue
+        try:
+            await reap(idle_timeout=0)
+        except Exception as exc:
+            print(f"media session reset failed: {type(exc).__name__}: {safe_text(str(exc))}",
+                  file=sys.stderr)
+
+
+async def run_player_scenario(
+    rt: SimpleNamespace,
+    base_url: str,
+    target: dict[str, Any],
+    active_ids: list[int],
+    viewers: int,
+    budget: int,
+    seeks: int,
+) -> dict[str, Any]:
+    rt.work_loads.clear()
+    for client_id in active_ids:
+        rt.work_loads[client_id] = 0
+    rt.sr.reset_selection_state()
+    await reset_client_state(rt)
+
+    file_size = target["file_size"]
+    download_path, _, _ = rt.build_media_paths(target["token"], "bench")
+    url = f"{base_url}{download_path}"
+    offsets = seek_offsets(file_size, seeks, rt.CHUNK_SIZE)
+
+    lease_type = rt.sr._ClientLease
+    original_take = lease_type._take
+    clients_used: set[int] = set()
+
+    def tracked_take(self: Any, client_id: int, streamer: Any) -> None:
+        clients_used.add(client_id)
+        original_take(self, client_id, streamer)
+
+    lease_type._take = tracked_take
+    METRICS.reset_run(0.0)
+    barrier = asyncio.Event()
+    connector = rt.aiohttp.TCPConnector(limit=0)
+    timeout = rt.aiohttp.ClientTimeout(total=120, sock_read=30)
+    tasks: list[asyncio.Task[list[tuple[str, Outcome]]]] = []
+    wall_started = time.monotonic()
+    try:
+        async with rt.aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
+            for index in range(viewers):
+                tasks.append(asyncio.create_task(
+                    player_viewer(session, url, file_size, budget, offsets, barrier),
+                    name=f"bench_viewer_{index}",
+                ))
+            barrier.set()
+            viewer_results = await asyncio.gather(*tasks)
+    finally:
+        barrier.set()
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        lease_type._take = original_take
+    wall = time.monotonic() - wall_started
+
+    by_kind: dict[str, list[Outcome]] = {}
+    for results in viewer_results:
+        for kind, outcome in results:
+            by_kind.setdefault(kind, []).append(outcome)
+    every = [outcome for outcomes in by_kind.values() for outcome in outcomes]
+    summary = _aggregate_outcomes(every)
+    leftovers = await wait_for_slots_released(rt)
+    if any(leftovers.values()):
+        print(f"warning: slots not released after scenario: {leftovers}", file=sys.stderr)
+
+    def ttfb(kind: str, pct: float) -> float | None:
+        return percentile(_aggregate_outcomes(by_kind.get(kind, []))["ttfb"], pct)
+
+    return {
+        "clients": len(active_ids),
+        "viewers": viewers,
+        "requests": len(every),
+        "ok": summary["ok"],
+        "statuses": dict(sorted(summary["statuses"].items())),
+        "errors": dict(summary["errors"]),
+        "bytes": summary["bytes"],
+        "mib_per_s": round(summary["bytes"] / (1024 * 1024) / wall, 1) if wall > 0 else None,
+        "start_ttfb_p50_s": ttfb("start", 50),
+        "start_ttfb_p95_s": ttfb("start", 95),
+        "seek_ttfb_p50_s": ttfb("seek", 50),
+        "seek_ttfb_p95_s": ttfb("seek", 95),
+        "cont_ttfb_p50_s": ttfb("cont", 50),
+        "cont_ttfb_p95_s": ttfb("cont", 95),
+        "get_messages": METRICS.get_messages,
+        "clients_used": len(clients_used),
+        "flood_errors": METRICS.flood_errors,
+        "flood_log_waits": METRICS.flood_log_waits,
+        "slots_left": leftovers,
+    }
+
+
+def print_player_markdown(results: list[dict[str, Any]], meta: dict[str, Any]) -> None:
+    print(f"# player benchmark — {meta['started_at']}")
+    print(f"python {meta['python']}, wzgram {meta['wzgram']}, aiohttp {meta['aiohttp']}, "
+          f"message {meta['message_id']} ({meta['file_size']} bytes), "
+          f"{meta['player_mib']} MiB per position, {meta['seeks']} seek(s), "
+          f"clients available {meta['clients_available']}; each run starts cold")
+    print()
+    print("| clients | viewers | requests | 2xx | statuses | errors | MiB/s | "
+          "start TTFB p50 s | start TTFB p95 s | seek TTFB p50 s | seek TTFB p95 s | "
+          "cont TTFB p50 s | cont TTFB p95 s | GetMessages | clients used | flood errors | "
+          "flood log waits | slots left |")
+    print("| ---: | ---: | ---: | ---: | :--- | :--- | ---: | ---: | ---: | ---: | ---: | "
+          "---: | ---: | ---: | ---: | ---: | ---: | :--- |")
+    for row in results:
+        errors_str = ", ".join(f"{k}:{v}" for k, v in sorted(row.get("errors", {}).items())) or "-"
+        left_str = ", ".join(f"{k}:{v}" for k, v in row.get("slots_left", {}).items() if v) or "0"
+        rate = "-" if row["mib_per_s"] is None else f"{row['mib_per_s']:.1f}"
+        print(
+            f"| {row['clients']} | {row['viewers']} | "
+            f"{row['requests']} | {row['ok']} | {format_statuses(row['statuses'])} | {errors_str} | "
+            f"{rate} | {format_seconds(row['start_ttfb_p50_s'])} | "
+            f"{format_seconds(row['start_ttfb_p95_s'])} | {format_seconds(row['seek_ttfb_p50_s'])} | "
+            f"{format_seconds(row['seek_ttfb_p95_s'])} | {format_seconds(row['cont_ttfb_p50_s'])} | "
+            f"{format_seconds(row['cont_ttfb_p95_s'])} | {row['get_messages']} | "
+            f"{row['clients_used']} | {row['flood_errors']} | {row['flood_log_waits']} | {left_str} |"
+        )
 
 
 def format_seconds(value: float | None) -> str:
@@ -759,18 +993,29 @@ async def amain(rt: SimpleNamespace, args: argparse.Namespace) -> int:
                   file=sys.stderr)
 
         exit_code = 0
+        if args.player:
+            metadata["player_mib"] = args.player_mib
+            metadata["seeks"] = args.seeks
         for client_count, streams in pairs:
             if client_count > len(available_ids):
                 print(f"skip {client_count} clients: only {len(available_ids)} available",
                       file=sys.stderr)
                 continue
             active_ids = available_ids[:client_count]
-            row = await run_scenario(rt, base_url, args.message_id, target, active_ids,
-                                     streams, args.chunks)
+            if args.player:
+                row = await run_player_scenario(
+                    rt, base_url, target, active_ids, streams,
+                    args.player_mib * 1024 * 1024, args.seeks)
+            else:
+                row = await run_scenario(rt, base_url, args.message_id, target, active_ids,
+                                         streams, args.chunks)
             results.append(row)
+            ttfb_key = "ttfb_p95_s"
+            if args.player:
+                ttfb_key = "seek_ttfb_p95_s" if args.seeks else "start_ttfb_p95_s"
             print(f"done clients={client_count} streams={streams} "
                   f"statuses={format_statuses(row['statuses'])} "
-                  f"ttfb_p95={format_seconds(row['ttfb_p95_s'])}s",
+                  f"ttfb_p95={format_seconds(row[ttfb_key])}s",
                   file=sys.stderr, flush=True)
             if any(row["slots_left"].values()):
                 print(f"aborting: unreleased slots {row['slots_left']}", file=sys.stderr)
@@ -782,7 +1027,7 @@ async def amain(rt: SimpleNamespace, args: argparse.Namespace) -> int:
             print(json.dumps(metadata, indent=2, sort_keys=True))
         else:
             print()
-            print_markdown(results, metadata)
+            (print_player_markdown if args.player else print_markdown)(results, metadata)
         return exit_code
     except Exception as exc:
         print(f"benchmark failed: {type(exc).__name__}: {safe_text(str(exc))}", file=sys.stderr)
@@ -805,10 +1050,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--warmup", action="store_true", default=False,
                         help="run one throwaway round before measuring")
     parser.add_argument("--warmup-clients", type=int, default=8)
+    parser.add_argument("--session-dir", default=None,
+                        help="keep bot sessions here so later runs do not log in again")
     parser.add_argument("--json", action="store_true", help="emit JSON instead of Markdown")
+    parser.add_argument("--player", action="store_true",
+                        help="replay movi-player's range pattern; streams count viewers")
+    parser.add_argument("--player-mib", type=int, default=32,
+                        help="MiB each viewer reads at the start and after each seek")
+    parser.add_argument("--seeks", type=int, default=3, help="seeks per viewer")
     args = parser.parse_args(argv)
     if args.chunks < 1:
         parser.error("--chunks must be >= 1")
+    if args.player_mib < 1:
+        parser.error("--player-mib must be >= 1")
+    if args.seeks < 0:
+        parser.error("--seeks must be >= 0")
     if args.warmup_clients < 1:
         parser.error("--warmup-clients must be >= 1")
     if args.pairs:
@@ -847,12 +1103,17 @@ def main(argv: list[str] | None = None) -> int:
     saved_env = os.environ.copy()
     state = Path(tempfile.mkdtemp(prefix="thunder_capacity_"))
     os.environ["LOG_DIR"] = str(state / "logs")
-    os.environ["SESSION_DIR"] = str(state / "sessions")
+    session_dir = str(Path(args.session_dir).resolve() if args.session_dir else state / "sessions")
+    os.environ["SESSION_DIR"] = session_dir
     loop: asyncio.AbstractEventLoop | None = None
     try:
         loop = _new_loop()
         asyncio.set_event_loop(loop)
+        if args.session_dir and not Path(session_dir).exists():
+            Path(session_dir).mkdir(mode=0o700, parents=True)
         rt = _load_runtime()
+        if args.session_dir:
+            persist_secondary_sessions(sys.modules["Thunder.bot.clients"], session_dir)
         return loop.run_until_complete(amain(rt, args))
     except Exception as exc:
         print(f"benchmark failed: {type(exc).__name__}: {safe_text(str(exc))}", file=sys.stderr)

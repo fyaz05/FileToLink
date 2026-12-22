@@ -12,10 +12,13 @@ from pyrogram.types import Chat, InlineKeyboardButton, InlineKeyboardMarkup, Mes
 from Thunder.utils.flood_wait import DEFAULT_MAX_FLOOD_WAIT_SECONDS, FLOOD_WAIT_ERRORS, with_flood_retry
 from Thunder.utils.logger import logger
 from Thunder.utils.messages import MSG_COMMUNITY_CHANNEL
+from Thunder.utils.ttl_cache import TTLCache
 from Thunder.vars import Var
 
 _force_link = None
 _force_title = None
+# Confirmed memberships only; a refusal is always re-checked so a new join counts at once.
+_member_cache: TTLCache[tuple[int, int], bool] = TTLCache(300, 4096)
 
 async def get_force_info(bot: Client):
     global _force_link, _force_title
@@ -72,6 +75,8 @@ async def force_channel_check(client: Client, message: Message):
 
     channel_id = Var.FORCE_CHANNEL_ID
     user_id = message.from_user.id
+    if _member_cache.get((channel_id, user_id), False):
+        return True
     try:
         member = await with_flood_retry(
             lambda: client.get_chat_member(channel_id, user_id),
@@ -90,6 +95,7 @@ async def force_channel_check(client: Client, message: Message):
         ):
             await _reply_join_prompt(client, message)
             return False
+        _member_cache.set((channel_id, user_id), True)
         return True
     except UserNotParticipant:
         await _reply_join_prompt(client, message)

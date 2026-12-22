@@ -900,7 +900,7 @@ async def test_fetch_canonical_message_uses_raw_invoke_zero_sleep_and_retries_fl
         async def resolve_peer(self, _chat_id):
             return raw.types.InputPeerChannel(channel_id=1963752582, access_hash=1)
 
-        async def invoke(self, rpc, sleep_threshold=None):
+        async def invoke(self, rpc, sleep_threshold=None, **_kwargs):
             self.invoke_calls.append((rpc, sleep_threshold))
             if len(self.invoke_calls) == 1:
                 raise FloodPremiumWait(value=3)
@@ -986,7 +986,7 @@ async def test_throttled_canonical_validation_preserves_existing_record(monkeypa
         async def resolve_peer(self, _chat_id):
             return raw.types.InputPeerChannel(channel_id=1963752582, access_hash=1)
 
-        async def invoke(self, _rpc, sleep_threshold=None):
+        async def invoke(self, _rpc, sleep_threshold=None, **_kwargs):
             raise FloodWait(value=1)
 
     async def fake_sleep(_delay):
@@ -1065,7 +1065,7 @@ async def test_a_canonical_validation_timeout_preserves_the_record(monkeypatch):
         async def resolve_peer(self, _chat_id):
             await asyncio.sleep(10)
 
-        async def invoke(self, _rpc, sleep_threshold=None):
+        async def invoke(self, _rpc, sleep_threshold=None, **_kwargs):
             raise AssertionError("unreachable")
 
     async def fake_get_by_uid(_uid, **_kwargs):
@@ -1122,7 +1122,7 @@ async def test_confirmed_stale_canonical_record_still_replaces_record(monkeypatc
         async def resolve_peer(self, _chat_id):
             return raw.types.InputPeerChannel(channel_id=1963752582, access_hash=1)
 
-        async def invoke(self, _rpc, sleep_threshold=None):
+        async def invoke(self, _rpc, sleep_threshold=None, **_kwargs):
             return raw.types.messages.ChannelMessages(
                 pts=1,
                 count=1,
@@ -1234,7 +1234,7 @@ async def test_a_failed_stale_replacement_keeps_the_new_bin_copy(monkeypatch, ou
         async def resolve_peer(self, _chat_id):
             return raw.types.InputPeerChannel(channel_id=1963752582, access_hash=1)
 
-        async def invoke(self, _rpc, sleep_threshold=None):
+        async def invoke(self, _rpc, sleep_threshold=None, **_kwargs):
             return raw.types.messages.ChannelMessages(
                 pts=1, count=1, messages=[raw.types.MessageEmpty(id=77)],
                 chats=[], topics=[], users=[])

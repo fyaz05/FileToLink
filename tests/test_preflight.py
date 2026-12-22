@@ -76,7 +76,7 @@ class FakeClient:
         self._resolved_peer = chat_id
         return raw.types.InputPeerChannel(channel_id=abs(chat_id), access_hash=1)
 
-    async def invoke(self, rpc, sleep_threshold=None):
+    async def invoke(self, rpc, sleep_threshold=None, **_kwargs):
         self.message_calls.append((self._resolved_peer, [m.id for m in getattr(rpc, "id", [])]))
         self.sleep_thresholds.append(sleep_threshold)
         if self._messages_error:
@@ -652,7 +652,7 @@ async def test_secondary_member_and_history_checks_overlap():
                 pass
             return await super().get_chat_member(chat_id, user_id)
 
-        async def invoke(self, rpc, sleep_threshold=None):
+        async def invoke(self, rpc, sleep_threshold=None, **_kwargs):
             history_started.set()
             return await super().invoke(rpc, sleep_threshold)
 
@@ -669,7 +669,7 @@ async def test_secondary_member_and_history_checks_overlap():
 )
 async def test_secondary_member_failure_makes_no_history_call(monkeypatch, error, status):
     class NoHistoryClient(FakeClient):
-        async def invoke(self, rpc, sleep_threshold=None):
+        async def invoke(self, rpc, sleep_threshold=None, **_kwargs):
             raise AssertionError("a decisive member result must not call history")
 
     created = []
@@ -696,7 +696,7 @@ async def test_secondary_member_failure_cancels_blocked_history():
             await asyncio.wait_for(history_started.wait(), timeout=0.5)
             return chat_member(ChatMemberStatus.MEMBER)
 
-        async def invoke(self, rpc, sleep_threshold=None):
+        async def invoke(self, rpc, sleep_threshold=None, **_kwargs):
             history_started.set()
             await asyncio.Event().wait()
 
@@ -719,7 +719,7 @@ async def test_secondary_member_failure_cancels_blocked_history():
 )
 async def test_secondary_history_failures_keep_their_classification(error, status, fragment):
     class HistoryErrorClient(FakeClient):
-        async def invoke(self, rpc, sleep_threshold=None):
+        async def invoke(self, rpc, sleep_threshold=None, **_kwargs):
             raise error
 
     client = HistoryErrorClient(member_result=chat_member(ChatMemberStatus.ADMINISTRATOR))
@@ -733,7 +733,7 @@ async def test_secondary_check_outer_cancellation_propagates():
     started = asyncio.Event()
 
     class BlockingHistoryClient(FakeClient):
-        async def invoke(self, rpc, sleep_threshold=None):
+        async def invoke(self, rpc, sleep_threshold=None, **_kwargs):
             started.set()
             await asyncio.Event().wait()
 
@@ -748,7 +748,7 @@ async def test_secondary_check_outer_cancellation_propagates():
 
 async def test_secondary_history_cancelled_error_propagates():
     class CancellingHistoryClient(FakeClient):
-        async def invoke(self, rpc, sleep_threshold=None):
+        async def invoke(self, rpc, sleep_threshold=None, **_kwargs):
             raise asyncio.CancelledError
 
     client = CancellingHistoryClient(member_result=chat_member(ChatMemberStatus.ADMINISTRATOR))
@@ -1663,7 +1663,7 @@ async def test_shortening_on_without_credentials_warns(monkeypatch):
 async def test_a_working_provider_passes(monkeypatch):
     import Thunder.utils.shortener as shortener
 
-    async def fake_shorten(url):
+    async def fake_shorten(url, *, cached):
         return "https://cutt.ly/abc123"
 
     monkeypatch.setattr(shortener, "shorten", fake_shorten)
@@ -1676,7 +1676,7 @@ async def test_a_provider_returning_the_link_unchanged_warns(monkeypatch):
     """The original URL signals provider failure."""
     import Thunder.utils.shortener as shortener
 
-    async def fake_shorten(url):
+    async def fake_shorten(url, *, cached):
         return url
 
     monkeypatch.setattr(shortener, "shorten", fake_shorten)
@@ -1689,7 +1689,7 @@ async def test_a_provider_returning_the_link_unchanged_warns(monkeypatch):
 async def test_an_empty_result_warns(monkeypatch):
     import Thunder.utils.shortener as shortener
 
-    async def fake_shorten(url):
+    async def fake_shorten(url, *, cached):
         return ""
 
     monkeypatch.setattr(shortener, "shorten", fake_shorten)
@@ -1700,7 +1700,7 @@ async def test_an_empty_result_warns(monkeypatch):
 async def test_a_provider_timeout_names_the_provider_not_the_database(monkeypatch):
     import Thunder.utils.shortener as shortener
 
-    async def fake_shorten(url):
+    async def fake_shorten(url, *, cached):
         raise TimeoutError
 
     monkeypatch.setattr(shortener, "shorten", fake_shorten)
@@ -1714,7 +1714,7 @@ async def test_a_provider_timeout_names_the_provider_not_the_database(monkeypatc
 async def test_a_provider_error_warns_rather_than_failing_startup(monkeypatch):
     import Thunder.utils.shortener as shortener
 
-    async def fake_shorten(url):
+    async def fake_shorten(url, *, cached):
         raise RuntimeError("provider down")
 
     monkeypatch.setattr(shortener, "shorten", fake_shorten)
@@ -1725,7 +1725,7 @@ async def test_a_provider_error_warns_rather_than_failing_startup(monkeypatch):
 async def test_shortener_displays_host_only(monkeypatch):
     import Thunder.utils.shortener as shortener
 
-    async def fake_shorten(url):
+    async def fake_shorten(url, *, cached):
         return "https://cutt.ly/abc123"
 
     monkeypatch.setattr(shortener, "shorten", fake_shorten)
@@ -1750,7 +1750,7 @@ async def test_shortener_displays_host_only(monkeypatch):
 async def test_linkvertise_warns_without_live_check(monkeypatch, site):
     import Thunder.utils.shortener as shortener
 
-    async def boom(url):
+    async def boom(url, *, cached):
         raise AssertionError("Linkvertise must not be checked live")
 
     monkeypatch.setattr(shortener, "shorten", boom)

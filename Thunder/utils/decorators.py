@@ -69,7 +69,7 @@ async def require_token(client, message: Message):
             return True
 
         user_id = message.from_user.id
-        if user_id == Var.OWNER_ID or await allowed(user_id) or await check(user_id):
+        if await check(user_id):
             return True
 
         temp_token_string = None
@@ -147,7 +147,7 @@ async def get_shortener_status(client, message: Message):
     try:
         user_id = message.from_user.id if message.from_user else None
         use_shortener = getattr(Var, "SHORTEN_MEDIA_LINKS", False)
-        if user_id:
+        if user_id and use_shortener:
             try:
                 if user_id == Var.OWNER_ID or await allowed(user_id):
                     use_shortener = False

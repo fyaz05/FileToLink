@@ -149,7 +149,47 @@ class TestAuthorization:
             return None
 
         monkeypatch.setattr(tokens.db.authorized_users_col, "find_one", missing)
+        # Changed outside authorize/deauthorize, so the cached answer stays until invalidated.
+        assert await tokens.allowed(USER) is True
+        rate_limiter.invalidate_auth_cache(USER)
         assert await tokens.allowed(USER) is False
+
+    async def test_allowed_and_check_share_one_lookup(self, token_enabled, no_token, monkeypatch):
+        calls = []
+
+        async def find_one(query, *args, **kwargs):
+            calls.append(query)
+            return None
+
+        monkeypatch.setattr(tokens.db.authorized_users_col, "find_one", find_one)
+        assert await tokens.allowed(USER) is False
+        assert await tokens.check(USER) is False
+        assert await tokens.allowed(USER) is False
+        assert calls == [{"user_id": USER}]
+
+    async def test_allowed_does_not_cache_database_errors(self, token_enabled, monkeypatch):
+        async def boom(query, *args, **kwargs):
+            raise RuntimeError("database down")
+
+        monkeypatch.setattr(tokens.db.authorized_users_col, "find_one", boom)
+        with pytest.raises(RuntimeError):
+            await tokens.allowed(USER)
+        assert USER not in rate_limiter.auth_cache
+
+    async def test_authorize_makes_cached_refusal_expire_at_once(self, token_enabled, monkeypatch):
+        state = {"row": None}
+
+        async def find_one(query, *args, **kwargs):
+            return state["row"]
+
+        async def update_one(*args, **kwargs):
+            state["row"] = {"_id": "x"}
+
+        monkeypatch.setattr(tokens.db.authorized_users_col, "find_one", find_one)
+        monkeypatch.setattr(tokens.db.authorized_users_col, "update_one", update_one)
+        assert await tokens.allowed(USER) is False
+        await tokens.authorize(USER, Var.OWNER_ID)
+        assert await tokens.allowed(USER) is True
 
 
 class TestListing:
@@ -195,8 +235,24 @@ class TestListing:
         assert await tokens.list_allowed() == [{"user_id": 1}, {"user_id": 2}]
 
     async def test_get_user_returns_none_on_error(self, token_enabled, monkeypatch):
-        async def boom(query):
+        async def boom(query, *args):
             raise RuntimeError("database down")
 
         monkeypatch.setattr(tokens.db.token_col, "find_one", boom)
         assert await tokens.get_user(USER) is None
+
+
+@pytest.mark.parametrize(("call", "write"), [
+    (lambda: tokens.authorize(USER, OTHER), "update_one"),
+    (lambda: tokens.deauthorize(USER), "delete_one"),
+], ids=["authorize", "deauthorize"])
+async def test_timed_out_write_still_clears_the_cached_answer(monkeypatch, call, write):
+    """Regression: a write applied by MongoDB but timed out here left the old answer for 5 minutes."""
+    async def timed_out(*args, **kwargs):
+        raise TimeoutError
+
+    monkeypatch.setattr(tokens.db.authorized_users_col, write, timed_out)
+    rate_limiter.auth_cache[USER] = (True, time.time())
+    with pytest.raises(TimeoutError):
+        await call()
+    assert USER not in rate_limiter.auth_cache

@@ -632,3 +632,152 @@ async def test_amain_prints_results_before_returning_nonzero_on_unreleased_slots
     assert rc == 1
     assert len(calls) == 1
     assert '"work": 1' in out
+
+
+def test_plan_player_ranges_follows_movi_sizes():
+    mib = 1024 * 1024
+    assert capacity.plan_player_ranges(100 * mib, 0, 20 * mib, capacity.PLAYER_FIRST_RANGE) == [
+        (0, 4 * mib - 1), (4 * mib, 12 * mib - 1), (12 * mib, 20 * mib - 1)]
+    assert capacity.plan_player_ranges(10 * mib, 6 * mib, 20 * mib, capacity.PLAYER_RANGE) == [
+        (6 * mib, 10 * mib - 1)]
+    assert capacity.plan_player_ranges(10 * mib, 10 * mib, mib, capacity.PLAYER_RANGE) == []
+
+
+def test_seek_offsets_are_aligned_distinct_and_inside_the_file():
+    assert capacity.seek_offsets(100, 3, 10) == [20, 50, 70]
+    assert capacity.seek_offsets(5, 3, 10) == []
+    assert capacity.seek_offsets(100, 0, 10) == []
+
+
+@pytest.mark.parametrize("argv", [
+    ["--player-mib", "0"], ["--seeks", "-1"],
+])
+def test_capacity_parse_args_rejects_invalid_player_values(argv):
+    with pytest.raises(SystemExit) as exc_info:
+        capacity.parse_args(["--message-id", "1", *argv])
+    assert exc_info.value.code == 2
+
+
+async def test_player_viewer_follows_movi_ranges_and_caps_in_flight_at_two():
+    from aiohttp import web
+
+    size = 40 * 1024 * 1024
+    seen: list[tuple[str, str]] = []
+    active = 0
+    peak = 0
+
+    async def media(request):
+        nonlocal active, peak
+        if request.method == "HEAD":
+            seen.append(("HEAD", ""))
+            return web.Response(headers={"Content-Length": str(size)})
+        byte_range = request.headers["Range"]
+        seen.append(("GET", byte_range))
+        start, end = (int(v) for v in byte_range.removeprefix("bytes=").split("-"))
+        active += 1
+        peak = max(peak, active)
+        try:
+            response = web.StreamResponse(status=206)
+            response.content_length = end - start + 1
+            await response.prepare(request)
+            block = b"x" * (256 * 1024)
+            remaining = end - start + 1
+            while remaining:
+                piece = block[:min(len(block), remaining)]
+                await response.write(piece)
+                remaining -= len(piece)
+                await capacity.asyncio.sleep(0)
+            return response
+        finally:
+            active -= 1
+
+    app = web.Application()
+    app.router.add_route("*", "/media", media)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    barrier = capacity.asyncio.Event()
+    barrier.set()
+    mib = 1024 * 1024
+    try:
+        import aiohttp
+
+        async with aiohttp.ClientSession() as session:
+            results = await capacity.player_viewer(
+                session, f"http://127.0.0.1:{site.port}/media", size, 20 * mib, [32 * mib], barrier)
+    finally:
+        await runner.cleanup()
+
+    assert [kind for kind, _ in results] == ["head", "start", "cont", "cont", "seek"]
+    assert all(outcome[0] in (200, 206) and outcome[4] is None for _, outcome in results)
+    assert seen == [
+        ("HEAD", ""),
+        ("GET", f"bytes=0-{4 * mib - 1}"),
+        ("GET", f"bytes={4 * mib}-{12 * mib - 1}"),
+        ("GET", f"bytes={12 * mib}-{20 * mib - 1}"),
+        ("GET", f"bytes={32 * mib}-{40 * mib - 1}"),
+    ]
+    assert peak <= 2
+
+
+async def test_session_invoke_counts_wrapped_get_messages(monkeypatch):
+    class GetFile:
+        pass
+
+    class GetMessages:
+        pass
+
+    class Wrapper:
+        def __init__(self, query):
+            self.query = query
+
+    async def real_invoke(self, query, *args, **kwargs):
+        return "ok"
+
+    rt = SimpleNamespace(raw=SimpleNamespace(functions=SimpleNamespace(
+        upload=SimpleNamespace(GetFile=GetFile),
+        channels=SimpleNamespace(GetMessages=GetMessages),
+        messages=SimpleNamespace(GetMessages=GetMessages),
+    )))
+    active = SimpleNamespace(runtime=rt, session_invoke=real_invoke)
+    monkeypatch.setattr(capacity, "_ACTIVE", active)
+    monkeypatch.setattr(capacity, "METRICS", capacity.Metrics())
+    assert await capacity._tracked_session_invoke(None, Wrapper(GetMessages())) == "ok"
+    assert await capacity._tracked_session_invoke(None, GetMessages()) == "ok"
+    assert await capacity._tracked_session_invoke(None, Wrapper(object())) == "ok"
+    assert capacity.METRICS.get_messages == 2
+
+
+def test_persist_secondary_sessions_stores_each_bot_on_disk():
+    created = []
+    clients = SimpleNamespace(Client=lambda **kwargs: created.append(kwargs))
+    capacity.persist_secondary_sessions(clients, "/sessions")
+    clients.Client(name="1", bot_token="t", in_memory=True)
+    assert created == [
+        {"name": "client-1", "bot_token": "t", "in_memory": False, "workdir": "/sessions"}]
+
+
+@pytest.mark.parametrize("exists", [True, False])
+def test_session_dir_is_created_but_an_existing_one_keeps_its_mode(tmp_path, monkeypatch, exists):
+    """Regression: --session-dir made an existing directory private."""
+    target = tmp_path / "sessions"
+    if exists:
+        target.mkdir(mode=0o755)
+    mode = target.stat().st_mode if exists else None
+
+    def stop():
+        target.mkdir(exist_ok=True)
+        raise RuntimeError("runtime not needed")
+
+    changed = []
+    monkeypatch.setattr(Path, "chmod", lambda self, mode: changed.append(self))
+    monkeypatch.setattr(capacity, "_load_runtime", stop)
+    monkeypatch.setattr(capacity, "_stop_logger", lambda _module: None)
+    assert capacity.main(["--message-id", "1", "--session-dir", str(target)]) == 1
+    assert target.is_dir()
+    assert changed == []
+    if exists:
+        assert target.stat().st_mode == mode
+    elif os.name != "nt":
+        assert target.stat().st_mode & 0o777 == 0o700

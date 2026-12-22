@@ -18,14 +18,15 @@ from typing import Any
 from pyrogram import Client
 from pyrogram.errors import (
     ChannelInvalid,
+    FileIdInvalid,
     FileReferenceEmpty,
     FileReferenceExpired,
     FileReferenceInvalid,
     FloodPremiumWait,
     FloodWait,
-    InternalServerError,
+    LocationInvalid,
     MessageIdInvalid,
-    ServiceUnavailable,
+    RPCError,
 )
 from pyrogram.types import Message
 
@@ -53,8 +54,11 @@ from Thunder.vars import Var
 CHUNK_SIZE = 1024 * 1024
 MAX_FILE_REF_RETRIES = 2
 FILE_REFERENCE_ERRORS = (FileReferenceExpired, FileReferenceEmpty, FileReferenceInvalid)
-# Telegram-side failures that say "try again", not "this file does not exist".
-TRANSIENT_STREAM_ERRORS = (TimeoutError, OSError, InternalServerError, ServiceUnavailable)
+# The file itself is unusable, so no other bot can serve it either.
+MISSING_FILE_ERRORS = (MessageIdInvalid, FileIdInvalid, LocationInvalid)
+# Everything else from Telegram is about the connection or the bot (lost channel access,
+# revoked token), not proof that the file is missing.
+RETRYABLE_STREAM_ERRORS = (OSError, RPCError)
 # Bounds edited-message staleness and per-client memory.
 MESSAGE_CACHE_TTL_SECONDS = 60
 MESSAGE_CACHE_MAX_ITEMS = 128
@@ -69,10 +73,9 @@ _WZGRAM_WAIT_PATTERN = re.compile(
 class _StreamFloodPolicy:
     """Shared cap for surfaced waits and WZGram waits logged before its internal sleep."""
 
-    __slots__ = ("budget", "max_wait", "deadline", "started_stream")
+    __slots__ = ("max_wait", "deadline", "started_stream")
 
-    def __init__(self, budget: FloodBudget, max_wait: float | None, deadline: Deadline | None):
-        self.budget = budget
+    def __init__(self, max_wait: float | None, deadline: Deadline | None):
         self.max_wait = max_wait
         self.deadline = deadline
         self.started_stream = False
@@ -82,11 +85,11 @@ class _StreamFloodPolicy:
             return self.max_wait
         return self.deadline.capped(self.max_wait)
 
-    def charge_internal_wait(self, wait: float) -> None:
+    def check_internal_wait(self, wait: float) -> None:
+        # Only one wait's length counts: wzgram's parallel workers each report the same one, so
+        # adding them up is wrong. The caller's deadline and idle timeout bound the total.
         cap = self.cap()
         if cap is not None and wait > cap:
-            raise StreamThrottled(wait)
-        if not self.budget.claim(wait):
             raise StreamThrottled(wait)
 
 
@@ -95,8 +98,8 @@ _active_stream_flood_policy: ContextVar[_StreamFloodPolicy | None] = ContextVar(
 )
 
 
-def _charge_wzgram_internal_flood_wait(record: logging.LogRecord) -> bool:
-    """Charge WZGram's pre-sleep GetFile warning to the current stream's budget."""
+def _check_wzgram_internal_flood_wait(record: logging.LogRecord) -> bool:
+    """Refuse a WZGram GetFile wait, logged before its sleep, that is over the stream's cap."""
     if record.name not in _GET_FILE_LOGGERS:
         return True
     policy = _active_stream_flood_policy.get()
@@ -116,15 +119,15 @@ def _charge_wzgram_internal_flood_wait(record: logging.LogRecord) -> bool:
         wait = float(UNKNOWN_WAIT)
     if not math.isfinite(wait):
         wait = float(UNKNOWN_WAIT)
-    policy.charge_internal_wait(max(wait, 0.0))
+    policy.check_internal_wait(max(wait, 0.0))
     return True
 
 
 # WZGram 3.x catches short upload.GetFile FloodWaits in both Client.get_file
 # and Session._invoke and logs before sleeping. Worker tasks inherit this
-# ContextVar, so the shared budget stops the dependency before that sleep.
+# ContextVar, so the policy stops the dependency before that sleep.
 for _logger_name in _GET_FILE_LOGGERS:
-    logging.getLogger(_logger_name).addFilter(_charge_wzgram_internal_flood_wait)
+    logging.getLogger(_logger_name).addFilter(_check_wzgram_internal_flood_wait)
 
 
 def _advance_window(chunk_offset: int, chunk_limit: int, yielded_chunks: int) -> tuple[int, int, bool]:
@@ -164,7 +167,7 @@ class ByteStreamer:
         '_eviction_seq',
         '_evicted_floor',
         '_active_fetches',
-        '_inflight_messages',
+        '_reset_task',
     )
 
     def __init__(self, client: Client) -> None:
@@ -175,7 +178,7 @@ class ByteStreamer:
         self._eviction_seq = 0
         self._evicted_floor = 0
         self._active_fetches: dict[int, int] = {}
-        self._inflight_messages: dict[int, asyncio.Task[Message]] = {}
+        self._reset_task: asyncio.Task[None] | None = None
 
     def _message_generation(self, message_id: int) -> int:
         return self._cache_generations.get(message_id, self._evicted_floor)
@@ -201,8 +204,7 @@ class ByteStreamer:
         if message_id is None:
             return
         had_cache = self._message_cache.pop(message_id, None) is not None
-        had_inflight = self._inflight_messages.pop(message_id, None) is not None
-        if had_cache or had_inflight or message_id in self._active_fetches:
+        if had_cache or message_id in self._active_fetches:
             self._eviction_seq += 1
             self._cache_generations[message_id] = self._eviction_seq
             self._cache_generations.move_to_end(message_id)
@@ -240,7 +242,7 @@ class ByteStreamer:
                 except Exception as e:
                     if isinstance(e, _MESSAGE_CACHE_INVALID_ERRORS):
                         self._evict_message(message_id)
-                    if isinstance(e, TRANSIENT_STREAM_ERRORS):
+                    if isinstance(e, RETRYABLE_STREAM_ERRORS) and not isinstance(e, MISSING_FILE_ERRORS):
                         raise StreamRetryable(2, f"Telegram did not answer ({type(e).__name__})") from e
                     logger.debug(f"Error fetching message {message_id}: {e}", exc_info=True)
                     raise FileNotFound(f"Message {message_id} not found") from e
@@ -269,27 +271,23 @@ class ByteStreamer:
         cached = self._cached_message(message_id)
         if cached is not None:
             return cached
-        active_budget = budget or FloodBudget()
-        if budget is not None or max_flood_wait is not None or deadline is not None:
-            return await self._fetch_message_uncached(
-                message_id, active_budget, max_flood_wait=max_flood_wait, deadline=deadline
-            )
-        task = self._inflight_messages.get(message_id)
-        if task is None or task.done():
-            task = asyncio.create_task(
-                self._fetch_message_uncached(message_id, active_budget),
-                name=f"fetch_message_{message_id}",
-            )
-            self._inflight_messages[message_id] = task
+        return await self._fetch_message_uncached(
+            message_id, budget or FloodBudget(), max_flood_wait=max_flood_wait, deadline=deadline)
 
-            def _cleanup(done: asyncio.Task[Message]) -> None:
-                if self._inflight_messages.get(message_id) is done:
-                    self._inflight_messages.pop(message_id, None)
-                if not done.cancelled():
-                    done.exception()
+    def reset_connections(self) -> asyncio.Task[None]:
+        """Close idle media sessions in the background, so a dead one is not used again.
 
-            task.add_done_callback(_cleanup)
-        return await asyncio.shield(task)
+        wzgram replaces a silent session only after a 60s request timeout, which a switched
+        stream never reaches.
+        """
+        async def reset() -> None:
+            try:
+                await self.client.reap_media_sessions(idle_timeout=0)
+            except Exception as e:
+                logger.debug(f"Media session reset failed: {type(e).__name__}", exc_info=True)
+
+        self._reset_task = asyncio.create_task(reset(), name="media_session_reset")
+        return self._reset_task
 
     async def stream_file(
         self,
@@ -299,13 +297,15 @@ class ByteStreamer:
         budget: FloodBudget | None = None,
         max_flood_wait: float | None = None,
         deadline: Deadline | None = None,
+        expected_unique_id: str | None = None,
     ) -> AsyncGenerator[bytes]:
+        """Yield chunks; `expected_unique_id` rejects a message whose media is another file."""
         # One budget for the whole operation, initial fetch included; a caller
         # that resolved the target itself passes the budget it already spent from.
         budget = budget or FloodBudget()
-        policy = _StreamFloodPolicy(budget, max_flood_wait, deadline)
+        policy = _StreamFloodPolicy(max_flood_wait, deadline)
         stream = self._stream_file_with_policy(
-            media_ref, offset, limit, budget, max_flood_wait, deadline, policy)
+            media_ref, offset, limit, budget, max_flood_wait, deadline, policy, expected_unique_id)
         async with aclosing(stream):
             while True:
                 # Reset before yield so closing from another context cannot raise ValueError.
@@ -327,6 +327,7 @@ class ByteStreamer:
         max_flood_wait: float | None,
         deadline: Deadline | None,
         policy: _StreamFloodPolicy,
+        expected_unique_id: str | None,
     ) -> AsyncGenerator[bytes]:
         chunk_offset = offset // CHUNK_SIZE
         chunk_limit = 0
@@ -344,9 +345,11 @@ class ByteStreamer:
             target = media_ref
             raw_id = getattr(target, "id", None)
         refresh_id = raw_id if isinstance(raw_id, int) and not isinstance(raw_id, bool) else None
-        expected_unique_id = get_uniqid(target)
+        unique_id = get_uniqid(target)
+        if expected_unique_id is not None and unique_id != expected_unique_id:
+            self._evict_message(refresh_id)
+            raise FileNotFound(f"Media changed for message {raw_id}")
 
-        last_error: Exception | None = None
         file_ref_retries = 0
 
         while True:
@@ -358,6 +361,9 @@ class ByteStreamer:
                     async for chunk in stream:
                         policy.started_stream = True
                         yielded_chunks += 1
+                        # Limits apply per stall, not per download: long streams outlive many.
+                        budget.reset()
+                        file_ref_retries = 0
                         yield chunk
                 return
             except FLOOD_WAIT_ERRORS as e:
@@ -383,7 +389,7 @@ class ByteStreamer:
                     refreshed = await self.get_message(
                         refresh_id, budget, max_flood_wait=max_flood_wait,
                         deadline=None if policy.started_stream else deadline)
-                    if get_uniqid(refreshed) != expected_unique_id:
+                    if get_uniqid(refreshed) != unique_id:
                         self._evict_message(refresh_id)
                         raise FileNotFound(
                             f"Media changed during stream for message {refresh_id}"
@@ -394,17 +400,15 @@ class ByteStreamer:
             except StreamThrottled:
                 raise
             except Exception as e:
-                last_error = e
                 logger.debug(f"Error streaming media: {e}", exc_info=True)
                 if isinstance(e, _MESSAGE_CACHE_INVALID_ERRORS):
                     self._evict_message(refresh_id)
-                if policy.started_stream:
-                    raise
-                if isinstance(e, TRANSIENT_STREAM_ERRORS):
-                    raise StreamRetryable(2, f"Telegram did not answer ({type(e).__name__})") from e
-                break
-
-        raise FileNotFound(f"Unable to stream file: {last_error}") from last_error
+                if not isinstance(e, MISSING_FILE_ERRORS):
+                    if policy.started_stream:
+                        raise
+                    if isinstance(e, RETRYABLE_STREAM_ERRORS):
+                        raise StreamRetryable(2, f"Telegram did not answer ({type(e).__name__})") from e
+                raise FileNotFound(f"Unable to stream file: {e}") from e
 
     def get_file_info_sync(self, message: Message) -> dict[str, Any]:
         media = get_media(message)

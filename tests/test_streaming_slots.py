@@ -13,13 +13,13 @@ import pytest
 from aiohttp import web
 from bson.errors import InvalidBSON
 from pymongo.errors import PyMongoError
-from pyrogram.errors import FloodWait
+from pyrogram.errors import AuthKeyUnregistered, FloodWait
 
 from Thunder.bot import multi_clients, work_loads
 from Thunder.server import stream_routes as sr
 from Thunder.server.exceptions import FileNotFound, InvalidHash, StreamRetryable, StreamThrottled
 from Thunder.utils.bot_utils import build_fallback_token
-from Thunder.utils.flood_wait import FloodBudget
+from Thunder.utils.flood_wait import Deadline, FloodBudget
 from Thunder.vars import Var
 
 FILE_SIZE = 64 * 1024
@@ -65,7 +65,7 @@ class FakeStreamer:
         }
 
     async def stream_file(self, media_ref, offset=0, limit=0, budget=None, max_flood_wait=None,
-                          deadline=None):
+                          deadline=None, expected_unique_id=None):
         self.stream_calls.append((media_ref, offset, limit, budget))
         try:
             if self.mode == "throttled_stream_start":
@@ -1670,3 +1670,470 @@ async def test_control_and_preview_routes_ignore_overload(server, monkeypatch):
                     await response.read()
     finally:
         work_loads[0] = 0
+
+
+async def test_repeat_ranges_for_one_file_stay_on_one_client(server, monkeypatch):
+    base, holder = server
+    root = _origin(base)
+    canonical = f"{root}/f/{'a' * 20}/video.mp4"
+    per_client = {cid: FakeStreamer() for cid in range(3)}
+    monkeypatch.setattr(sr, "get_streamer", lambda client_id: per_client[client_id])
+    work_loads.clear()
+    work_loads.update({0: 0, 1: 0, 2: 0})
+
+    async with aiohttp.ClientSession() as session:
+        for start in (0, CHUNK, 2 * CHUNK):
+            headers = {"Range": f"bytes={start}-{start + CHUNK - 1}"}
+            async with session.get(canonical, headers=headers) as response:
+                await response.read()
+                assert response.status == 206
+        assert [len(per_client[cid].stream_calls) for cid in range(3)] == [3, 0, 0]
+
+        holder["canonical_record"] = {**holder["canonical_record"], "canonical_message_id": 2}
+        async with session.get(canonical, headers={"Range": "bytes=0-99"}) as response:
+            await response.read()
+            assert response.status == 206
+        assert [len(per_client[cid].stream_calls) for cid in range(3)] == [3, 1, 0]
+
+        # The fallback token names BIN message 1, the first canonical file's message.
+        for _ in range(2):
+            async with session.get(base, headers={"Range": "bytes=0-99"}) as response:
+                await response.read()
+                assert response.status == 206
+        assert [len(per_client[cid].get_message_calls) for cid in range(3)] == [2, 0, 0]
+    await wait_for_release()
+
+
+class PatternStreamer:
+    """Serves position-dependent bytes and fails in a chosen way after `good_chunks`."""
+
+    def __init__(self, data, chunk_size, good_chunks=None, failure=None):
+        self.data = data
+        self.chunk_size = chunk_size
+        self.good_chunks = good_chunks
+        self.failure = failure
+        self.calls = []
+        self.closed = 0
+        self.resets = 0
+        self.reset_task = None
+        self.reopened_during_reset = False
+
+    def reset_connections(self):
+        self.resets += 1
+        self.reset_task = asyncio.create_task(asyncio.sleep(0.01))
+        return self.reset_task
+
+    async def stream_file(self, media_ref, offset=0, limit=0, budget=None, max_flood_wait=None,
+                          deadline=None, expected_unique_id=None):
+        self.calls.append((media_ref, offset, limit, expected_unique_id))
+        self.reopened_during_reset = self.reset_task is not None and not self.reset_task.done()
+        try:
+            position = offset // self.chunk_size * self.chunk_size
+            sent = 0
+            while position < offset + limit:
+                if self.good_chunks is not None and sent == self.good_chunks:
+                    if self.failure == "stall":
+                        await asyncio.Event().wait()
+                    if self.failure == "short":
+                        return
+                    assert isinstance(self.failure, BaseException)
+                    raise self.failure
+                yield self.data[position:position + self.chunk_size]
+                position += self.chunk_size
+                sent += 1
+        finally:
+            self.closed += 1
+
+
+SWITCH_DATA = bytes(i * 31 % 251 for i in range(FILE_SIZE))
+
+
+@pytest.fixture
+def bots(server, monkeypatch):
+    base, _ = server
+    monkeypatch.setattr(sr, "CHUNK_SIZE", CHUNK)
+    monkeypatch.setattr(sr, "STALL_SWITCH_SECONDS", 0.2)
+    monkeypatch.setattr(sr, "NEXT_STALL_SWITCH_SECONDS", 0.2)
+
+    def install(*streamers):
+        monkeypatch.setattr(sr, "get_streamer", lambda client_id: streamers[client_id])
+        work_loads.clear()
+        work_loads.update(dict.fromkeys(range(len(streamers)), 0))
+        return f"{_origin(base)}/d/{'a' * 20}/video.mp4"
+
+    return install
+
+
+def _bot(*args, **kwargs):
+    return PatternStreamer(SWITCH_DATA, CHUNK, *args, **kwargs)
+
+
+@pytest.mark.parametrize("failure", [
+    "stall", "short", StreamThrottled(40), StreamRetryable(2, "expired"), ConnectionResetError("lost"),
+    FloodWait(value=40), AuthKeyUnregistered(),
+], ids=["stall", "short", "throttled", "retryable", "connection", "flood", "token-revoked"])
+@pytest.mark.parametrize("good_chunks", [0, 2])
+async def test_stream_continues_on_another_client(bots, good_chunks, failure):
+    """Regression: one bot losing its Telegram connections stalled or broke the download."""
+    broken, healthy = _bot(good_chunks, failure), _bot()
+    url = bots(broken, healthy)
+    async with aiohttp.ClientSession() as session:
+        async with session.get(url, headers={"Range": f"bytes=100-{FILE_SIZE - 50}"}) as response:
+            assert response.status == 206
+            assert await response.read() == SWITCH_DATA[100:FILE_SIZE - 49]
+        await wait_for_release()
+        resumed_at = good_chunks * CHUNK or 100
+        assert healthy.calls == [(1, resumed_at, FILE_SIZE - 49 - resumed_at, "abcdef123456")]
+        assert broken.closed == 1
+
+        async with session.get(url, headers={"Range": "bytes=0-9"}) as response:
+            assert await response.read() == SWITCH_DATA[:10]
+    assert len(broken.calls) == 1, "later requests for the file stay on the healthy client"
+    assert broken.resets == (failure == "stall"), "a silent bot's connections are replaced"
+    await wait_for_release()
+    assert work_loads == {0: 0, 1: 0}
+
+
+async def test_all_clients_failing_before_the_first_byte_returns_503(bots):
+    clients = [_bot(0, StreamThrottled(30 + i)) for i in range(3)]
+    url = bots(*clients)
+    async with aiohttp.ClientSession() as session:
+        async with session.get(url) as response:
+            assert response.status == 503
+            assert response.headers["Retry-After"] == "32"
+    assert [len(client.calls) for client in clients] == [1, 1, 1]
+    await wait_for_release()
+
+
+async def test_progress_makes_failed_clients_eligible_again(bots):
+    clients = [_bot(1, "short"), _bot(1, "short")]
+    url = bots(*clients)
+    async with aiohttp.ClientSession() as session:
+        async with session.get(url) as response:
+            assert await response.read() == SWITCH_DATA
+    assert [len(client.calls) for client in clients] == [2, 2]
+    await wait_for_release()
+
+
+async def test_switch_never_uses_a_full_client(bots):
+    broken, full = _bot(0, StreamThrottled(30)), _bot()
+    url = bots(broken, full)
+    work_loads[1] = sr.MAX_CONCURRENT_PER_CLIENT
+    async with aiohttp.ClientSession() as session:
+        async with session.get(url) as response:
+            assert response.status == 503
+    assert full.calls == []
+    assert work_loads == {0: 0, 1: sr.MAX_CONCURRENT_PER_CLIENT}
+
+
+async def test_single_client_keeps_the_full_idle_timeout(bots, monkeypatch):
+    class SlowStreamer(PatternStreamer):
+        async def stream_file(self, *args, **kwargs):
+            async for chunk in super().stream_file(*args, **kwargs):
+                await asyncio.sleep(0.3)
+                yield chunk
+
+    url = bots(SlowStreamer(SWITCH_DATA, CHUNK))
+    async with aiohttp.ClientSession() as session:
+        async with session.get(url) as response:
+            assert await response.read() == SWITCH_DATA
+    await wait_for_release()
+
+
+async def test_failed_client_rests_for_every_file_then_returns(bots, monkeypatch):
+    """Regression: only the stalled file avoided a bad bot; the next file waited on it too."""
+    clock = [1000.0]
+    monkeypatch.setattr(sr.time, "monotonic", lambda: clock[0])
+    broken, healthy = _bot(0, StreamThrottled(30)), _bot()
+    url = bots(broken, healthy)
+    async with aiohttp.ClientSession() as session:
+        async with session.get(url) as response:
+            assert await response.read() == SWITCH_DATA
+        async with session.get(f"{_origin(url)}/status") as response:
+            assert (await response.json())["resources"]["stream_failures"] == {"0": 1, "1": 0}
+    await wait_for_release()
+
+    other_file = 99
+    assert sr.select_optimal_client(other_file)[0] == 1
+    work_loads[1] = sr.MAX_CONCURRENT_PER_CLIENT
+    assert sr.select_optimal_client(other_file)[0] == 0, "a resting client still serves when the rest are full"
+    work_loads[1] = 0
+    assert sr.select_optimal_client(other_file)[0] == 1, "affinity does not hold a file on a resting client"
+    clock[0] += sr.CLIENT_REST_SECONDS
+    assert sr.select_optimal_client(7)[0] == 0
+
+
+async def test_failures_are_counted_without_another_client(bots):
+    url = bots(_bot(0, StreamThrottled(30)))
+    async with aiohttp.ClientSession() as session:
+        async with session.get(url) as response:
+            assert response.status == 503
+        async with session.get(f"{_origin(url)}/status") as response:
+            assert (await response.json())["resources"]["stream_failures"] == {"0": 1}
+
+
+@pytest.mark.parametrize("mode", ["throttled_fetch", "stall"])
+async def test_fallback_lookup_moves_to_another_client(server, monkeypatch, mode):
+    """Regression: a fallback link failed when the one client looking up its message did."""
+    class StalledLookup(FakeStreamer):
+        async def get_message(self, *args, **kwargs):
+            self.get_message_calls.append(args)
+            await asyncio.Event().wait()
+
+    base, _ = server
+    broken = StalledLookup() if mode == "stall" else FakeStreamer(mode)
+    healthy = FakeStreamer()
+    monkeypatch.setattr(sr, "STALL_SWITCH_SECONDS", 0.2)
+    monkeypatch.setattr(sr, "get_streamer", lambda client_id: [broken, healthy][client_id])
+    work_loads.update({0: 0, 1: 0})
+    async with aiohttp.ClientSession() as session:
+        async with session.get(base) as response:
+            assert response.status == 200
+            assert len(await response.read()) == FILE_SIZE
+    assert (len(broken.get_message_calls), len(healthy.stream_calls)) == (1, 1)
+    await wait_for_release()
+
+
+async def test_removed_client_leaves_no_failure_record(bots):
+    bots(_bot(), _bot())
+    lease = sr._ClientLease(1)
+    removed = lease.client_id
+    work_loads.pop(removed)
+    sr.forget_client(removed)
+    assert lease.recover(Deadline(60))
+    assert sr._client_failures == {}
+    lease.release()
+
+
+async def test_single_client_stall_is_counted(bots, monkeypatch):
+    monkeypatch.setattr(Var, "STREAM_IDLE_TIMEOUT", 1)
+    url = bots(_bot(1, "stall"))
+    async with aiohttp.ClientSession() as session:
+        with pytest.raises(aiohttp.ClientPayloadError):
+            async with session.get(url) as response:
+                await response.read()
+    await wait_for_release()
+    assert sr._client_failures[0][0] == 1
+
+
+async def test_resting_clients_do_not_break_affinity(bots):
+    """Regression: an idle resting client, or all of them resting, scattered one file's requests."""
+    bots(_bot(), _bot(), _bot())
+    rested = (1, sr.time.monotonic() + 60)
+    work_loads.update({0: 0, 1: 2, 2: 2})
+    sr._client_failures[0] = rested
+    sr._remember_affinity(7, 2)
+    assert sr.select_optimal_client(7)[0] == 2
+
+    work_loads.update({0: 0, 1: 0, 2: 0})
+    sr._client_failures.update({0: rested, 1: rested, 2: rested})
+    assert [sr.select_optimal_client(7)[0] for _ in range(4)] == [2, 2, 2, 2]
+
+
+async def test_first_stream_checks_the_stored_file_identity(bots):
+    bot = _bot()
+    url = bots(bot)
+    async with aiohttp.ClientSession() as session:
+        async with session.get(url) as response:
+            await response.read()
+    assert bot.calls[0][3] == "abcdef123456"
+    await wait_for_release()
+
+
+async def _silent(lease, window=5.0):
+    """Seconds the lease waited on a reply that never comes."""
+    started = asyncio.get_running_loop().time()
+    with pytest.raises(TimeoutError):
+        await lease.fetch(asyncio.Event().wait(), Deadline(window))
+    return asyncio.get_running_loop().time() - started
+
+
+async def test_silence_is_judged_sooner_for_a_replacement(bots, monkeypatch):
+    bots(_bot(), _bot(), _bot())
+    monkeypatch.setattr(sr, "STALL_SWITCH_SECONDS", 0.8)
+    monkeypatch.setattr(sr, "NEXT_STALL_SWITCH_SECONDS", 0.1)
+    lease = sr._ClientLease(1)
+    assert 0.75 <= await _silent(lease)
+    assert lease.recover(Deadline(5))
+    assert await _silent(lease) < 0.7
+    assert lease.recover(Deadline(5))
+    assert 0.95 <= await _silent(lease, 1), "the last client gets all the time left"
+    lease.release()
+    assert not sr._leases
+
+
+@pytest.mark.parametrize("evidence", ["silent", "late"])
+async def test_slow_link_does_not_switch_or_blame_clients(bots, evidence):
+    """Regression: on a slow link every bot looked silent, and switching made downloads fail."""
+    bots(_bot(), _bot(), _bot())
+    now = asyncio.get_running_loop().time()
+    mine, *others = [sr._ClientLease(i) for i in range(3)]
+    for other in others:
+        if evidence == "silent":
+            other._silent_since = now - 60
+        else:
+            sr._late_replies[other.client_id] = now + 60
+    assert await _silent(mine, 0.6) == pytest.approx(0.6, abs=0.1)
+    assert not mine.recover(Deadline(0))
+    assert sr._client_failures == {}
+    for lease in (mine, *others):
+        lease.release()
+
+
+async def test_patience_scales_with_the_measured_speed(bots, monkeypatch):
+    """Regression: on a full but fast link a broken bot was never replaced."""
+    monkeypatch.setattr(sr, "SLOW_LINK_BYTES_PER_STREAM", 100)
+    monkeypatch.setattr(sr, "RATE_WINDOW_SECONDS", 10)
+    bots(_bot(), _bot(), _bot())
+    mine, *others = [sr._ClientLease(i) for i in range(3)]
+    for other in others:
+        other._silent_since = asyncio.get_running_loop().time() - 60
+    others[0].progressed(6000)
+    assert mine._patience() == pytest.approx(0.5), "3 streams x 100 bytes at 600 bytes/s"
+    assert 0.45 <= await _silent(mine)
+    assert mine.recover(Deadline(5))
+    assert set(sr._client_failures) == {0}
+    for lease in (mine, *others):
+        lease.release()
+
+
+async def test_one_silent_client_is_replaced_while_the_others_deliver(bots):
+    bots(_bot(), _bot(), _bot(), _bot())
+    leases = [sr._ClientLease(i) for i in range(4)]
+    leases[1]._silent_since = asyncio.get_running_loop().time() - 60
+    assert await _silent(leases[0]) < 1, "one other silent bot of three is no slow link"
+    assert leases[0].recover(Deadline(5))
+    assert set(sr._client_failures) == {0}
+    for lease in leases:
+        lease.release()
+
+
+async def test_late_reply_is_kept_and_remembered_as_a_slow_link(bots):
+    bots(_bot(), _bot())
+    lease = sr._ClientLease(1)
+    work_loads[1] = sr.MAX_CONCURRENT_PER_CLIENT
+    assert await lease.fetch(asyncio.sleep(0.3, "reply"), Deadline(5)) == "reply"
+    assert lease.client_id in sr._late_replies
+    lease.release()
+
+
+async def test_window_end_is_final_and_blames_no_client_cut_short(bots):
+    bots(_bot(), _bot(), _bot())
+    lease = sr._ClientLease(1)
+    first = lease.client_id
+    lease.stalled_for = 0.2
+    assert lease.recover(Deadline(5))
+    lease.stalled_for = 0.05
+    assert not lease.recover(Deadline(0.05)), "uvloop can fire the window's timer slightly early"
+    assert set(sr._client_failures) == {first}, "a client cut short by the window is not blamed"
+    lease.release()
+
+
+async def test_impatient_viewer_is_not_sent_back_to_a_dead_client(bots, monkeypatch):
+    """Regression: a player leaving before the stall limit got the same dead bot on every retry."""
+    monkeypatch.setattr(sr, "STALL_SWITCH_SECONDS", 15)
+    monkeypatch.setattr(sr, "ABANDONED_SECONDS", 0.2)
+    dead, healthy = _bot(0, "stall"), _bot()
+    url = bots(dead, healthy)
+    timeout = aiohttp.ClientTimeout(total=0.5)
+    async with aiohttp.ClientSession() as session:
+        with pytest.raises(TimeoutError):
+            await session.get(url, timeout=timeout)
+        await wait_for_release()
+        async with session.get(url, timeout=timeout) as response:
+            assert await response.read() == SWITCH_DATA
+    assert (len(dead.calls), len(healthy.calls)) == (1, 1)
+    assert sr._client_failures[0][0] == 0, "leaving is no proof of a failure"
+
+
+@pytest.mark.parametrize("reason", ["quick", "slow link"])
+async def test_leaving_viewer_does_not_rest_a_healthy_client(bots, monkeypatch, reason):
+    monkeypatch.setattr(sr, "ABANDONED_SECONDS", 5 if reason == "quick" else 0.05)
+    bots(_bot(), _bot())
+    mine, other = sr._ClientLease(1), sr._ClientLease(2)
+    if reason == "slow link":
+        other._silent_since = asyncio.get_running_loop().time() - 60
+    waiting = asyncio.create_task(mine.fetch(asyncio.Event().wait(), Deadline(5)))
+    await asyncio.sleep(0.1)
+    waiting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiting
+    assert sr._client_failures == {}
+    mine.release()
+    other.release()
+
+
+async def test_patience_is_bounded_with_many_streams_or_no_traffic(bots):
+    """Regression: a dead bot outlasted the idle timeout with 6 streams per bot, or when all were silent."""
+    bots(*[_bot() for _ in range(8)])
+    leases = [sr._ClientLease(i) for i in range(16)] + [object.__new__(sr._ClientLease) for _ in range(32)]
+    now = asyncio.get_running_loop().time()
+    for index, lease in enumerate(leases):
+        lease.client_id, lease._silent_since = index % 8, now - 60
+        sr._leases.add(lease)
+    assert leases[0]._patience() == sr.DEAD_LINK_SECONDS
+    leases[1].progressed(15 * 1024 * 1024 * sr.RATE_WINDOW_SECONDS)
+    assert leases[0]._patience() == pytest.approx(20 * 24 / 15)
+
+
+async def test_connections_are_kept_while_another_stream_uses_the_client(bots):
+    broken, healthy = _bot(1, "stall"), _bot()
+    url = bots(broken, healthy)
+    work_loads.update({0: 1, 1: 1})
+    async with aiohttp.ClientSession() as session:
+        async with session.get(url) as response:
+            assert await response.read() == SWITCH_DATA
+    assert (len(broken.calls), broken.resets) == (1, 0)
+
+
+async def test_impatient_viewer_leaves_a_dead_client_even_when_the_link_seems_slow(bots, monkeypatch):
+    """Regression: another client's late reply kept every retry on the same dead bot."""
+    monkeypatch.setattr(sr, "ABANDONED_SECONDS", 0.05)
+    bots(*[_bot() for _ in range(4)])
+    other = sr._ClientLease(2)
+    sr._late_replies[other.client_id] = asyncio.get_running_loop().time() + 60
+    other.progressed(1024)
+    used = []
+    for _ in range(3):
+        lease = sr._ClientLease(1)
+        used.append(lease.client_id)
+        waiting = asyncio.create_task(lease.fetch(asyncio.Event().wait(), Deadline(5)))
+        await asyncio.sleep(0.1)
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        lease.release()
+    other.release()
+    assert len(set(used)) == 3
+    assert sr._client_failures == {}
+
+
+async def test_file_shorter_than_stored_blames_no_client(bots):
+    """Regression: a wrong stored size rested every bot for a minute."""
+    clients = [_bot(0, "short") for _ in range(3)]
+    url = bots(*clients)
+    async with aiohttp.ClientSession() as session:
+        async with session.get(url) as response:
+            assert response.status == 500
+    assert [len(client.calls) for client in clients] == [1, 1, 1]
+    assert sr._client_failures == {}
+
+
+async def test_lone_stalled_client_gets_new_connections_when_the_others_fill_up(bots, monkeypatch):
+    stalled, other = _bot(1, "stall"), _bot()
+    url = bots(stalled, other)
+    recover = sr._ClientLease.recover
+
+    def filled_up(self, window, **kwargs):
+        work_loads[1] = sr.MAX_CONCURRENT_PER_CLIENT
+        return recover(self, window, **kwargs)
+
+    monkeypatch.setattr(sr._ClientLease, "recover", filled_up)
+    async with aiohttp.ClientSession() as session:
+        async with session.get(url) as response:
+            work_loads[1] = 0
+            stalled.good_chunks = None
+            assert await response.read() == SWITCH_DATA
+    assert (len(stalled.calls), stalled.resets, other.calls) == (2, 1, [])
+    assert not stalled.reopened_during_reset, "wzgram keeps the dead sessions of a pool in use"
+    work_loads[1] = 0
