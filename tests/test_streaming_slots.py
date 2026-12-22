@@ -1715,13 +1715,18 @@ class PatternStreamer:
         self.calls = []
         self.closed = 0
         self.resets = 0
+        self.reset_task = None
+        self.reopened_during_reset = False
 
     def reset_connections(self):
         self.resets += 1
+        self.reset_task = asyncio.create_task(asyncio.sleep(0.01))
+        return self.reset_task
 
     async def stream_file(self, media_ref, offset=0, limit=0, budget=None, max_flood_wait=None,
                           deadline=None, expected_unique_id=None):
         self.calls.append((media_ref, offset, limit, expected_unique_id))
+        self.reopened_during_reset = self.reset_task is not None and not self.reset_task.done()
         try:
             position = offset // self.chunk_size * self.chunk_size
             sent = 0
@@ -2130,4 +2135,5 @@ async def test_lone_stalled_client_gets_new_connections_when_the_others_fill_up(
             stalled.good_chunks = None
             assert await response.read() == SWITCH_DATA
     assert (len(stalled.calls), stalled.resets, other.calls) == (2, 1, [])
+    assert not stalled.reopened_during_reset, "wzgram keeps the dead sessions of a pool in use"
     work_loads[1] = 0

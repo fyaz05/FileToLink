@@ -896,7 +896,10 @@ async def _serve_media_response(
                 await _close_media_stream(stream)
                 own_slot = lease.client_id == old_client
                 if lease.stalled_for is not None and work_loads.get(old_client, 0) <= own_slot:
-                    old_streamer.reset_connections()
+                    reset = old_streamer.reset_connections()
+                    if own_slot:
+                        # wzgram keeps the sessions of a pool in use, so finish before reopening.
+                        await asyncio.wait((reset,), timeout=STREAM_CLOSE_TIMEOUT_SECONDS)
                 stream = open_stream(lease.message_id)
                 bytes_to_skip = (prepared.start + bytes_sent) % CHUNK_SIZE
                 continue

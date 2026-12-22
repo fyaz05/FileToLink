@@ -879,7 +879,5 @@ async def test_reset_connections_closes_idle_media_sessions(fails):
                 raise OSError("already closed")
 
     streamer = streamer_for(PooledClient(1))
-    streamer.reset_connections()
-    assert streamer._reset_task is not None
-    await streamer._reset_task
+    await streamer.reset_connections()
     assert calls == [0]

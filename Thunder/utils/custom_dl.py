@@ -274,7 +274,7 @@ class ByteStreamer:
         return await self._fetch_message_uncached(
             message_id, budget or FloodBudget(), max_flood_wait=max_flood_wait, deadline=deadline)
 
-    def reset_connections(self) -> None:
+    def reset_connections(self) -> asyncio.Task[None]:
         """Close idle media sessions in the background, so a dead one is not used again.
 
         wzgram replaces a silent session only after a 60s request timeout, which a switched
@@ -287,6 +287,7 @@ class ByteStreamer:
                 logger.debug(f"Media session reset failed: {type(e).__name__}", exc_info=True)
 
         self._reset_task = asyncio.create_task(reset(), name="media_session_reset")
+        return self._reset_task
 
     async def stream_file(
         self,
