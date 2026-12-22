@@ -377,7 +377,7 @@ class ShortenerSystem:
                 logger.error(f"Failed to initialize ShortenerSystem: {type(e).__name__}")
                 return False
 
-    async def short_url(self, url: str) -> str:
+    async def short_url(self, url: str, *, cached: bool = True) -> str:
         if self._closed or not self.ready:
             return url
         plugin = self.plugin
@@ -385,9 +385,10 @@ class ShortenerSystem:
             return url
         api_key = Var.URL_SHORTENER_API_KEY
         key = (getattr(plugin, "domain", ""), api_key, url)
-        cached = self._short_links.get(key, None)
-        if cached is not None:
-            return cached
+        # A plugin without a session builds links locally, so there is no request to save.
+        cached = cached and plugin.uses_session
+        if cached and (short := self._short_links.get(key, None)) is not None:
+            return short
 
         self._in_flight += 1
         self._drained.clear()
@@ -403,7 +404,7 @@ class ShortenerSystem:
                 self._drained.set()
         if not isinstance(result, str) or not result:
             return url
-        if result != url:
+        if cached and result != url:
             # Failures fall back to the original URL and are never cached.
             self._short_links.set(key, result)
         return result
@@ -446,12 +447,13 @@ class ShortenerSystem:
 _system = ShortenerSystem()
 
 
-async def shorten(url: str) -> str:
+async def shorten(url: str, *, cached: bool = True) -> str:
+    """Shorten `url`; `cached=False` always asks the provider."""
     if _system._closed:
         return url
     if not _system.ready:
         await _system.initialize()
-    return await _system.short_url(url)
+    return await _system.short_url(url, cached=cached)
 
 
 def begin_close_shortener() -> None:

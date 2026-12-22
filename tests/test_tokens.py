@@ -235,8 +235,24 @@ class TestListing:
         assert await tokens.list_allowed() == [{"user_id": 1}, {"user_id": 2}]
 
     async def test_get_user_returns_none_on_error(self, token_enabled, monkeypatch):
-        async def boom(query):
+        async def boom(query, *args):
             raise RuntimeError("database down")
 
         monkeypatch.setattr(tokens.db.token_col, "find_one", boom)
         assert await tokens.get_user(USER) is None
+
+
+@pytest.mark.parametrize(("call", "write"), [
+    (lambda: tokens.authorize(USER, OTHER), "update_one"),
+    (lambda: tokens.deauthorize(USER), "delete_one"),
+], ids=["authorize", "deauthorize"])
+async def test_timed_out_write_still_clears_the_cached_answer(monkeypatch, call, write):
+    """Regression: a write applied by MongoDB but timed out here left the old answer for 5 minutes."""
+    async def timed_out(*args, **kwargs):
+        raise TimeoutError
+
+    monkeypatch.setattr(tokens.db.authorized_users_col, write, timed_out)
+    rate_limiter.auth_cache[USER] = (True, time.time())
+    with pytest.raises(TimeoutError):
+        await call()
+    assert USER not in rate_limiter.auth_cache

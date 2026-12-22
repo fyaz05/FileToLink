@@ -10,11 +10,13 @@ from pyrogram.errors import (
     AuthKeyUnregistered,
     ChannelInvalid,
     ChannelPrivate,
+    FileIdInvalid,
     FileReferenceEmpty,
     FileReferenceExpired,
     FileReferenceInvalid,
     FloodPremiumWait,
     FloodWait,
+    LocationInvalid,
     MessageIdInvalid,
 )
 from pyrogram.file_id import FileId
@@ -277,7 +279,7 @@ async def test_a_wait_over_the_idle_budget_is_refused_with_its_value(sleeps):
     assert sleeps == [], "a wait over the budget must not be slept"
 
 
-async def test_wzgram_internal_flood_waits_share_the_stream_budget(sleeps):
+async def test_wzgram_internal_wait_over_the_cap_is_refused_before_its_sleep(sleeps):
     logger = logging.getLogger("pyrogram.session.session")
 
     class WzgramLikeClient(FloodingClient):
@@ -294,45 +296,39 @@ async def test_wzgram_internal_flood_waits_share_the_stream_budget(sleeps):
                 await asyncio.sleep(wait)
 
             await asyncio.create_task(hidden_retry(3))
-            await asyncio.create_task(hidden_retry(2, alternate_format=True))
+            await asyncio.create_task(hidden_retry(5, alternate_format=True))
             yield b"chunk"
 
-    budget = FloodBudget(max_retries=3, max_seconds=4)
     client = WzgramLikeClient(1)
 
     with pytest.raises(StreamThrottled) as caught:
-        async for _ in streamer_for(client).stream_file(media(), budget=budget):
+        async for _ in streamer_for(client).stream_file(media(), max_flood_wait=4):
             pass
 
-    assert caught.value.retry_after == 2
-    assert budget.retries == 0, "wzgram retries these itself"
-    assert budget.total_wait == 3
+    assert caught.value.retry_after == 5
     assert sleeps == [3], "the second hidden wait must be rejected before its sleep"
 
 
-async def test_session_logger_filter_charges_get_file_waits_and_ignores_others(sleeps):
+async def test_session_logger_filter_checks_get_file_waits_and_ignores_others(sleeps):
     session_logger = logging.getLogger("pyrogram.session.session")
-    assert custom_dl._charge_wzgram_internal_flood_wait in session_logger.filters
+    assert custom_dl._check_wzgram_internal_flood_wait in session_logger.filters
 
     class SessionLogClient(FloodingClient):
         async def stream_media(self, target, offset=0, limit=0):
-            session_logger.warning("Waiting for 5 seconds before messages.GetMessages")
+            session_logger.warning("Waiting for 55 seconds before messages.GetMessages")
             session_logger.warning(
                 'Waiting for 2 seconds before continuing (required by "upload.GetFile")'
             )
             session_logger.warning("Waiting for inf seconds before upload.GetFile")
             yield b"chunk"
 
-    budget = FloodBudget(max_retries=3, max_seconds=10)
     client = SessionLogClient(1)
 
     with pytest.raises(StreamThrottled) as caught:
-        async for _ in streamer_for(client).stream_file(media(), budget=budget):
+        async for _ in streamer_for(client).stream_file(media(), max_flood_wait=50):
             pass
 
     assert caught.value.retry_after == flood_wait.UNKNOWN_WAIT
-    assert budget.retries == 0
-    assert budget.total_wait == 2
 
 
 async def test_the_setup_deadline_caps_a_flood_before_the_first_chunk(sleeps):
@@ -930,9 +926,10 @@ async def test_stream_file_close_from_different_context_does_not_raise():
     await asyncio.create_task(gen.aclose(), context=other_ctx)
 
 
+@pytest.mark.parametrize("seconds", [1, 30])
 @pytest.mark.parametrize("before_first_chunk", [True, False])
-async def test_parallel_short_waits_do_not_abort_a_stream(sleeps, before_first_chunk):
-    """Regression: a fourth 1s wait, reported by wzgram's parallel workers, killed the download."""
+async def test_parallel_waits_do_not_abort_a_stream(sleeps, before_first_chunk, seconds):
+    """Regression: one wait, reported by each of wzgram's parallel workers, was added up."""
     logger = logging.getLogger("pyrogram.client")
 
     class BusyClient(FloodingClient):
@@ -941,7 +938,7 @@ async def test_parallel_short_waits_do_not_abort_a_stream(sleeps, before_first_c
                 yield b"first"
             for _ in range(15):
                 logger.warning(
-                    '[%s] Waiting for %s seconds before continuing (required by "upload.GetFile")', "bot", 1)
+                    '[%s] Waiting for %s seconds before continuing (required by "upload.GetFile")', "bot", seconds)
             yield b"last"
 
     got = [chunk async for chunk in streamer_for(BusyClient(1)).stream_file(media(), max_flood_wait=60)]
@@ -996,7 +993,15 @@ async def test_bot_side_errors_are_retryable_not_missing(sleeps, error):
             pass
 
 
-async def test_missing_message_is_still_not_found(sleeps):
+@pytest.mark.parametrize("after", [0, 1])
+@pytest.mark.parametrize("error", [MessageIdInvalid, FileIdInvalid, LocationInvalid])
+async def test_unusable_file_is_not_found_instead_of_a_bot_failure(sleeps, error, after):
+    with pytest.raises(FileNotFound):
+        async for _ in streamer_for(FloodingClient(2, stream_errors=[(after, error())])).stream_file(42):
+            pass
+
+
+async def test_missing_message_is_not_found(sleeps):
     with pytest.raises(FileNotFound):
         async for _ in streamer_for(FloodingClient(2, fetch_errors=[MessageIdInvalid()])).stream_file(42):
             pass

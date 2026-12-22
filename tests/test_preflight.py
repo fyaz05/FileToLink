@@ -1663,7 +1663,7 @@ async def test_shortening_on_without_credentials_warns(monkeypatch):
 async def test_a_working_provider_passes(monkeypatch):
     import Thunder.utils.shortener as shortener
 
-    async def fake_shorten(url):
+    async def fake_shorten(url, *, cached):
         return "https://cutt.ly/abc123"
 
     monkeypatch.setattr(shortener, "shorten", fake_shorten)
@@ -1676,7 +1676,7 @@ async def test_a_provider_returning_the_link_unchanged_warns(monkeypatch):
     """The original URL signals provider failure."""
     import Thunder.utils.shortener as shortener
 
-    async def fake_shorten(url):
+    async def fake_shorten(url, *, cached):
         return url
 
     monkeypatch.setattr(shortener, "shorten", fake_shorten)
@@ -1689,7 +1689,7 @@ async def test_a_provider_returning_the_link_unchanged_warns(monkeypatch):
 async def test_an_empty_result_warns(monkeypatch):
     import Thunder.utils.shortener as shortener
 
-    async def fake_shorten(url):
+    async def fake_shorten(url, *, cached):
         return ""
 
     monkeypatch.setattr(shortener, "shorten", fake_shorten)
@@ -1700,7 +1700,7 @@ async def test_an_empty_result_warns(monkeypatch):
 async def test_a_provider_timeout_names_the_provider_not_the_database(monkeypatch):
     import Thunder.utils.shortener as shortener
 
-    async def fake_shorten(url):
+    async def fake_shorten(url, *, cached):
         raise TimeoutError
 
     monkeypatch.setattr(shortener, "shorten", fake_shorten)
@@ -1714,7 +1714,7 @@ async def test_a_provider_timeout_names_the_provider_not_the_database(monkeypatc
 async def test_a_provider_error_warns_rather_than_failing_startup(monkeypatch):
     import Thunder.utils.shortener as shortener
 
-    async def fake_shorten(url):
+    async def fake_shorten(url, *, cached):
         raise RuntimeError("provider down")
 
     monkeypatch.setattr(shortener, "shorten", fake_shorten)
@@ -1725,7 +1725,7 @@ async def test_a_provider_error_warns_rather_than_failing_startup(monkeypatch):
 async def test_shortener_displays_host_only(monkeypatch):
     import Thunder.utils.shortener as shortener
 
-    async def fake_shorten(url):
+    async def fake_shorten(url, *, cached):
         return "https://cutt.ly/abc123"
 
     monkeypatch.setattr(shortener, "shorten", fake_shorten)
@@ -1750,7 +1750,7 @@ async def test_shortener_displays_host_only(monkeypatch):
 async def test_linkvertise_warns_without_live_check(monkeypatch, site):
     import Thunder.utils.shortener as shortener
 
-    async def boom(url):
+    async def boom(url, *, cached):
         raise AssertionError("Linkvertise must not be checked live")
 
     monkeypatch.setattr(shortener, "shorten", boom)

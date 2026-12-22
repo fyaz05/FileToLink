@@ -19,7 +19,7 @@ from Thunder.bot import multi_clients, work_loads
 from Thunder.server import stream_routes as sr
 from Thunder.server.exceptions import FileNotFound, InvalidHash, StreamRetryable, StreamThrottled
 from Thunder.utils.bot_utils import build_fallback_token
-from Thunder.utils.flood_wait import FloodBudget
+from Thunder.utils.flood_wait import Deadline, FloodBudget
 from Thunder.vars import Var
 
 FILE_SIZE = 64 * 1024
@@ -65,7 +65,7 @@ class FakeStreamer:
         }
 
     async def stream_file(self, media_ref, offset=0, limit=0, budget=None, max_flood_wait=None,
-                          deadline=None):
+                          deadline=None, expected_unique_id=None):
         self.stream_calls.append((media_ref, offset, limit, budget))
         try:
             if self.mode == "throttled_stream_start":
@@ -1744,6 +1744,7 @@ def bots(server, monkeypatch):
     base, _ = server
     monkeypatch.setattr(sr, "CHUNK_SIZE", CHUNK)
     monkeypatch.setattr(sr, "STALL_SWITCH_SECONDS", 0.2)
+    monkeypatch.setattr(sr, "NEXT_STALL_SWITCH_SECONDS", 0.2)
 
     def install(*streamers):
         monkeypatch.setattr(sr, "get_streamer", lambda client_id: streamers[client_id])
@@ -1884,14 +1885,16 @@ async def test_fallback_lookup_moves_to_another_client(server, monkeypatch, mode
 
 
 async def test_second_silent_client_is_given_up_sooner_until_progress(bots, monkeypatch):
-    monkeypatch.setattr(sr, "STALL_SWITCH_SECONDS", 15)
     bots(_bot(), _bot(), _bot())
+    monkeypatch.setattr(sr, "STALL_SWITCH_SECONDS", 15)
+    monkeypatch.setattr(sr, "NEXT_STALL_SWITCH_SECONDS", 8)
     lease = sr._ClientLease(1)
+    window = Deadline(60)
     assert lease.fetch_wait(60) == 15
-    assert lease.switch()
-    assert lease.fetch_wait(60) == sr.NEXT_STALL_SWITCH_SECONDS
+    assert lease.recover(window)
+    assert lease.fetch_wait(60) == 8
     assert lease.fetch_wait(3) == 3
-    assert lease.switch()
+    assert lease.recover(window)
     assert lease.fetch_wait(60) == 60, "the last client gets all the time left"
     lease.progressed()
     assert lease.fetch_wait(60) == 15
@@ -1905,14 +1908,14 @@ async def test_removed_client_leaves_no_failure_record(bots):
     removed = lease.client_id
     work_loads.pop(removed)
     sr.forget_client(removed)
-    assert lease.switch()
+    assert lease.recover(Deadline(60))
     assert sr._client_failures == {}
     lease.release()
 
 
-async def test_early_timer_at_the_end_of_the_window_does_not_reopen(bots, monkeypatch):
+async def test_stream_is_not_reopened_when_the_timer_fires_early(bots, monkeypatch):
     """Regression: uvloop fires timers slightly early, which reopened a stream that had timed out."""
-    monkeypatch.setattr(sr._ClientLease, "fetch_wait", lambda self, remaining: 0.1)
+    monkeypatch.setattr(sr._ClientLease, "fetch_wait", lambda self, remaining: remaining - 0.05)
     monkeypatch.setattr(Var, "STREAM_IDLE_TIMEOUT", 1)
     stalled = _bot(1, "stall")
     url = bots(stalled)
@@ -1941,4 +1944,59 @@ async def test_stall_reopens_on_the_same_client_when_the_others_filled_up(bots):
             assert await response.read() == SWITCH_DATA
     assert (len(stalled.calls), other.calls) == (2, [])
     work_loads[1] = 0
+    await wait_for_release()
+
+
+async def test_client_cut_short_by_the_window_is_not_blamed(bots):
+    """Regression: the last client got the window's leftover moments and was rested for it."""
+    bots(_bot(), _bot(), _bot())
+    lease = sr._ClientLease(1)
+    first = lease.client_id
+    assert lease.recover(Deadline(60), stalled_for=0.2)
+    assert not lease.recover(Deadline(0), stalled_for=0.1)
+    assert set(sr._client_failures) == {first}
+    lease.release()
+
+
+async def test_single_client_stall_is_counted(bots, monkeypatch):
+    monkeypatch.setattr(Var, "STREAM_IDLE_TIMEOUT", 1)
+    url = bots(_bot(1, "stall"))
+    async with aiohttp.ClientSession() as session:
+        with pytest.raises(aiohttp.ClientPayloadError):
+            async with session.get(url) as response:
+                await response.read()
+    await wait_for_release()
+    assert sr._client_failures[0][0] == 1
+
+
+async def test_resting_clients_do_not_break_affinity(bots):
+    """Regression: an idle resting client, or all of them resting, scattered one file's requests."""
+    bots(_bot(), _bot(), _bot())
+    rested = (1, sr.time.monotonic() + 60)
+    work_loads.update({0: 0, 1: 2, 2: 2})
+    sr._client_failures[0] = rested
+    sr._remember_affinity(7, 2)
+    assert sr.select_optimal_client(7)[0] == 2
+
+    work_loads.update({0: 0, 1: 0, 2: 0})
+    sr._client_failures.update({0: rested, 1: rested, 2: rested})
+    assert [sr.select_optimal_client(7)[0] for _ in range(4)] == [2, 2, 2, 2]
+
+
+async def test_first_stream_checks_the_stored_file_identity(bots):
+    bot = _bot()
+    url = bots(bot)
+    async with aiohttp.ClientSession() as session:
+        async with session.get(url) as response:
+            await response.read()
+    assert bot.calls[0][3] == "abcdef123456"
+    await wait_for_release()
+
+
+async def test_switching_works_with_the_shortest_idle_timeout(bots, monkeypatch):
+    monkeypatch.setattr(Var, "STREAM_IDLE_TIMEOUT", 1)
+    url = bots(_bot(2, ConnectionResetError("lost")), _bot())
+    async with aiohttp.ClientSession() as session:
+        async with session.get(url) as response:
+            assert await response.read() == SWITCH_DATA
     await wait_for_release()

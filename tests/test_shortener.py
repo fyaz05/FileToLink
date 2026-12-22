@@ -810,3 +810,14 @@ class TestShortLinkCache:
         monkeypatch.setattr(Var, "URL_SHORTENER_API_KEY", "new-account", raising=False)
         assert await system.short_url(ORIGINAL) == "https://sh.example/new"
         assert len(calls) == 2
+
+    async def test_uncached_call_always_asks_the_provider(self):
+        """Regression: /doctor reported a dead shortener as working from the cache."""
+        system, calls = self._counting_system(["https://sh.example/a", ORIGINAL])
+        assert await system.short_url(ORIGINAL, cached=False) == "https://sh.example/a"
+        assert await system.short_url(ORIGINAL, cached=False) == ORIGINAL
+        assert len(calls) == 2
+
+    async def test_locally_built_links_are_not_cached(self):
+        system, _session = make_system(LinkvertisePlugin, FakeResponse())
+        assert await system.short_url(ORIGINAL) != await system.short_url(ORIGINAL)

@@ -18,11 +18,13 @@ from typing import Any
 from pyrogram import Client
 from pyrogram.errors import (
     ChannelInvalid,
+    FileIdInvalid,
     FileReferenceEmpty,
     FileReferenceExpired,
     FileReferenceInvalid,
     FloodPremiumWait,
     FloodWait,
+    LocationInvalid,
     MessageIdInvalid,
     RPCError,
 )
@@ -52,8 +54,10 @@ from Thunder.vars import Var
 CHUNK_SIZE = 1024 * 1024
 MAX_FILE_REF_RETRIES = 2
 FILE_REFERENCE_ERRORS = (FileReferenceExpired, FileReferenceEmpty, FileReferenceInvalid)
-# Failures of the connection or the bot (lost channel access, revoked token), not proof that
-# the file is missing; only MessageIdInvalid is.
+# The file itself is unusable, so no other bot can serve it either.
+MISSING_FILE_ERRORS = (MessageIdInvalid, FileIdInvalid, LocationInvalid)
+# Everything else from Telegram is about the connection or the bot (lost channel access,
+# revoked token), not proof that the file is missing.
 RETRYABLE_STREAM_ERRORS = (OSError, RPCError)
 # Bounds edited-message staleness and per-client memory.
 MESSAGE_CACHE_TTL_SECONDS = 60
@@ -69,10 +73,9 @@ _WZGRAM_WAIT_PATTERN = re.compile(
 class _StreamFloodPolicy:
     """Shared cap for surfaced waits and WZGram waits logged before its internal sleep."""
 
-    __slots__ = ("budget", "max_wait", "deadline", "started_stream")
+    __slots__ = ("max_wait", "deadline", "started_stream")
 
-    def __init__(self, budget: FloodBudget, max_wait: float | None, deadline: Deadline | None):
-        self.budget = budget
+    def __init__(self, max_wait: float | None, deadline: Deadline | None):
         self.max_wait = max_wait
         self.deadline = deadline
         self.started_stream = False
@@ -82,13 +85,11 @@ class _StreamFloodPolicy:
             return self.max_wait
         return self.deadline.capped(self.max_wait)
 
-    def charge_internal_wait(self, wait: float) -> None:
+    def check_internal_wait(self, wait: float) -> None:
+        # Only one wait's length counts: wzgram's parallel workers each report the same one, so
+        # adding them up is wrong. The caller's deadline and idle timeout bound the total.
         cap = self.cap()
         if cap is not None and wait > cap:
-            raise StreamThrottled(wait)
-        # wzgram's parallel workers each report the same short wait and retry it themselves, so
-        # reports are not retries. Once streaming, the caller's idle timeout bounds a lack of progress.
-        if not self.started_stream and not self.budget.claim(wait, retry=False):
             raise StreamThrottled(wait)
 
 
@@ -97,8 +98,8 @@ _active_stream_flood_policy: ContextVar[_StreamFloodPolicy | None] = ContextVar(
 )
 
 
-def _charge_wzgram_internal_flood_wait(record: logging.LogRecord) -> bool:
-    """Charge WZGram's pre-sleep GetFile warning to the current stream's budget."""
+def _check_wzgram_internal_flood_wait(record: logging.LogRecord) -> bool:
+    """Refuse a WZGram GetFile wait, logged before its sleep, that is over the stream's cap."""
     if record.name not in _GET_FILE_LOGGERS:
         return True
     policy = _active_stream_flood_policy.get()
@@ -118,15 +119,15 @@ def _charge_wzgram_internal_flood_wait(record: logging.LogRecord) -> bool:
         wait = float(UNKNOWN_WAIT)
     if not math.isfinite(wait):
         wait = float(UNKNOWN_WAIT)
-    policy.charge_internal_wait(max(wait, 0.0))
+    policy.check_internal_wait(max(wait, 0.0))
     return True
 
 
 # WZGram 3.x catches short upload.GetFile FloodWaits in both Client.get_file
 # and Session._invoke and logs before sleeping. Worker tasks inherit this
-# ContextVar, so the shared budget stops the dependency before that sleep.
+# ContextVar, so the policy stops the dependency before that sleep.
 for _logger_name in _GET_FILE_LOGGERS:
-    logging.getLogger(_logger_name).addFilter(_charge_wzgram_internal_flood_wait)
+    logging.getLogger(_logger_name).addFilter(_check_wzgram_internal_flood_wait)
 
 
 def _advance_window(chunk_offset: int, chunk_limit: int, yielded_chunks: int) -> tuple[int, int, bool]:
@@ -242,7 +243,7 @@ class ByteStreamer:
                 except Exception as e:
                     if isinstance(e, _MESSAGE_CACHE_INVALID_ERRORS):
                         self._evict_message(message_id)
-                    if isinstance(e, RETRYABLE_STREAM_ERRORS) and not isinstance(e, MessageIdInvalid):
+                    if isinstance(e, RETRYABLE_STREAM_ERRORS) and not isinstance(e, MISSING_FILE_ERRORS):
                         raise StreamRetryable(2, f"Telegram did not answer ({type(e).__name__})") from e
                     logger.debug(f"Error fetching message {message_id}: {e}", exc_info=True)
                     raise FileNotFound(f"Message {message_id} not found") from e
@@ -307,7 +308,7 @@ class ByteStreamer:
         # One budget for the whole operation, initial fetch included; a caller
         # that resolved the target itself passes the budget it already spent from.
         budget = budget or FloodBudget()
-        policy = _StreamFloodPolicy(budget, max_flood_wait, deadline)
+        policy = _StreamFloodPolicy(max_flood_wait, deadline)
         stream = self._stream_file_with_policy(
             media_ref, offset, limit, budget, max_flood_wait, deadline, policy, expected_unique_id)
         async with aclosing(stream):
@@ -354,7 +355,6 @@ class ByteStreamer:
             self._evict_message(refresh_id)
             raise FileNotFound(f"Media changed for message {raw_id}")
 
-        last_error: Exception | None = None
         file_ref_retries = 0
 
         while True:
@@ -405,17 +405,15 @@ class ByteStreamer:
             except StreamThrottled:
                 raise
             except Exception as e:
-                last_error = e
                 logger.debug(f"Error streaming media: {e}", exc_info=True)
                 if isinstance(e, _MESSAGE_CACHE_INVALID_ERRORS):
                     self._evict_message(refresh_id)
-                if policy.started_stream:
-                    raise
-                if isinstance(e, RETRYABLE_STREAM_ERRORS) and not isinstance(e, MessageIdInvalid):
-                    raise StreamRetryable(2, f"Telegram did not answer ({type(e).__name__})") from e
-                break
-
-        raise FileNotFound(f"Unable to stream file: {last_error}") from last_error
+                if not isinstance(e, MISSING_FILE_ERRORS):
+                    if policy.started_stream:
+                        raise
+                    if isinstance(e, RETRYABLE_STREAM_ERRORS):
+                        raise StreamRetryable(2, f"Telegram did not answer ({type(e).__name__})") from e
+                raise FileNotFound(f"Unable to stream file: {e}") from e
 
     def get_file_info_sync(self, message: Message) -> dict[str, Any]:
         media = get_media(message)

@@ -50,7 +50,7 @@ class TestOwnershipAndPriority:
         assert await limiter.get_user_priority(Var.OWNER_ID) == "owner"
 
     async def test_authorized_user_priority(self, limiter, monkeypatch):
-        async def fake_find_one(query):
+        async def fake_find_one(query, *args):
             return {"user_id": query["user_id"]}
 
         monkeypatch.setattr(
@@ -59,7 +59,7 @@ class TestOwnershipAndPriority:
         assert await limiter.get_user_priority(NON_OWNER_ID) == "authorized"
 
     async def test_regular_user_priority(self, limiter, monkeypatch):
-        async def fake_find_one(query):
+        async def fake_find_one(query, *args):
             return None
 
         monkeypatch.setattr(
@@ -127,7 +127,7 @@ class TestQueueing:
         assert called == [True]
 
     async def test_owner_and_regular_land_in_separate_queues(self, limiter, monkeypatch):
-        async def fake_find_one(query):
+        async def fake_find_one(query, *args):
             return None
 
         monkeypatch.setattr(
@@ -143,7 +143,7 @@ class TestQueueing:
         assert len(limiter.priority_queue) == 0
 
     async def test_authorized_user_gets_priority_queue(self, limiter, monkeypatch):
-        async def fake_find_one(query):
+        async def fake_find_one(query, *args):
             return {"user_id": query["user_id"]}
 
         monkeypatch.setattr(
@@ -158,7 +158,7 @@ class TestQueueing:
         assert len(limiter.request_queue) == 0
 
     async def test_queue_full_raises(self, limiter, monkeypatch):
-        async def fake_find_one(query):
+        async def fake_find_one(query, *args):
             return None
 
         monkeypatch.setattr(
@@ -174,7 +174,7 @@ class TestQueueing:
             await limiter.add_to_queue(work, NON_OWNER_ID)
 
     async def test_shutdown_clears_queues(self, limiter, monkeypatch):
-        async def fake_find_one(query):
+        async def fake_find_one(query, *args):
             return None
 
         monkeypatch.setattr(
@@ -300,7 +300,7 @@ class TestExecutor:
     async def test_priority_queue_drains_before_regular(self, limiter, monkeypatch):
         order = []
 
-        async def fake_find_one(query):
+        async def fake_find_one(query, *args):
             return {"user_id": query["user_id"]}
 
         monkeypatch.setattr(
@@ -314,7 +314,7 @@ class TestExecutor:
             order.append("priority")
 
         # Bypass the priority lookup for the regular one.
-        async def no_auth(query):
+        async def no_auth(query, *args):
             return None
 
         monkeypatch.setattr(
@@ -344,7 +344,7 @@ class TestExecutor:
 async def test_auth_cache_bounds_size_and_evicts_expired_or_oldest(limiter, monkeypatch):
     queries = []
 
-    async def fake_find_one(query):
+    async def fake_find_one(query, *args):
         queries.append(query["user_id"])
         return {"user_id": query["user_id"]}
 
@@ -534,7 +534,7 @@ async def test_invalidate_auth_cache_targeted_and_full(limiter, monkeypatch):
     auth_state = {1: True, 2: True}
     queries = []
 
-    async def fake_find_one(query):
+    async def fake_find_one(query, *args):
         uid = query["user_id"]
         queries.append(uid)
         return {"user_id": uid} if auth_state[uid] else None
@@ -714,7 +714,7 @@ async def test_invalidate_auth_cache_prevents_in_flight_stale_repopulate(limiter
     release = asyncio.Event()
     calls = 0
 
-    async def fake_find_one(query):
+    async def fake_find_one(query, *args):
         nonlocal calls
         calls += 1
         if calls == 1:
@@ -861,7 +861,7 @@ async def test_notify_dropped_request_retries_flood_wait(limiter, monkeypatch):
 
 
 async def test_over_limit_head_does_not_block_eligible_users_behind_it(limiter, monkeypatch):
-    async def no_auth(query):
+    async def no_auth(query, *args):
         return None
 
     monkeypatch.setattr("Thunder.utils.rate_limiter.db.authorized_users_col.find_one", no_auth)
@@ -894,7 +894,7 @@ async def test_over_limit_head_does_not_block_eligible_users_behind_it(limiter, 
 
 
 async def test_eligible_priority_request_still_runs_before_regular(limiter, monkeypatch):
-    async def auth_for_other(query):
+    async def auth_for_other(query, *args):
         return {"user_id": query["user_id"]} if query["user_id"] == OTHER_NON_OWNER_ID else None
 
     monkeypatch.setattr(
@@ -925,7 +925,7 @@ async def test_eligible_priority_request_still_runs_before_regular(limiter, monk
 
 
 async def test_untrackable_head_does_not_block_tracked_users_behind_it(limiter, monkeypatch):
-    async def no_auth(query):
+    async def no_auth(query, *args):
         return None
 
     monkeypatch.setattr("Thunder.utils.rate_limiter.db.authorized_users_col.find_one", no_auth)

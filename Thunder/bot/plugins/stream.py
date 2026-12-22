@@ -87,19 +87,13 @@ def get_link_buttons(links):
         InlineKeyboardButton(MSG_BUTTON_DOWNLOAD, url=links['online_link'])
     ]])
 
-async def _prefetch_access(message: Message) -> None:
-    """Run the ban and authorization reads together; the checks below then hit their caches."""
-    user = message.from_user
-    if user is None or user.id == Var.OWNER_ID:
-        return
-    # Neither read logs or caches a failure, so each check below retries and reports its own error.
-    await asyncio.gather(
-        db.is_user_banned(user.id), rate_limiter.lookup_authorized(user.id), return_exceptions=True)
-
-
 async def validate_request_common(client: Client, message: Message) -> bool | None:
-    await _prefetch_access(message)
-    if not await check_banned(client, message):
+    checks = [check_banned(client, message)]
+    user = message.from_user
+    if user and user.id != Var.OWNER_ID:
+        # Read alongside the ban check for the checks below, which retry it and report a failure.
+        checks.append(rate_limiter.lookup_authorized(user.id))
+    if (await asyncio.gather(*checks, return_exceptions=True))[0] is not True:
         return None
     if not await require_token(client, message):
         return None

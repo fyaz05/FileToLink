@@ -496,7 +496,9 @@ async def request_stream(
     byte_range: str,
     start_barrier: asyncio.Event,
     expected_bytes: int | None = None,
+    half: asyncio.Event | None = None,
 ) -> Outcome:
+    """GET one range; `half` is set once half the expected bytes arrive or the request ends."""
     await start_barrier.wait()
     started = time.monotonic()
     status = 0
@@ -514,6 +516,8 @@ async def request_stream(
                     if first_byte_at is None:
                         first_byte_at = time.monotonic() - started
                     received += len(chunk)
+                    if half is not None and expected_bytes is not None and received * 2 >= expected_bytes:
+                        half.set()
             total = time.monotonic() - started
             error = None
             if expected_bytes is not None:
@@ -524,6 +528,9 @@ async def request_stream(
             return status, received, first_byte_at, total, error, retry_after
     except Exception as exc:
         return status, received, first_byte_at, time.monotonic() - started, type(exc).__name__, None
+    finally:
+        if half is not None:
+            half.set()
 
 
 async def run_scenario(
@@ -650,37 +657,6 @@ def seek_offsets(file_size: int, seeks: int, align: int) -> list[int]:
     return offsets
 
 
-async def request_range(
-    session: Any, url: str, start: int, end: int, half: asyncio.Event,
-) -> Outcome:
-    """GET one bounded range; `half` is set once half the bytes arrive or the request ends."""
-    started = time.monotonic()
-    status = 0
-    received = 0
-    first_byte_at: float | None = None
-    expected = end - start + 1
-    try:
-        async with session.get(url, headers={"Range": f"bytes={start}-{end}"}) as response:
-            status = response.status
-            retry_after = response.headers.get("Retry-After")
-            if status not in (200, 206):
-                await response.read()
-                return status, 0, None, time.monotonic() - started, None, retry_after
-            async for chunk in response.content.iter_chunked(65536):
-                if chunk:
-                    if first_byte_at is None:
-                        first_byte_at = time.monotonic() - started
-                    received += len(chunk)
-                    if received * 2 >= expected:
-                        half.set()
-            error = None if received == expected else f"ShortRead:{received}/{expected}"
-            return status, received, first_byte_at, time.monotonic() - started, error, retry_after
-    except Exception as exc:
-        return status, received, first_byte_at, time.monotonic() - started, type(exc).__name__, None
-    finally:
-        half.set()
-
-
 async def player_viewer(
     session: Any,
     url: str,
@@ -702,20 +678,27 @@ async def player_viewer(
         return results
 
     positions = [("start", 0, PLAYER_FIRST_RANGE)] + [("seek", offset, PLAYER_RANGE) for offset in seeks]
-    for kind, position, first in positions:
-        ranges = plan_player_ranges(file_size, position, budget, first)
-        current: asyncio.Task[Outcome] | None = None
-        current_half = asyncio.Event()
-        for index, (start, end) in enumerate(ranges):
+    previous: asyncio.Task[Outcome] | None = None
+    current: asyncio.Task[Outcome] | None = None
+    try:
+        for kind, position, first in positions:
+            current, label = None, kind
             half = asyncio.Event()
+            for start, end in plan_player_ranges(file_size, position, budget, first):
+                if current is not None:
+                    await half.wait()
+                half = asyncio.Event()
+                previous, current = current, asyncio.create_task(request_stream(
+                    session, url, f"bytes={start}-{end}", barrier, end - start + 1, half))
+                if previous is not None:
+                    results.append((label, await previous))
+                    label = "cont"
             if current is not None:
-                await current_half.wait()
-            task = asyncio.create_task(request_range(session, url, start, end, half))
-            if current is not None:
-                results.append(("cont" if index > 1 else kind, await current))
-            current, current_half = task, half
-        if current is not None:
-            results.append(("cont" if len(ranges) > 1 else kind, await current))
+                results.append((label, await current))
+    finally:
+        for task in (previous, current):
+            if task is not None:
+                task.cancel()
     return results
 
 
@@ -753,15 +736,15 @@ async def run_player_scenario(
     url = f"{base_url}{download_path}"
     offsets = seek_offsets(file_size, seeks, rt.CHUNK_SIZE)
 
-    original_select = rt.sr.select_optimal_client
-    picks: Counter[int] = Counter()
+    lease_type = rt.sr._ClientLease
+    original_take = lease_type._take
+    clients_used: set[int] = set()
 
-    def tracked_select(affinity_key: int | None = None) -> Any:
-        selected = original_select(affinity_key)
-        picks[selected[0]] += 1
-        return selected
+    def tracked_take(self: Any, client_id: int, streamer: Any) -> None:
+        clients_used.add(client_id)
+        original_take(self, client_id, streamer)
 
-    rt.sr.select_optimal_client = tracked_select
+    lease_type._take = tracked_take
     METRICS.reset_run(0.0)
     barrier = asyncio.Event()
     connector = rt.aiohttp.TCPConnector(limit=0)
@@ -784,7 +767,7 @@ async def run_player_scenario(
                 task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
-        rt.sr.select_optimal_client = original_select
+        lease_type._take = original_take
     wall = time.monotonic() - wall_started
 
     by_kind: dict[str, list[Outcome]] = {}
@@ -816,7 +799,7 @@ async def run_player_scenario(
         "cont_ttfb_p50_s": ttfb("cont", 50),
         "cont_ttfb_p95_s": ttfb("cont", 95),
         "get_messages": METRICS.get_messages,
-        "clients_used": len(picks),
+        "clients_used": len(clients_used),
         "flood_errors": METRICS.flood_errors,
         "flood_log_waits": METRICS.flood_log_waits,
         "slots_left": leftovers,
@@ -1026,7 +1009,7 @@ async def amain(rt: SimpleNamespace, args: argparse.Namespace) -> int:
                 row = await run_scenario(rt, base_url, args.message_id, target, active_ids,
                                          streams, args.chunks)
             results.append(row)
-            ttfb_key = "seek_ttfb_p95_s" if args.player else "ttfb_p95_s"
+            ttfb_key = ("seek_" if args.seeks else "start_") * args.player + "ttfb_p95_s"
             print(f"done clients={client_count} streams={streams} "
                   f"statuses={format_statuses(row['statuses'])} "
                   f"ttfb_p95={format_seconds(row[ttfb_key])}s",

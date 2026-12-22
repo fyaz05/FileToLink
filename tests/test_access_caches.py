@@ -18,7 +18,7 @@ class TestBanCache:
     async def test_repeat_lookups_hit_the_database_once(self, monkeypatch):
         calls = []
 
-        async def find_one(query):
+        async def find_one(query, *args):
             calls.append(query)
             return None
 
@@ -30,7 +30,7 @@ class TestBanCache:
     async def test_ban_and_unban_take_effect_immediately(self, monkeypatch):
         state = {"row": None}
 
-        async def find_one(query):
+        async def find_one(query, *args):
             return state["row"]
 
         async def update_one(*args, **kwargs):
@@ -50,14 +50,14 @@ class TestBanCache:
         assert await db.is_user_banned(USER) is None
 
     async def test_errors_are_not_cached(self, monkeypatch):
-        async def boom(query):
+        async def boom(query, *args):
             raise RuntimeError("database down")
 
         monkeypatch.setattr(db.banned_users_col, "find_one", boom)
         with pytest.raises(RuntimeError):
             await db.is_user_banned(USER)
 
-        async def found(query):
+        async def found(query, *args):
             return {"user_id": USER}
 
         monkeypatch.setattr(db.banned_users_col, "find_one", found)
@@ -67,7 +67,7 @@ class TestBanCache:
         entered = asyncio.Event()
         release = asyncio.Event()
 
-        async def slow_find(query):
+        async def slow_find(query, *args):
             entered.set()
             await release.wait()
             return {"user_id": USER}
@@ -177,3 +177,23 @@ async def test_prefetch_does_not_duplicate_the_auth_outage_error(monkeypatch, ca
     assert result is Var.SHORTEN_MEDIA_LINKS
     auth_errors = [r for r in caplog.records if "Error in allowed" in r.getMessage()]
     assert len(auth_errors) == 1
+
+
+async def test_failed_ban_read_is_not_repeated(monkeypatch):
+    """Regression: a database outage made the user wait for two timeouts instead of one."""
+    from Thunder.bot.plugins import stream
+
+    reads = []
+
+    async def down(*args, **kwargs):
+        reads.append(args)
+        raise TimeoutError
+
+    async def reply_text(*args, **kwargs):
+        pass
+
+    monkeypatch.setattr(db.banned_users_col, "find_one", down)
+    monkeypatch.setattr(db.authorized_users_col, "find_one", down)
+    message = SimpleNamespace(from_user=SimpleNamespace(id=USER), reply_text=reply_text)
+    assert await stream.validate_request_common(cast(Any, None), cast(Any, message)) is None
+    assert len(reads) == 2, "one ban read and one authorization read"

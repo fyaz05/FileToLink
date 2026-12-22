@@ -64,8 +64,8 @@ class FloodBudget:
         self.retries = 0
         self.total_wait = 0.0
 
-    def claim(self, wait: float, *, retry: bool = True) -> bool:
-        """Charge `wait` seconds, and one retry if `retry`; False when a cap would be exceeded."""
+    def claim(self, wait: float) -> bool:
+        """Take one retry for `wait` seconds; False when either cap would be exceeded."""
         try:
             finite = math.isfinite(wait)
         except OverflowError:
@@ -73,9 +73,9 @@ class FloodBudget:
         if not finite:
             return False
         clamped = max(0.0, float(wait))
-        if (retry and self.retries >= self.max_retries) or self.total_wait + clamped > self.max_seconds:
+        if self.retries >= self.max_retries or self.total_wait + clamped > self.max_seconds:
             return False
-        self.retries += retry
+        self.retries += 1
         self.total_wait += clamped
         return True
 

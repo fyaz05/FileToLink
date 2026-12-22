@@ -257,14 +257,17 @@ def _raise_if_overloaded() -> None:
     _raise_for_work_loads(*_inspect_work_loads())
 
 
-def _affine_client(affinity_key: int | None, min_load: int) -> int | None:
+def _affine_client(affinity_key: int | None, best_cid: int) -> int | None:
+    """The file's last client, unless `best_cid` is clearly better: less loaded or not resting."""
     if affinity_key is None:
         return None
     cid = _file_affinity.get(affinity_key)
-    if cid is None or _is_resting(cid):
+    if cid is None:
         return None
     load = work_loads.get(cid)
-    if load is None or load >= MAX_CONCURRENT_PER_CLIENT or load > min_load + AFFINITY_LOAD_SLACK:
+    if (load is None or load >= MAX_CONCURRENT_PER_CLIENT
+            or load > work_loads[best_cid] + AFFINITY_LOAD_SLACK
+            or (_is_resting(cid) and not _is_resting(best_cid))):
         return None
     return cid
 
@@ -281,7 +284,7 @@ def select_optimal_client(affinity_key: int | None = None) -> tuple[int, ByteStr
     total, min_load, max_load, best_cid = _inspect_work_loads()
     _raise_for_work_loads(total, min_load, max_load, best_cid)
     assert best_cid is not None
-    chosen = _affine_client(affinity_key, min_load)
+    chosen = _affine_client(affinity_key, best_cid)
     if chosen is None:
         chosen = best_cid
     global _selection_sequence
@@ -318,16 +321,30 @@ class _ClientLease:
 
     def fetch_wait(self, remaining: float) -> float:
         """How long to wait for this client; all of `remaining` when no other can take over."""
-        if self._alternate() is None:
+        if not any(cid not in self._tried and load < MAX_CONCURRENT_PER_CLIENT
+                   for cid, load in work_loads.items()):
             return remaining
         first = len(self._tried) == 1
         return min(remaining, STALL_SWITCH_SECONDS if first else NEXT_STALL_SWITCH_SECONDS)
 
-    def switch(self) -> bool:
-        """Rest the failed client and move to the best one not tried since the last progress."""
-        if self.client_id in work_loads:
+    def recover(self, window: Deadline, *, stalled_for: float | None = None) -> bool:
+        """Rest the failed client; True when the request can go on, here or on another client.
+
+        `stalled_for` is how long a silent client was given; None when it failed outright.
+        """
+        # A replacement cut short by the window has not shown that it is broken.
+        cut_short = (stalled_for is not None and stalled_for < NEXT_STALL_SWITCH_SECONDS
+                     and len(self._tried) > 1)
+        if self.client_id in work_loads and not cut_short:
             _client_failures[self.client_id] = (
                 _failure_state(self.client_id)[0] + 1, time.monotonic() + CLIENT_REST_SECONDS)
+        # uvloop timers can fire early, so a sliver of time left still means the window ended.
+        if window.remaining() <= 0.1:
+            return False
+        # The others may have filled up while this client stalled; go on here then.
+        return self._switch() or stalled_for is not None
+
+    def _switch(self) -> bool:
         client_id = self._alternate()
         if client_id is None:
             return False
@@ -754,16 +771,20 @@ async def _serve_media_response(
     client_disconnected = False
     client_timed_out = False
 
+    def open_stream(source: int | Message, flood_budget: FloodBudget | None = None) -> AsyncGenerator[bytes]:
+        return lease.streamer.stream_file(
+            source,
+            offset=prepared.start + bytes_sent,
+            limit=content_length - bytes_sent,
+            budget=flood_budget,
+            max_flood_wait=idle_timeout,
+            deadline=None if bytes_sent else deadline,
+            expected_unique_id=unique_id,
+        )
+
     # Prepare only when the first payload bytes are ready so a throttled or
     # missing Telegram source still surfaces as 503/404 instead of an aborted 200.
-    stream = lease.streamer.stream_file(
-        media_ref,
-        offset=prepared.start,
-        limit=content_length,
-        budget=budget,
-        max_flood_wait=idle_timeout,
-        deadline=deadline,
-    )
+    stream = open_stream(media_ref, budget)
     bytes_to_skip = prepared.start % CHUNK_SIZE
     # Only the source fetch may use the setup budget. Every client write gets the idle
     # budget, so a slow reader cannot hold a slot for the whole setup deadline.
@@ -775,18 +796,17 @@ async def _serve_media_response(
                 raise TimeoutError("no media chunk arrived in time")
 
             old_client = lease.client_id
-            timer = asyncio.timeout(lease.fetch_wait(remaining))
+            wait = lease.fetch_wait(remaining)
+            timer = asyncio.timeout(wait)
             try:
                 async with timer:
                     chunk = await anext(stream)
             except StopAsyncIteration:
-                if not lease.switch():
+                if not lease.recover(window):
                     break
                 failure = "ended early"
             except _SWITCH_ERRORS as e:
-                # The other clients may have filled up while this one stalled; reopen here then.
-                # uvloop timers can fire early, so a sliver of time left still means the window ended.
-                if not lease.switch() and not (timer.expired() and window.remaining() > 1):
+                if not lease.recover(window, stalled_for=wait if timer.expired() else None):
                     raise
                 failure = "stalled" if timer.expired() else type(e).__name__
             else:
@@ -797,16 +817,8 @@ async def _serve_media_response(
                     f"Client {old_client} {failure} for message {lease.message_id} after "
                     f"{bytes_sent} bytes; continuing on client {lease.client_id}")
                 await _close_media_stream(stream)
-                offset = prepared.start + bytes_sent
-                stream = lease.streamer.stream_file(
-                    lease.message_id,
-                    offset=offset,
-                    limit=content_length - bytes_sent,
-                    max_flood_wait=idle_timeout,
-                    deadline=None if bytes_sent else deadline,
-                    expected_unique_id=unique_id,
-                )
-                bytes_to_skip = offset % CHUNK_SIZE
+                stream = open_stream(lease.message_id)
+                bytes_to_skip = (prepared.start + bytes_sent) % CHUNK_SIZE
                 continue
 
             view = memoryview(chunk)
@@ -1177,8 +1189,10 @@ async def _deliver_fallback_media(
             if remaining <= 0:
                 raise TimeoutError("the setup deadline expired before the metadata fetch")
             old_client = lease.client_id
+            wait = lease.fetch_wait(remaining)
+            timer = asyncio.timeout(wait)
             try:
-                async with asyncio.timeout(lease.fetch_wait(remaining)):
+                async with timer:
                     target = await lease.streamer.get_message(
                         message_id,
                         budget,
@@ -1187,11 +1201,12 @@ async def _deliver_fallback_media(
                     )
                 break
             except _SWITCH_ERRORS as e:
-                if not lease.switch():
+                if not lease.recover(deadline, stalled_for=wait if timer.expired() else None):
                     raise
+                failure = "stalled" if timer.expired() else type(e).__name__
                 logger.warning(
-                    f"Client {old_client} could not look up message {message_id} "
-                    f"({type(e).__name__}); trying client {lease.client_id}")
+                    f"Client {old_client} {failure} looking up message {message_id}; "
+                    f"trying client {lease.client_id}")
         file_info = lease.streamer.get_file_info_sync(target)
         unique_id = _resolve_unique_id(file_info)
 

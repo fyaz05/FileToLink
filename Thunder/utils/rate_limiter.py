@@ -134,7 +134,7 @@ class RateLimiter:
             self.auth_cache.pop(user_id, None)
 
         gen = self._auth_invalidation_gen
-        authorized_user = await db.authorized_users_col.find_one({"user_id": user_id})
+        authorized_user = await db.authorized_users_col.find_one({"user_id": user_id}, {"_id": 1})
         is_auth = bool(authorized_user)
         if self._auth_invalidation_gen == gen:
             self._store_auth_cache(user_id, is_auth, current_time)
