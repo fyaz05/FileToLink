@@ -13,7 +13,7 @@ import pytest
 from aiohttp import web
 from bson.errors import InvalidBSON
 from pymongo.errors import PyMongoError
-from pyrogram.errors import FloodWait
+from pyrogram.errors import AuthKeyUnregistered, FloodWait
 
 from Thunder.bot import multi_clients, work_loads
 from Thunder.server import stream_routes as sr
@@ -1760,8 +1760,8 @@ def _bot(*args, **kwargs):
 
 @pytest.mark.parametrize("failure", [
     "stall", "short", StreamThrottled(40), StreamRetryable(2, "expired"), ConnectionResetError("lost"),
-    FloodWait(value=40),
-], ids=["stall", "short", "throttled", "retryable", "connection", "flood"])
+    FloodWait(value=40), AuthKeyUnregistered(),
+], ids=["stall", "short", "throttled", "retryable", "connection", "flood", "token-revoked"])
 @pytest.mark.parametrize("good_chunks", [0, 2])
 async def test_stream_continues_on_another_client(bots, good_chunks, failure):
     """Regression: one bot losing its Telegram connections stalled or broke the download."""

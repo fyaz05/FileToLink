@@ -7,6 +7,9 @@ import pytest
 from pyrogram import raw
 from pyrogram.client import Client
 from pyrogram.errors import (
+    AuthKeyUnregistered,
+    ChannelInvalid,
+    ChannelPrivate,
     FileReferenceEmpty,
     FileReferenceExpired,
     FileReferenceInvalid,
@@ -980,3 +983,20 @@ async def test_expected_unique_id_rejects_another_file(sleeps):
             pass
     assert streamer.client.calls == []
     assert 42 not in streamer._message_cache
+
+
+@pytest.mark.parametrize("error", [ChannelInvalid, ChannelPrivate, AuthKeyUnregistered])
+async def test_bot_side_errors_are_retryable_not_missing(sleeps, error):
+    """Regression: a bot without channel access answered 404 for files other bots could serve."""
+    with pytest.raises(StreamRetryable):
+        async for _ in streamer_for(FloodingClient(2, fetch_errors=[error()])).stream_file(42):
+            pass
+    with pytest.raises(StreamRetryable):
+        async for _ in streamer_for(FloodingClient(2, stream_errors=[(0, error())])).stream_file(42):
+            pass
+
+
+async def test_missing_message_is_still_not_found(sleeps):
+    with pytest.raises(FileNotFound):
+        async for _ in streamer_for(FloodingClient(2, fetch_errors=[MessageIdInvalid()])).stream_file(42):
+            pass

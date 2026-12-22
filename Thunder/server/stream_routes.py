@@ -33,7 +33,7 @@ from Thunder.utils.canonical_files import (
     PUBLIC_HASH_LENGTH,
     get_file_by_hash,
 )
-from Thunder.utils.custom_dl import CHUNK_SIZE, TRANSIENT_STREAM_ERRORS, ByteStreamer
+from Thunder.utils.custom_dl import CHUNK_SIZE, RETRYABLE_STREAM_ERRORS, ByteStreamer
 from Thunder.utils.file_properties import default_media_name, normalize_mime_type
 from Thunder.utils.flood_wait import (
     FLOOD_WAIT_ERRORS,
@@ -58,8 +58,7 @@ STALL_SWITCH_SECONDS = 15
 NEXT_STALL_SWITCH_SECONDS = 8
 # Any bot can fail and recover, so a failing one is only picked last, and only this long.
 CLIENT_REST_SECONDS = 60
-_SWITCH_ERRORS = (
-    StreamThrottled, StreamRetryable, *TRANSIENT_STREAM_ERRORS, *FLOOD_WAIT_ERRORS)
+_SWITCH_ERRORS = (StreamThrottled, StreamRetryable, *RETRYABLE_STREAM_ERRORS)
 MAX_TELEGRAM_MESSAGE_ID = 2_147_483_647
 RANGE_SPEC_REGEX = re.compile(r"^(?P<start>[0-9]*)-(?P<end>[0-9]*)$")
 VALID_PUBLIC_HASH_REGEX = re.compile(rf"^[0-9a-f]{{{PUBLIC_HASH_LENGTH}}}\Z")

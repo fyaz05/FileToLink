@@ -23,9 +23,8 @@ from pyrogram.errors import (
     FileReferenceInvalid,
     FloodPremiumWait,
     FloodWait,
-    InternalServerError,
     MessageIdInvalid,
-    ServiceUnavailable,
+    RPCError,
 )
 from pyrogram.types import Message
 
@@ -53,8 +52,9 @@ from Thunder.vars import Var
 CHUNK_SIZE = 1024 * 1024
 MAX_FILE_REF_RETRIES = 2
 FILE_REFERENCE_ERRORS = (FileReferenceExpired, FileReferenceEmpty, FileReferenceInvalid)
-# Telegram-side failures that say "try again", not "this file does not exist".
-TRANSIENT_STREAM_ERRORS = (TimeoutError, OSError, InternalServerError, ServiceUnavailable)
+# Failures of the connection or the bot (lost channel access, revoked token), not proof that
+# the file is missing; only MessageIdInvalid is.
+RETRYABLE_STREAM_ERRORS = (OSError, RPCError)
 # Bounds edited-message staleness and per-client memory.
 MESSAGE_CACHE_TTL_SECONDS = 60
 MESSAGE_CACHE_MAX_ITEMS = 128
@@ -242,7 +242,7 @@ class ByteStreamer:
                 except Exception as e:
                     if isinstance(e, _MESSAGE_CACHE_INVALID_ERRORS):
                         self._evict_message(message_id)
-                    if isinstance(e, TRANSIENT_STREAM_ERRORS):
+                    if isinstance(e, RETRYABLE_STREAM_ERRORS) and not isinstance(e, MessageIdInvalid):
                         raise StreamRetryable(2, f"Telegram did not answer ({type(e).__name__})") from e
                     logger.debug(f"Error fetching message {message_id}: {e}", exc_info=True)
                     raise FileNotFound(f"Message {message_id} not found") from e
@@ -411,7 +411,7 @@ class ByteStreamer:
                     self._evict_message(refresh_id)
                 if policy.started_stream:
                     raise
-                if isinstance(e, TRANSIENT_STREAM_ERRORS):
+                if isinstance(e, RETRYABLE_STREAM_ERRORS) and not isinstance(e, MessageIdInvalid):
                     raise StreamRetryable(2, f"Telegram did not answer ({type(e).__name__})") from e
                 break
 
