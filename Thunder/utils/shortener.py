@@ -305,8 +305,7 @@ class ShortenerSystem:
         self._drained = asyncio.Event()
         self._drained.set()
         self._close_task: asyncio.Task[None] | None = None
-        # Media links are deterministic, so a file shared again reuses its short links.
-        # The API key is part of the key: a new account must not reuse the old one's links.
+        # Keyed by API key too: a new account must not reuse the old one's links.
         self._short_links: TTLCache[tuple[str, str, str], str] = TTLCache(24 * 3600, 4096)
 
     def _get_plugin_class(self, domain: str) -> type[ShortenerPlugin]:

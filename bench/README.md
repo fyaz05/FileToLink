@@ -13,7 +13,7 @@ python bench/capacity.py --message-id <id from BIN_CHANNEL> --chunks 4 --warmup 
 
 Current defaults: `MAX_CONCURRENT_STREAMS_TOTAL=max(16, N)`, `WZGRAM_MAX_READ_AHEAD=max(64, 16 × N)`, `MAX_CONCURRENT_CLIENT_STARTUPS=4`. `MAX_CONCURRENT_STREAMS_TOTAL=0` disables the global cap; wzgram `rate_limits` stays unset (`None`). Overflow returns `429 + Retry-After: 2`; per-client saturation (8 streams) returns `503 + Retry-After: 2`.
 
-Each run logs every bot in again. Pass `--session-dir <dir>` to keep the sessions and skip that on later runs. The directory then holds credentials: a new one is created private, but an existing one keeps its permissions. Use it from one process at a time.
+Each run logs every bot in again. Pass `--session-dir <dir>` to reuse the sessions, from one process at a time. They are credentials: a new directory is created private, an existing one keeps its permissions.
 
 ### Capacity at the 16-stream floor
 
@@ -42,8 +42,6 @@ With 16 admitted streams: read-ahead peaks at 49 (<64), setup at 16, GetFile RPC
 ```bash
 python bench/capacity.py --message-id <id> --player --player-mib 32 --seeks 3 --pairs "4:1,8:1,8:4"
 ```
-
-It reports start, seek, and continuation TTFB, `GetMessages` RPCs, and the number of clients used.
 
 ## Secondary startup simulation
 

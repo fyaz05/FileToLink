@@ -217,13 +217,12 @@ class RateLimiter:
     def _pop_next_eligible(self) -> tuple[dict, str] | None:
         """Remove the first queued request whose user is within limits, priority queue first.
 
-        Taking only the head let one over-limit user stall everyone queued behind them.
         Call with request_lock held; nothing here awaits.
         """
         unlimited = not self.enabled or self._initialization_error
         now = time.time()
         if len(self.user_requests) >= self.max_tracked_keys:
-            # Once per pass: scanning the full table per queued request blocked the event loop.
+            # Once per pass: a scan per queued request would block the event loop.
             self._drop_stale_users(now)
         for queue, queue_type in ((self.priority_queue, "priority"), (self.request_queue, "regular")):
             for index, request_data in enumerate(queue):

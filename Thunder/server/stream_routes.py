@@ -51,8 +51,7 @@ routes = web.RouteTableDef()
 MAX_CONCURRENT_PER_CLIENT = 8
 OVERLOAD_RETRY_AFTER_SECONDS = 2
 STREAM_CLOSE_TIMEOUT_SECONDS = 5
-# A bot silent for this long, or longer on a slow link, hands its stream to another. The total
-# pause should stay under players' ~30s timeout.
+# Silence before a stream moves to another bot, longer on a slow link; keep below players' ~30s timeout.
 STALL_SWITCH_SECONDS = 15
 # The viewer has already waited once, so a replacement that is silent too gets less time.
 NEXT_STALL_SWITCH_SECONDS = 8
@@ -64,8 +63,7 @@ RATE_WINDOW_SECONDS = 30
 MAX_SLOW_STREAMS_PER_CLIENT = 3
 # Patience when no viewer receives anything, so the speed is unknown.
 DEAD_LINK_SECONDS = 45
-# Some players give up after about 8s. Silence this long before a viewer leaves rests the client,
-# so the retry goes to another one.
+# Some players give up after about 8s; after this much silence, their retry goes to another client.
 ABANDONED_SECONDS = 5
 # Any bot can fail and recover, so a failing one is only picked last, and only this long.
 CLIENT_REST_SECONDS = 60

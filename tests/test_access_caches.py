@@ -1,4 +1,4 @@
-"""Per-request access checks: what is cached, what invalidates it, and what runs together."""
+"""Per-request access checks: what is cached and what invalidates it."""
 import asyncio
 from types import SimpleNamespace
 from typing import Any, cast
