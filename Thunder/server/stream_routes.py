@@ -50,8 +50,9 @@ routes = web.RouteTableDef()
 MAX_CONCURRENT_PER_CLIENT = 8
 OVERLOAD_RETRY_AFTER_SECONDS = 2
 STREAM_CLOSE_TIMEOUT_SECONDS = 5
-# A bot silent for this long hands its stream to another; healthy chunks arrive within ~4s.
-STALL_SWITCH_SECONDS = 10
+# A bot silent for this long hands its stream to another. Measured with 16 streams on 8 bots:
+# 10s switched needlessly and cost throughput; the total pause must stay under players' ~30s timeout.
+STALL_SWITCH_SECONDS = 15
 _SWITCH_ERRORS = (
     StreamThrottled, StreamRetryable, *TRANSIENT_STREAM_ERRORS, *FLOOD_WAIT_ERRORS)
 MAX_TELEGRAM_MESSAGE_ID = 2_147_483_647
