@@ -307,8 +307,8 @@ MSG_RATE_LIMIT_QUEUE_PRIORITY = (
 
 MSG_RATE_LIMIT_QUEUE_REGULAR = (
     "⏳ **Rate Limit Reached!**\n\n"
-    "> ⌛ **Estimated Wait:** `~{wait_estimate} minute{s1}`\n"
-    "> 📊 **Limit:** `{max_requests} files per {time_window} minute{s2}`\n"
+    "> ⌛ **Estimated Wait:** `~{wait_estimate} minute{s}`\n"
+    "> 📊 **Limit:** `{max_requests} file{s1} per {time_window} minute{s2}`\n"
     "> 🔄 **Status:** In Queue"
 )
 

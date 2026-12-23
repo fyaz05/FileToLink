@@ -30,7 +30,7 @@ from Thunder.utils.canonical_files import get_or_create_canonical_file
 from Thunder.utils.database import db
 from Thunder.utils.decorators import check_banned, get_shortener_status, require_token
 from Thunder.utils.file_properties import fetch_messages, get_uniqid
-from Thunder.utils.flood_wait import DEFAULT_MAX_FLOOD_WAIT_SECONDS, FLOOD_WAIT_ERRORS, Deadline, with_flood_retry
+from Thunder.utils.flood_wait import DEFAULT_MAX_FLOOD_WAIT_SECONDS, Deadline, with_flood_retry
 from Thunder.utils.force_channel import force_channel_check
 from Thunder.utils.logger import logger
 from Thunder.utils.messages import (
@@ -225,23 +225,17 @@ async def link_handler(bot: Client, msg: Message, **kwargs):
                 notification_msg=notification_msg,
             )
         else:
-            user_id = message.from_user.id if message.from_user else None
-            taken = rate_limiter.charge_extra_files(user_id, num_files - 1) if user_id is not None else []
-            try:
-                await process_batch(
-                    client,
-                    message,
-                    message.reply_to_message.id,
-                    num_files,
-                    status_msg,
-                    shortener_val,
-                    notification_msg=notification_msg,
-                )
-            except FLOOD_WAIT_ERRORS:
-                # The queue replays the request, which charges it again.
-                if user_id is not None:
-                    rate_limiter.refund_files(user_id, taken)
-                raise
+            if message.from_user:
+                rate_limiter.charge_extra_files(message.from_user.id, num_files - 1)
+            await process_batch(
+                client,
+                message,
+                message.reply_to_message.id,
+                num_files,
+                status_msg,
+                shortener_val,
+                notification_msg=notification_msg,
+            )
 
     await handle_rate_limited_request(bot, msg, _actual_link_handler, **kwargs)
 

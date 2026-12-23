@@ -1041,12 +1041,38 @@ async def test_a_batch_within_the_limit_leaves_the_remaining_slots(limiter, monk
     assert [await limiter.check_limits(NON_OWNER_ID) for _ in range(3)] == [True, True, False]
 
 
-async def test_a_flooded_batch_is_refunded_so_its_replay_is_not_delayed(limiter, monkeypatch):
+async def test_a_flooded_batch_stays_charged(limiter, monkeypatch):
+    """Regression: a refund on FloodWait let batches that are never replayed run for free."""
     with pytest.raises(FloodPremiumWait):
         await send_link_command(
             limiter, monkeypatch, user_id=NON_OWNER_ID, count=5, error=FloodPremiumWait(value=2))
-    assert len(limiter.user_requests[NON_OWNER_ID]) == 1
-    assert await limiter.check_limits(NON_OWNER_ID) is True
+    assert len(limiter.user_requests[NON_OWNER_ID]) == 5
+
+
+@pytest.mark.parametrize(("limit", "wait", "expected"), [
+    (1, 180.0, ("~3 minutes`", "`1 file per 1 minute`")),
+    (2, 60.0, ("~1 minute`", "`2 files per 1 minute`")),
+])
+async def test_queue_notification_pluralizes_each_number(limiter, monkeypatch, limit, wait, expected):
+    """Regression: the wait's plural followed the file limit."""
+    from Thunder.utils import rate_limiter as rate_limiter_module
+
+    sent = []
+
+    async def send_message(**kwargs):
+        sent.append(kwargs["text"])
+
+    async def fake_estimate(*_args):
+        return wait
+
+    limiter.max_requests_per_period = limit
+    monkeypatch.setattr(limiter, "estimate_wait_time", fake_estimate)
+    monkeypatch.setattr(rate_limiter_module, "rate_limiter", limiter)
+    message = SimpleNamespace(id=1, from_user=SimpleNamespace(id=NON_OWNER_ID), chat=SimpleNamespace(id=1))
+    await rate_limiter_module.send_queue_notification(
+        cast(Client, SimpleNamespace(send_message=send_message)), cast(Message, message),
+        is_priority=False, file_identifier=None)
+    assert all(part in sent[0] for part in expected), sent[0]
 
 
 @pytest.mark.parametrize(("user_id", "enabled"), [(Var.OWNER_ID, True), (NON_OWNER_ID, False)])
