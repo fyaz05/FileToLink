@@ -21,6 +21,7 @@ from Thunder.utils.messages import (
     MSG_AUTHORIZE_USAGE,
     MSG_BAN_USAGE,
     MSG_DEAUTHORIZE_USAGE,
+    MSG_ERROR_ANONYMOUS_LINK,
     MSG_ERROR_GENERIC,
     MSG_INVALID_BROADCAST_CMD,
     MSG_SHELL_USAGE,
@@ -375,6 +376,27 @@ async def test_a_link_request_before_the_client_is_started_is_ignored(monkeypatc
                       from_user=User(id=5, first_name="Ada"))
     await stream.link_handler(as_client(FakeClient()), as_message(msg))
     assert msg.replies == []
+
+
+@pytest.mark.parametrize(("chat_type", "replies"), [
+    (ChatType.GROUP, [MSG_ERROR_ANONYMOUS_LINK]),
+    (ChatType.SUPERGROUP, [MSG_ERROR_ANONYMOUS_LINK]),
+    (ChatType.FORUM, [MSG_ERROR_ANONYMOUS_LINK]),
+    (ChatType.CHANNEL, []),
+])
+async def test_a_senderless_link_request_is_refused(monkeypatch, chat_type, replies):
+    """Regression: the rate limiter dropped these with only an error log."""
+    processed = []
+
+    async def fake_handle(*args, **_kwargs):
+        processed.append(args)
+
+    monkeypatch.setattr(stream, "handle_rate_limited_request", fake_handle)
+    chat = Chat(id=-100123, type=chat_type)
+    msg = FakeMessage(chat=chat, sender_chat=chat)
+    await stream.link_handler(as_client(FakeClient()), as_message(msg))
+    assert msg.replies == replies
+    assert processed == []
 
 
 @pytest.mark.parametrize("chat", [None, Chat(id=None, type=ChatType.CHANNEL)],

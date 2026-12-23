@@ -15,6 +15,7 @@ from pyrogram import Client
 from pyrogram.errors import RPCError
 from pyrogram.types import Message
 
+from Thunder.utils.bot_utils import safe_edit_message
 from Thunder.utils.database import db
 from Thunder.utils.flood_wait import (
     DEFAULT_MAX_FLOOD_WAIT_SECONDS,
@@ -28,6 +29,7 @@ from Thunder.utils.messages import (
     MSG_RATE_LIMIT_QUEUE_FULL,
     MSG_RATE_LIMIT_QUEUE_PRIORITY,
     MSG_RATE_LIMIT_QUEUE_REGULAR,
+    MSG_RATE_LIMIT_USER_QUEUE_FULL,
 )
 from Thunder.vars import Var
 
@@ -35,6 +37,10 @@ QUEUE_RECHECK_SECONDS = 0.5
 
 
 class QueueFullError(Exception):
+    pass
+
+
+class UserQueueFullError(QueueFullError):
     pass
 
 
@@ -80,6 +86,7 @@ class RateLimiter:
             self.max_requests_per_period = Var.MAX_FILES_PER_PERIOD
             self.rate_limit_period_seconds = Var.RATE_LIMIT_PERIOD_MINUTES * 60
             self.max_queue_size = Var.MAX_QUEUE_SIZE
+            self.max_queue_per_user = Var.MAX_QUEUE_PER_USER
             self.enabled = Var.RATE_LIMIT_ENABLED
             self.global_rate_limit_enabled = Var.GLOBAL_RATE_LIMIT
             self.max_global_requests_per_minute = Var.MAX_GLOBAL_REQUESTS_PER_MINUTE
@@ -92,6 +99,7 @@ class RateLimiter:
                              f"max_requests={self.max_requests_per_period}, "
                              f"period={self.rate_limit_period_seconds}s, "
                              f"queue_size={self.max_queue_size}, "
+                             f"queue_per_user={self.user_queue_limit}, "
                              f"global_enabled={self.global_rate_limit_enabled}, "
                              f"max_global_requests={self.max_global_requests_per_minute}")
         except Exception as e:
@@ -99,6 +107,7 @@ class RateLimiter:
             self.max_requests_per_period = 5
             self.rate_limit_period_seconds = 60
             self.max_queue_size = 100
+            self.max_queue_per_user = 10
             self.enabled = False
             self.global_rate_limit_enabled = False
             self.max_global_requests_per_minute = 60
@@ -119,6 +128,15 @@ class RateLimiter:
             logger.error("Invalid MAX_GLOBAL_REQUESTS_PER_MINUTE: must be > 0 when global rate limit is enabled.")
             is_valid = False
         return is_valid
+
+    @property
+    def user_queue_limit(self) -> int:
+        """Leaves at least one queue place for other users."""
+        return min(self.max_queue_per_user, max(1, self.max_queue_size - 1))
+
+    def at_user_queue_limit(self, user_id: int) -> bool:
+        # Channel posts (negative IDs) are exempt: rejecting one silently loses its links.
+        return user_id > 0 and self.user_queue_counts.get(user_id, 0) >= self.user_queue_limit
 
     def is_owner(self, user_id: int) -> bool:
         return user_id == Var.OWNER_ID
@@ -276,6 +294,8 @@ class RateLimiter:
         async with self.request_lock:
             if self.is_shutdown:
                 raise RuntimeError("rate limiter is shut down")
+            if self.at_user_queue_limit(user_id):
+                raise UserQueueFullError("User queue limit reached")
             total_queued = len(self.request_queue) + len(self.priority_queue)
             if total_queued >= self.max_queue_size:
                 raise QueueFullError("Queue is full")
@@ -546,6 +566,10 @@ async def handle_rate_limited_request(bot: Client, message: Message, handler: Ca
         await handler(bot, message, *args, **kwargs)
         return
 
+    if rate_limiter.at_user_queue_limit(user_id):
+        await send_user_queue_full_message(bot, message)
+        return
+
     is_channel = rl_user_id is not None and rl_user_id < 0
 
     if not is_channel:
@@ -563,6 +587,9 @@ async def handle_rate_limited_request(bot: Client, message: Message, handler: Ca
     try:
         await rate_limiter.add_to_queue(handler, user_id, file_identifier, bot, message, *args, **kwargs)
         logger.debug(f"Request for user {user_id} queued.")
+    except UserQueueFullError:
+        # Reached while the notice was being sent.
+        await send_user_queue_full_message(bot, message, kwargs.get('notification_msg'))
     except QueueFullError:
         logger.warning(f"Queue full, request for user {user_id} rejected.")
         if not is_channel:
@@ -639,3 +666,15 @@ async def send_queue_full_message(bot: Client, message: Message, file_identifier
     user_id = message.from_user.id if message.from_user else "channel"
     logger.debug(f"Sending queue full message to user {user_id}")
     await _send_notification(bot, message, MSG_RATE_LIMIT_QUEUE_FULL, file_identifier)
+
+
+async def send_user_queue_full_message(bot: Client, message: Message, notification_msg: Message | None = None):
+    """Replace the "In Queue" notice, or send a new message if there is none to edit."""
+    user_id = message.from_user.id if message.from_user else "channel"
+    logger.warning(f"Queue limit reached, request for user {user_id} rejected.")
+    limit = rate_limiter.user_queue_limit
+    params = {"limit": limit, "s1": "s" if limit > 1 else ""}
+    if notification_msg and await safe_edit_message(
+            notification_msg, MSG_RATE_LIMIT_USER_QUEUE_FULL.format(**params)):
+        return
+    await _send_notification(bot, message, MSG_RATE_LIMIT_USER_QUEUE_FULL, None, **params)

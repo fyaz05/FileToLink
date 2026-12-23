@@ -143,13 +143,6 @@ async def deauthorize(user_id: int) -> bool:
         logger.error(f"Error in deauthorize for user {user_id}: {e}", exc_info=True)
         raise
 
-async def get_user(user_id: int) -> dict[str, Any] | None:
-    try:
-        return await db.token_col.find_one({"user_id": user_id})
-    except Exception as e:
-        logger.error(f"Error in get_user for user {user_id}: {e}", exc_info=True)
-        return None
-
 async def list_allowed() -> list[dict[str, Any]]:
     try:
         cursor = db.authorized_users_col.find(
@@ -160,19 +153,6 @@ async def list_allowed() -> list[dict[str, Any]]:
             return await cursor.to_list(length=None)
     except Exception as e:
         logger.error(f"Error in list_allowed: {e}", exc_info=True)
-        return []
-
-async def list_tokens() -> list[dict[str, Any]]:
-    try:
-        current_time = _utcnow()
-        cursor = db.token_col.find(
-            {"expires_at": {"$gt": current_time}},
-            {"user_id": 1, "expires_at": 1, "created_at": 1, "activated": 1}
-        )
-        with db_timeout(DB_BULK_TIMEOUT_SECONDS):
-            return await cursor.to_list(length=None)
-    except Exception as e:
-        logger.error(f"Error in list_tokens: {e}", exc_info=True)
         return []
 
 async def cleanup_expired_tokens() -> int:

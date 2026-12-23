@@ -288,10 +288,9 @@ async def test_token_queries_by_user_have_a_matching_index(monkeypatch):
     monkeypatch.setattr(tokens.db.token_col, "find_one", find_one)
     monkeypatch.setattr(tokens, "allowed", not_authorized)
     await tokens.check(4242)
-    await tokens.get_user(4242)
     monkeypatch.setattr(tokens.db, "save_main_token", lambda **kwargs: asyncio.sleep(0))
     await tokens.generate(4242)
-    assert len(queries) == 3
+    assert len(queries) == 2
     for query in queries:
         fields = list(query)
         # Equality/range fields form a prefix of the index, so no query scans other users.

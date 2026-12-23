@@ -14,7 +14,12 @@ from pyrogram.client import Client
 from pyrogram.errors import FloodPremiumWait
 from pyrogram.types import Message
 
-from Thunder.utils.rate_limiter import QueueFullError, RateLimiter, handle_rate_limited_request
+from Thunder.utils.rate_limiter import (
+    QueueFullError,
+    RateLimiter,
+    UserQueueFullError,
+    handle_rate_limited_request,
+)
 from Thunder.vars import Var
 
 NON_OWNER_ID = Var.OWNER_ID + 1
@@ -168,10 +173,10 @@ class TestQueueing:
         async def work():
             pass
 
-        for _ in range(limiter.max_queue_size):
-            await limiter.add_to_queue(work, NON_OWNER_ID)
+        for offset in range(limiter.max_queue_size):
+            await limiter.add_to_queue(work, NON_OWNER_ID + offset)
         with pytest.raises(QueueFullError):
-            await limiter.add_to_queue(work, NON_OWNER_ID)
+            await limiter.add_to_queue(work, NON_OWNER_ID + limiter.max_queue_size)
 
     async def test_shutdown_clears_queues(self, limiter, monkeypatch):
         async def fake_find_one(query, *args):
@@ -584,7 +589,7 @@ async def test_user_requests_bounds_tracked_keys_and_prefers_stale_eviction(limi
 
 
 async def test_file_processing_times_bounds_tracked_keys(limiter):
-    limiter.max_queue_size = 4
+    limiter.max_queue_size = 5
     limiter.max_tracked_keys = 2
     limiter.file_processing_times.clear()
     finished = asyncio.Event()
@@ -1092,3 +1097,149 @@ async def test_batches_are_not_charged_for_the_owner_or_when_disabled(limiter, m
     limiter.enabled = enabled
     assert await send_link_command(limiter, monkeypatch, user_id=user_id, count=5) == [5]
     assert not limiter.user_requests
+
+
+@pytest.fixture
+def capped_limiter(limiter, monkeypatch):
+    """Two queued requests per user; nobody is authorized."""
+    async def not_authorized(_user_id):
+        return False
+
+    monkeypatch.setattr(limiter, "is_authorized_user", not_authorized)
+    limiter.max_queue_size = 10
+    limiter.max_queue_per_user = 2
+    return limiter
+
+
+async def noop(*_args, **_kwargs):
+    pass
+
+
+@pytest.mark.parametrize("authorized", [False, True])
+async def test_a_user_at_the_queue_limit_does_not_block_others(capped_limiter, monkeypatch, authorized):
+    """Regression: one user could fill the shared queue."""
+    async def is_authorized(_user_id):
+        await asyncio.sleep(0)  # Interleave the requests before the locked check.
+        return authorized
+
+    monkeypatch.setattr(capped_limiter, "is_authorized_user", is_authorized)
+    results = await asyncio.gather(
+        *(capped_limiter.add_to_queue(noop, NON_OWNER_ID) for _ in range(12)), return_exceptions=True)
+    assert [type(r) for r in results if r is not None] == [UserQueueFullError] * 10
+
+    await capped_limiter.add_to_queue(noop, OTHER_NON_OWNER_ID)
+    assert capped_limiter.user_queue_counts == {NON_OWNER_ID: 2, OTHER_NON_OWNER_ID: 1}
+
+
+@pytest.mark.parametrize(("per_user", "queue_size", "expected"), [(10, 100, 10), (10, 8, 7), (10, 1, 1)])
+def test_the_user_limit_leaves_a_place_for_others(limiter, per_user, queue_size, expected):
+    limiter.max_queue_per_user = per_user
+    limiter.max_queue_size = queue_size
+    assert limiter.user_queue_limit == expected
+
+
+async def test_channel_posts_are_exempt_from_the_user_limit(capped_limiter):
+    for _ in range(capped_limiter.max_queue_size):
+        await capped_limiter.add_to_queue(noop, -100123)
+    with pytest.raises(QueueFullError):
+        await capped_limiter.add_to_queue(noop, -100123)
+
+
+async def test_a_signed_channel_post_counts_as_the_channel(capped_limiter, monkeypatch):
+    """Regression: a post carrying its author was capped as that user, losing its links."""
+    from Thunder.bot.plugins import stream
+    from Thunder.utils import rate_limiter as rate_limiter_module
+
+    monkeypatch.setattr(rate_limiter_module, "rate_limiter", capped_limiter)
+    monkeypatch.setattr(Var, "CHANNEL", True)
+    for _ in range(2):
+        await capped_limiter.check_limits(-100123)
+    post = SimpleNamespace(
+        id=10, document=None, sender_chat=None, from_user=SimpleNamespace(id=NON_OWNER_ID),
+        chat=SimpleNamespace(id=-100123))
+    for _ in range(3):
+        await stream.channel_receive_handler(cast(Client, SimpleNamespace()), cast(Message, post))
+    assert capped_limiter.user_queue_counts == {-100123: 3}
+
+
+@pytest.mark.parametrize("outcome", ["success", "error", "flood_retry"])
+async def test_a_finished_request_frees_its_place(capped_limiter, monkeypatch, outcome):
+    calls = []
+    counts_while_running = []
+
+    async def no_wait(*_args, **_kwargs):
+        pass
+
+    async def job():
+        calls.append(1)
+        counts_while_running.append(capped_limiter.user_queue_counts[NON_OWNER_ID])
+        with pytest.raises(UserQueueFullError):
+            await capped_limiter.add_to_queue(noop, NON_OWNER_ID)
+        if outcome == "error":
+            raise RuntimeError("failed")
+        if outcome == "flood_retry" and len(calls) == 1:
+            raise FloodPremiumWait(value=2)
+
+    done = asyncio.Event()
+
+    async def last():
+        done.set()
+
+    monkeypatch.setattr("Thunder.utils.rate_limiter.sleep_flood_wait", no_wait)
+    capped_limiter.max_requests_per_period = 10
+    await capped_limiter.add_to_queue(job, NON_OWNER_ID)
+    await capped_limiter.add_to_queue(noop, NON_OWNER_ID)
+    await capped_limiter.add_to_queue(last, OTHER_NON_OWNER_ID)
+    task = asyncio.create_task(capped_limiter.request_executor())
+    try:
+        await asyncio.wait_for(done.wait(), timeout=2.0)
+    finally:
+        task.cancel()
+        await task
+
+    assert counts_while_running == [2] * (2 if outcome == "flood_retry" else 1)
+    assert NON_OWNER_ID not in capped_limiter.user_queue_counts
+    await capped_limiter.add_to_queue(noop, NON_OWNER_ID)
+
+
+@pytest.mark.parametrize("notice", ["not_sent", "editable", "uneditable", "missing"])
+async def test_a_user_at_the_queue_limit_is_told_once(capped_limiter, monkeypatch, notice):
+    """At the limit no "In Queue" notice is sent; one already sent when a race fills the queue is replaced."""
+    from Thunder.utils import rate_limiter as rate_limiter_module
+
+    sent = []
+    edits = []
+
+    async def fill_queue():
+        for _ in range(2):
+            await capped_limiter.add_to_queue(noop, NON_OWNER_ID)
+
+    async def edit_text(text):
+        if notice == "uneditable":
+            raise RuntimeError("message deleted")
+        edits.append(text)
+        return True
+
+    async def send_message(*, text, **_kwargs):
+        sent.append(text)
+        if notice != "not_sent" and len(sent) == 1:
+            await fill_queue()
+            if notice == "missing":
+                raise RuntimeError("send failed")
+        return SimpleNamespace(id=11, edit_text=edit_text)
+
+    monkeypatch.setattr(rate_limiter_module, "rate_limiter", capped_limiter)
+    for _ in range(2):
+        await capped_limiter.check_limits(NON_OWNER_ID)
+    if notice == "not_sent":
+        await fill_queue()
+    message = SimpleNamespace(
+        id=10, document=None, from_user=SimpleNamespace(id=NON_OWNER_ID), chat=SimpleNamespace(id=NON_OWNER_ID))
+    await handle_rate_limited_request(
+        cast(Client, SimpleNamespace(send_message=send_message)), cast(Message, message), noop)
+
+    refusals = [text for text in sent + edits if "2 queued requests per user" in text]
+    assert len(refusals) == 1
+    assert (len(sent), len(edits)) == {
+        "not_sent": (1, 0), "editable": (1, 1), "uneditable": (2, 0), "missing": (2, 0)}[notice]
+    assert capped_limiter.user_queue_counts == {NON_OWNER_ID: 2}

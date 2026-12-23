@@ -201,14 +201,6 @@ class TestListing:
         monkeypatch.setattr(tokens.db.authorized_users_col, "find", boom)
         assert await tokens.list_allowed() == []
 
-    async def test_list_tokens_returns_empty_on_database_error(
-            self, token_enabled, monkeypatch):
-        def boom(query, *args, **kwargs):
-            raise RuntimeError("database down")
-
-        monkeypatch.setattr(tokens.db.token_col, "find", boom)
-        assert await tokens.list_tokens() == []
-
     async def test_list_allowed_propagates_cursor_failure(
             self, token_enabled, monkeypatch):
         """find() is synchronous; a failure while draining the cursor must
@@ -233,13 +225,6 @@ class TestListing:
 
         monkeypatch.setattr(tokens.db.authorized_users_col, "find", fake_find)
         assert await tokens.list_allowed() == [{"user_id": 1}, {"user_id": 2}]
-
-    async def test_get_user_returns_none_on_error(self, token_enabled, monkeypatch):
-        async def boom(query, *args):
-            raise RuntimeError("database down")
-
-        monkeypatch.setattr(tokens.db.token_col, "find_one", boom)
-        assert await tokens.get_user(USER) is None
 
 
 @pytest.mark.parametrize(("call", "write"), [

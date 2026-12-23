@@ -162,7 +162,7 @@ class Database:
              partial(self.token_col.create_index, "expires_at", expireAfterSeconds=0)),
             ("tokens.activated",
              partial(self.token_col.create_index, "activated")),
-            # check(), generate() and get_user() look tokens up by user.
+            # check() and generate() look tokens up by user.
             ("tokens.user_id_activated_expires_at",
              partial(self.token_col.create_index,
                      [("user_id", 1), ("activated", 1), ("expires_at", -1)])),
@@ -422,7 +422,7 @@ class Database:
                 },
                 upsert=True
             )
-            logger.debug(f"Saved main token {token_value} for user {user_id} with activated status {activated}.")
+            logger.debug(f"Saved main token for user {user_id} with activated status {activated}.")
         except Exception as e:
             logger.error(f"Error saving main token for user {user_id}: {e}", exc_info=True)
             raise
@@ -457,13 +457,6 @@ class Database:
         """Authorization lookup that propagates DB errors instead of returning False."""
         user = await self.authorized_users_col.find_one({'user_id': user_id}, {'_id': 1})
         return bool(user)
-
-    async def is_user_authorized(self, user_id: int) -> bool:
-        try:
-            return await self.is_user_authorized_strict(user_id)
-        except Exception as e:
-            logger.error(f"Error in is_user_authorized for user {user_id}: {_index_failure_reason(e)}")
-            return False
 
     async def get_file_by_unique_id(
         self, file_unique_id: str, *, primary: bool = False

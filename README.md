@@ -158,6 +158,7 @@ base64-encoded `config.env` via `CONFIG_ENV_B64` (direct env vars still win).
 | `MAX_FILES_PER_PERIOD` | Files per window | `2` |
 | `RATE_LIMIT_PERIOD_MINUTES` | Time window | `1` |
 | `MAX_QUEUE_SIZE` | Queue size | `100` |
+| `MAX_QUEUE_PER_USER` | Queued requests per user, capped at `MAX_QUEUE_SIZE - 1`; channel posts are exempt | `10` |
 | `GLOBAL_RATE_LIMIT` | Global limiting | `False` |
 | `MAX_GLOBAL_REQUESTS_PER_MINUTE` | Global limit | `4` |
 | `SELF_UPDATE_ENABLED` | Allow self-update; container images and Heroku dynos disable it | `True` (`False` in the image) |
@@ -325,7 +326,7 @@ Thunder uses a multi-tier rate limiting system:
 #### **Smart Queue Management**
 
 - **Automatic Re-queuing**: Rate-limited requests are re-queued; the next request within its limits runs first, so one over-limit user does not hold up the rest.
-- **Queue Size Limits**: Configurable max queue size.
+- **Queue Size Limits**: Configurable max queue size, in total and per user.
 - **Flood Protection**: Guards against Telegram flood waits.
 
 ## Deployment Guide
