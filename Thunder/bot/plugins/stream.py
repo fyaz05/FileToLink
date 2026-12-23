@@ -57,7 +57,7 @@ from Thunder.utils.messages import (
     MSG_PROCESSING_RESULT,
     MSG_PROCESSING_STATUS,
 )
-from Thunder.utils.rate_limiter import handle_rate_limited_request
+from Thunder.utils.rate_limiter import handle_rate_limited_request, rate_limiter
 from Thunder.vars import Var
 
 BATCH_SIZE = 10
@@ -225,6 +225,8 @@ async def link_handler(bot: Client, msg: Message, **kwargs):
                 notification_msg=notification_msg,
             )
         else:
+            if message.from_user:
+                rate_limiter.charge_extra_files(message.from_user.id, num_files - 1)
             await process_batch(
                 client,
                 message,

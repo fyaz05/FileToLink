@@ -318,7 +318,7 @@ Thunder uses a multi-tier rate limiting system:
 
 #### **Multi-Level Rate Limiting**
 
-- **Per-User Limits**: Configurable files per time window.
+- **Per-User Limits**: Configurable files per time window; every message requested in a `/link` batch counts, and the next request waits only if no slot is left.
 - **Global Limits**: System-wide request throttling.
 - **Sliding Window**: Time-based limiting with automatic cleanup.
 

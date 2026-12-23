@@ -214,6 +214,21 @@ class RateLimiter:
                 self.global_requests.append(current_time)
         return True
 
+    def charge_extra_files(self, user_id: int, count: int) -> None:
+        """Count a batch's files beyond the first, which check_limits() already recorded.
+
+        Each takes the user's next free slot, so later requests wait until the batch is paid off.
+        """
+        if (not self.enabled or self._initialization_error or self.is_owner(user_id)
+                or self.max_tracked_keys <= 0):
+            return
+        now = time.time()
+        limit = self.max_requests_per_period
+        timestamps = self.user_requests.setdefault(user_id, deque())
+        for _ in range(count):
+            slot = timestamps[-limit] + self.rate_limit_period_seconds if len(timestamps) >= limit else now
+            timestamps.append(max(now, slot))
+
     def _pop_next_eligible(self) -> tuple[dict, str] | None:
         """Remove the first queued request whose user is within limits, priority queue first.
 
@@ -446,17 +461,10 @@ class RateLimiter:
 
     @staticmethod
     def _rate_limit_wait(timestamps: deque[float], limit: int, window: float, future_time: float) -> float:
-        cutoff = future_time - window
-        count = 0
-        oldest: float | None = None
-        for ts in timestamps:
-            if ts > cutoff:
-                if oldest is None:
-                    oldest = ts
-                count += 1
-        if oldest is not None and count >= limit:
-            return max(0.0, oldest + window - future_time)
-        return 0.0
+        # A batch's files are recorded ahead of time, so the limit-th newest decides, not the oldest.
+        if len(timestamps) < limit:
+            return 0.0
+        return max(0.0, timestamps[-limit] + window - future_time)
 
     def _calculate_user_rate_limit_wait(self, user_id: int, future_time: float) -> float:
         timestamps = self.user_requests.get(user_id)
