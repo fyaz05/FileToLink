@@ -41,6 +41,7 @@ from Thunder.utils.messages import (
     MSG_CRITICAL_ERROR,
     MSG_DM_BATCH_PREFIX,
     MSG_DM_SINGLE_PREFIX,
+    MSG_ERROR_ANONYMOUS_LINK,
     MSG_ERROR_DM_FAILED,
     MSG_ERROR_INVALID_NUMBER,
     MSG_ERROR_NO_FILE,
@@ -237,6 +238,11 @@ async def link_handler(bot: Client, msg: Message, **kwargs):
                 notification_msg=notification_msg,
             )
 
+    if not msg.from_user:
+        if msg.chat and msg.chat.type != enums.ChatType.CHANNEL:
+            await reply_user_err(msg, MSG_ERROR_ANONYMOUS_LINK)
+        return
+
     await handle_rate_limited_request(bot, msg, _actual_link_handler, **kwargs)
 
 
@@ -394,15 +400,11 @@ async def channel_receive_handler(bot: Client, msg: Message):
 
     if not Var.CHANNEL:
         return
-    rl_user_id = None
-    if msg.sender_chat and msg.sender_chat.id:
-        rl_user_id = msg.sender_chat.id
-    elif msg.from_user:
-        rl_user_id = msg.from_user.id
-
+    # Not the sender: a signed post can carry its author, who would be capped as a user.
+    rl_user_id = msg.chat.id if msg.chat else None
     if rl_user_id is None:
         logger.debug(
-            f"No identifiable user/channel for rate limiting for message {msg.id}. "
+            f"No channel ID for rate limiting for message {msg.id}. "
             "Skipping rate limit check and processing directly."
         )
         await _actual_channel_receive_handler(bot, msg)

@@ -16,6 +16,7 @@ MSG_ERROR_START_BOT = (
     "👉 [Click here]({invite_link}) to start a private chat."
 )
 MSG_ERROR_REPLY_FILE = "⚠️ Please use the /link command in reply to a file."
+MSG_ERROR_ANONYMOUS_LINK = "⚠️ I can't identify anonymous senders. Please use /link from your personal account."
 MSG_ERROR_NO_FILE = "⚠️ The message you're replying to does not contain any file."
 MSG_ERROR_INVALID_NUMBER = "⚠️ **Invalid number specified.**"
 MSG_ERROR_NUMBER_RANGE = "⚠️ **Please specify a number between 1 and {max_files}.**"
@@ -316,6 +317,12 @@ MSG_RATE_LIMIT_QUEUE_FULL = (
     "⚠️ **Service Busy!** The processing queue is currently full.\n\n"
     "> 🕒 **Please try again in:** `~{wait_estimate} minute{s}`\n"
     "> 💡 **Tip:** Try again later when system load decreases"
+)
+
+MSG_RATE_LIMIT_USER_QUEUE_FULL = (
+    "⚠️ **Queue Limit Reached!** This request was not queued.\n\n"
+    "> 📊 **Limit:** `{limit} queued request{s1} per user`\n"
+    "> 💡 **Tip:** Send it again after one of your requests finishes"
 )
 
 

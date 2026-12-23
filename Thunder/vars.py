@@ -195,6 +195,7 @@ class Var:
     MAX_FILES_PER_PERIOD: int = int_env("MAX_FILES_PER_PERIOD", 2, minimum=1)
     RATE_LIMIT_PERIOD_MINUTES: int = int_env("RATE_LIMIT_PERIOD_MINUTES", 1, minimum=1)
     MAX_QUEUE_SIZE: int = int_env("MAX_QUEUE_SIZE", 100, minimum=1)
+    MAX_QUEUE_PER_USER: int = int_env("MAX_QUEUE_PER_USER", 10, minimum=1)
 
     # Raised once, after every value has been looked at, so the report is complete.
     if PROBLEMS:

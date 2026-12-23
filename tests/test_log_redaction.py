@@ -1,14 +1,17 @@
-"""DATABASE_URL credentials must never reach a log line, message or traceback."""
+"""Credentials and access tokens must never reach a log line, message or traceback."""
+import datetime
 import logging
 import os
 import stat
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from typing import cast
 
 import pytest
+from pymongo.asynchronous.collection import AsyncCollection
 
-from Thunder.utils import logger as logger_mod
+from Thunder.utils import database, logger as logger_mod
 from Thunder.utils.logger import RedactingFormatter, redact_secrets
 
 URI = "mongodb://alice:s3cretpass@db.example:27017/thunder"
@@ -306,3 +309,21 @@ def test_file_handler_discarded_when_post_open_setup_fails(tmp_path):
     res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
     assert res.returncode == 0, res.stdout + res.stderr
     assert "OK" in res.stdout
+
+
+async def test_saving_a_token_does_not_log_it(caplog):
+    """Regression: the debug line contained the full access token."""
+    async def update_one(*_args, **_kwargs):
+        return None
+
+    db = database.Database.__new__(database.Database)
+    db.token_col = cast(AsyncCollection, SimpleNamespace(update_one=update_one))
+    now = datetime.datetime(2026, 1, 1)
+    database.logger.addHandler(caplog.handler)
+    try:
+        with caplog.at_level("DEBUG", logger=database.logger.name):
+            await db.save_main_token(42, "secret-access-token", now, now, False)
+    finally:
+        database.logger.removeHandler(caplog.handler)
+    assert "Saved main token for user 42" in caplog.text
+    assert "secret-access-token" not in caplog.text
