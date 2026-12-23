@@ -1025,8 +1025,12 @@ async def test_every_batch_file_counts_toward_the_user_limit(limiter, monkeypatc
 
     assert await send_link_command(limiter, monkeypatch, user_id=NON_OWNER_ID, count=5) == [5]
 
+    async def not_authorized(_user_id):
+        return False
+
+    monkeypatch.setattr(limiter, "is_authorized_user", not_authorized)
     # Five files at two per minute leave the next slot two minutes after the batch.
-    assert limiter._calculate_user_rate_limit_wait(NON_OWNER_ID, clock[0]) == pytest.approx(120.0)
+    assert await limiter.estimate_wait_time(NON_OWNER_ID) == pytest.approx(120.0)
     clock[0] = 1119.0
     assert await limiter.check_limits(NON_OWNER_ID) is False
     assert await limiter.check_limits(OTHER_NON_OWNER_ID) is True
