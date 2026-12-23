@@ -1045,6 +1045,14 @@ async def test_a_batch_within_the_limit_leaves_the_remaining_slots(limiter, monk
     assert [await limiter.check_limits(NON_OWNER_ID) for _ in range(3)] == [True, True, False]
 
 
+def test_a_batch_is_not_charged_to_slots_already_past(limiter, monkeypatch):
+    """The user's earlier requests can expire between the limit check and the charge."""
+    monkeypatch.setattr("Thunder.utils.rate_limiter.time.time", lambda: 1070.0)
+    limiter.user_requests[NON_OWNER_ID] = deque([1000.0, 1000.0])
+    limiter.charge_extra_files(NON_OWNER_ID, 1)
+    assert limiter.user_requests[NON_OWNER_ID][-1] == 1070.0
+
+
 async def test_a_flooded_batch_stays_charged(limiter, monkeypatch):
     """Regression: a refund on FloodWait let batches that are never replayed run for free."""
     with pytest.raises(FloodPremiumWait):

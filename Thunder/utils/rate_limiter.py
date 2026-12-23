@@ -228,7 +228,6 @@ class RateLimiter:
         for _ in range(count):
             slot = timestamps[-limit] + self.rate_limit_period_seconds if len(timestamps) >= limit else now
             timestamps.append(max(now, slot))
-        self.user_requests.move_to_end(user_id)
 
     def _pop_next_eligible(self) -> tuple[dict, str] | None:
         """Remove the first queued request whose user is within limits, priority queue first.
