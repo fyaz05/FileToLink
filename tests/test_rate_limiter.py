@@ -977,3 +977,80 @@ def test_queue_pass_scans_a_full_table_once(limiter):
     picked = limiter._pop_next_eligible()
     assert picked is not None, "a stale user makes room"
     assert picked[0]["user_id"] == NON_OWNER_ID
+
+
+async def send_link_command(limiter, monkeypatch, *, user_id, count, error=None):
+    """Send `/link <count>` through the real handler and limiter; return the batch sizes run."""
+    from pyrogram.enums import ChatType
+
+    from Thunder.bot.plugins import stream
+    from Thunder.utils import rate_limiter as rate_limiter_module
+
+    batches = []
+
+    async def not_shortened(*_args):
+        return False
+
+    async def yes(*_args):
+        return True
+
+    async def fake_process_batch(_bot, _msg, _start_id, num_files, *_args, **_kwargs):
+        batches.append(num_files)
+        if error is not None:
+            raise error
+
+    async def reply_text(*_args, **_kwargs):
+        return SimpleNamespace(id=99)
+
+    monkeypatch.setattr(rate_limiter_module, "rate_limiter", limiter)
+    monkeypatch.setattr(stream, "rate_limiter", limiter)
+    monkeypatch.setattr(stream, "validate_request_common", not_shortened)
+    monkeypatch.setattr(stream, "db", SimpleNamespace(is_user_exist=yes))
+    monkeypatch.setattr(stream, "is_admin", yes)
+    monkeypatch.setattr(stream, "process_batch", fake_process_batch)
+
+    message = SimpleNamespace(
+        id=10, text=f"/link {count}", document=None, reply_text=reply_text,
+        chat=SimpleNamespace(id=-100123, type=ChatType.SUPERGROUP, title="Group"),
+        from_user=SimpleNamespace(id=user_id),
+        reply_to_message=SimpleNamespace(id=5, media=True))
+    await stream.link_handler(cast(Client, SimpleNamespace()), cast(Message, message))
+    return batches
+
+
+async def test_every_batch_file_counts_toward_the_user_limit(limiter, monkeypatch):
+    """Regression: `/link 5` used one slot, so a batch bypassed MAX_FILES_PER_PERIOD."""
+    clock = [1000.0]
+    monkeypatch.setattr("Thunder.utils.rate_limiter.time.time", lambda: clock[0])
+
+    assert await send_link_command(limiter, monkeypatch, user_id=NON_OWNER_ID, count=5) == [5]
+
+    # Five files at two per minute leave the next slot two minutes after the batch.
+    assert limiter._calculate_user_rate_limit_wait(NON_OWNER_ID, clock[0]) == pytest.approx(120.0)
+    clock[0] = 1119.0
+    assert await limiter.check_limits(NON_OWNER_ID) is False
+    assert await limiter.check_limits(OTHER_NON_OWNER_ID) is True
+    clock[0] = 1120.0
+    assert await limiter.check_limits(NON_OWNER_ID) is True
+    assert await limiter.check_limits(NON_OWNER_ID) is False
+
+
+async def test_a_batch_within_the_limit_leaves_the_remaining_slots(limiter, monkeypatch):
+    limiter.max_requests_per_period = 5
+    await send_link_command(limiter, monkeypatch, user_id=NON_OWNER_ID, count=3)
+    assert [await limiter.check_limits(NON_OWNER_ID) for _ in range(3)] == [True, True, False]
+
+
+async def test_a_flooded_batch_is_refunded_so_its_replay_is_not_delayed(limiter, monkeypatch):
+    with pytest.raises(FloodPremiumWait):
+        await send_link_command(
+            limiter, monkeypatch, user_id=NON_OWNER_ID, count=5, error=FloodPremiumWait(value=2))
+    assert len(limiter.user_requests[NON_OWNER_ID]) == 1
+    assert await limiter.check_limits(NON_OWNER_ID) is True
+
+
+@pytest.mark.parametrize(("user_id", "enabled"), [(Var.OWNER_ID, True), (NON_OWNER_ID, False)])
+async def test_batches_are_not_charged_for_the_owner_or_when_disabled(limiter, monkeypatch, user_id, enabled):
+    limiter.enabled = enabled
+    assert await send_link_command(limiter, monkeypatch, user_id=user_id, count=5) == [5]
+    assert not limiter.user_requests
