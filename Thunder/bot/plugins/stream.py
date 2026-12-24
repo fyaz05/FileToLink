@@ -315,7 +315,7 @@ async def private_receive_handler(bot: Client, msg: Message, **kwargs):
 )
 async def channel_receive_handler(bot: Client, msg: Message):
     async def _actual_channel_receive_handler(client: Client, message: Message):
-        if not Var.CHANNEL:
+        if not Var.CHANNEL_LINKS:
             return
         chat = message.chat
         if chat is None or chat.id is None:
@@ -378,7 +378,7 @@ async def channel_receive_handler(bot: Client, msg: Message):
         except Exception as e:
             logger.error(f"Error in _actual_channel_receive_handler for message {message.id}: {e}", exc_info=True)
 
-    if not Var.CHANNEL:
+    if not Var.CHANNEL_LINKS:
         return
     # Not the sender: a signed post can carry its author, who would be capped as a user.
     rl_user_id = msg.chat.id if msg.chat else None

@@ -123,9 +123,12 @@ base64-encoded `config.env` via `CONFIG_ENV_B64` (direct env vars still win).
 | `FQDN` | Domain/IP address | `f2l.thunder.com` |
 | `HAS_SSL` | HTTPS enabled | `True` or `False` |
 | `PORT` | Server port | `8080` |
-| `NO_PORT` | Hide port in URLs | `True` or `False` |
+| `HIDE_PORT` | Hide port in URLs | `True` or `False` |
 
 ### Optional Configuration
+
+The old names `NAME`, `CHANNEL`, `NO_PORT` and `SHORTEN_ENABLED` still work; the new ones are
+`DATABASE_NAME`, `CHANNEL_LINKS`, `HIDE_PORT` and `SHORTEN_TOKEN_LINKS`.
 
 <details>
 <summary>Optional Configuration Details</summary>
@@ -135,7 +138,7 @@ base64-encoded `config.env` via `CONFIG_ENV_B64` (direct env vars still win).
 | `MULTI_TOKEN1` | Additional bot token 1 (use MULTI_TOKEN1, MULTI_TOKEN2, etc.) | *(empty)* |
 | `FORCE_CHANNEL_ID` | Required channel join | *(empty)* |
 | `MAX_BATCH_FILES` | Maximum files in batch processing | `50` |
-| `CHANNEL` | Allow processing messages from channels | `False` |
+| `CHANNEL_LINKS` | Create links for files posted in channels where the bot is an admin | `False` |
 | `BANNED_CHANNELS` | Blocked channel IDs | *(empty)* |
 | `SLEEP_THRESHOLD` | Longest flood wait the Telegram library sleeps out itself, in seconds; some calls always allow 60 | `30` |
 | `OPERATION_SETUP_DEADLINE` | Wall-clock limit for peer resolution, metadata fetch and the first media chunk | `360` |
@@ -143,12 +146,12 @@ base64-encoded `config.env` via `CONFIG_ENV_B64` (direct env vars still win).
 | `MAX_CONCURRENT_STREAMS_TOTAL` | Process-wide active stream cap; `auto` scales to token count (min `16`), numeric overrides, `0` disables; overflow returns `429 + Retry-After` | `auto` (`16` min) |
 | `MAX_CONCURRENT_CLIENT_STARTUPS` | Concurrent secondary client starts at boot; `0` disables the bound | `4` |
 | `WORKERS` | Async workers | `8` |
-| `NAME` | Bot name; also the MongoDB database name (unsafe chars become `_`) | `ThunderF2L` |
+| `DATABASE_NAME` | MongoDB database name (unsafe chars become `_`) | `ThunderF2L` |
 | `BIND_ADDRESS` | Bind address | `0.0.0.0` |
 | `PING_INTERVAL` | Ping interval (seconds) | `840` |
 | `CHANNEL_WATCH_INTERVAL` | Recheck storage-channel access this often, in seconds; `0` disables | `3600` |
 | `TOKEN_ENABLED` | Enable tokens | `False` |
-| `SHORTEN_ENABLED` | URL shortening for tokens | `False` |
+| `SHORTEN_TOKEN_LINKS` | URL shortening for tokens | `False` |
 | `SHORTEN_MEDIA_LINKS` | URL shortening for media | `False` |
 | `TOKEN_TTL_HOURS` | Token validity duration in hours | `24` |
 | `URL_SHORTENER_API_KEY` | Shortener API key | *(empty)* |
@@ -298,7 +301,7 @@ leaves keeps access that long; a refusal is always rechecked.
 Configure URL shortening for cleaner links:
 
 ```env
-SHORTEN_ENABLED=True
+SHORTEN_TOKEN_LINKS=True
 SHORTEN_MEDIA_LINKS=True
 URL_SHORTENER_API_KEY=your_api_key
 URL_SHORTENER_SITE=shortener.example.com
@@ -364,14 +367,14 @@ export OWNER_ID="12345678"
 export DATABASE_URL="mongodb+srv://user:password@cluster.example.com/thunder"
 export FQDN="bot.example.com"
 export HAS_SSL="True"
-export NO_PORT="True"
+export HIDE_PORT="True"
 export PORT="8080"
 
 # 3. Build and run; -e passes the current values without baking them into the image
 docker build -t thunder .
 docker run -d --stop-timeout 60 --name thunder -p 8080:8080 \
   -e API_ID -e API_HASH -e BOT_TOKEN -e BIN_CHANNEL -e OWNER_ID \
-  -e DATABASE_URL -e FQDN -e HAS_SSL -e NO_PORT -e PORT thunder
+  -e DATABASE_URL -e FQDN -e HAS_SSL -e HIDE_PORT -e PORT thunder
 ```
 
 On managed container platforms, set these values in platform config vars rather than
@@ -499,7 +502,7 @@ Deploy a branch or your own fork. Manual steps below.
    ```bash
    heroku config:set API_ID="your_id" API_HASH="your_hash" BOT_TOKEN="your_token" \
      BIN_CHANNEL="-100xxx" OWNER_ID="your_id" FQDN="your-app-name.herokuapp.com" \
-     HAS_SSL="True" NO_PORT="True"
+     HAS_SSL="True" HIDE_PORT="True"
    ```
    Or upload an entire local `config.env` (including MongoDB `&` URLs; Heroku's dynamic `PORT` still overrides `config.env`):
    ```bash
@@ -659,7 +662,7 @@ A: It's the public URL or IP address of your bot.
 - **On a VPS**: Use your server's public IP address.
 
 **Q: Why are my links not working on a VPS?**
-A: The URL must include the port (e.g., `http://YOUR_VPS_IP:8080`). Set `NO_PORT=False` in `config.env` and allow traffic through that port on your server.
+A: The URL must include the port (e.g., `http://YOUR_VPS_IP:8080`). Set `HIDE_PORT=False` in `config.env` and allow traffic through that port on your server.
 
 #### **Common Errors**
 

@@ -1038,7 +1038,7 @@ async def test_a_signed_channel_post_counts_as_the_channel(capped_limiter, monke
     from Thunder.utils import rate_limiter as rate_limiter_module
 
     monkeypatch.setattr(rate_limiter_module, "rate_limiter", capped_limiter)
-    monkeypatch.setattr(Var, "CHANNEL", True)
+    monkeypatch.setattr(Var, "CHANNEL_LINKS", True)
     for _ in range(2):
         await capped_limiter.check_limits(-100123)
     post = SimpleNamespace(

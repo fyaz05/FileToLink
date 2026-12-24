@@ -509,7 +509,7 @@ def add_host_drift_warnings(report) -> None:
     missing_host = describe_missing_host(Var.FQDN)
     if missing_host:
         report.add("warn", f"⚠ {missing_host}.")
-    port_note = describe_ignored_port(Var.FQDN_PORT, Var.PORT, Var.NO_PORT)
+    port_note = describe_ignored_port(Var.FQDN_PORT, Var.PORT, Var.HIDE_PORT)
     if port_note:
         report.add("warn", f"⚠ {port_note}")
 
@@ -542,7 +542,7 @@ async def verify_configuration(
         if prewarm is None:
             # Optional external probe: prewarmed results are consumed post-bind.
             independent.append(check_shortener(
-                Var.SHORTEN_ENABLED or Var.SHORTEN_MEDIA_LINKS,
+                Var.SHORTEN_TOKEN_LINKS or Var.SHORTEN_MEDIA_LINKS,
                 Var.URL_SHORTENER_SITE,
                 Var.URL_SHORTENER_API_KEY,
             ))

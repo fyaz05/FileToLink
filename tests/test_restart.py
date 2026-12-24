@@ -118,7 +118,7 @@ from types import SimpleNamespace
 with socket.create_server(("127.0.0.1", 0)) as probe:
     port = probe.getsockname()[1]
 import os
-os.environ.update(PORT=str(port), BIND_ADDRESS="127.0.0.1", FQDN="127.0.0.1", HAS_SSL="False", NO_PORT="False")
+os.environ.update(PORT=str(port), BIND_ADDRESS="127.0.0.1", FQDN="127.0.0.1", HAS_SSL="False", HIDE_PORT="False")
 
 import Thunder
 import pyrogram

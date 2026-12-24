@@ -456,7 +456,7 @@ async def cleanup_services(resources: dict) -> None:
 def start_prewarm() -> preflight.Prewarm:
     return preflight.Prewarm(
         db,
-        Var.SHORTEN_ENABLED or Var.SHORTEN_MEDIA_LINKS,
+        Var.SHORTEN_TOKEN_LINKS or Var.SHORTEN_MEDIA_LINKS,
         Var.URL_SHORTENER_SITE,
         Var.URL_SHORTENER_API_KEY,
     )

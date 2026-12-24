@@ -76,7 +76,7 @@ import Thunder.vars as vars_mod
 
 for raw in ("Thunder test", "My Bot / v2", "bot.final", 'weird"name',
             "$dollar$", "a*b<c>d:e|f?g", "   ", ""):
-    os.environ["NAME"] = raw
+    os.environ["DATABASE_NAME"] = raw
     importlib.reload(vars_mod)
     _check_name(vars_mod.Var.DATABASE_NAME)
     assert vars_mod.Var.DATABASE_NAME

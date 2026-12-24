@@ -8,6 +8,7 @@ from Thunder.utils.config_values import (
     PROBLEMS,
     ConfigError,
     bool_env,
+    env_name,
     int_env,
     int_set_env,
     is_valid_host,
@@ -57,15 +58,14 @@ class Var:
     if not BOT_TOKEN:
         PROBLEMS.append("BOT_TOKEN is not set")
 
-    NAME: str = str_env("NAME", "ThunderF2L")
-
-    # NAME permits characters MongoDB rejects in a database name (pymongo InvalidName).
+    _database_name_key: str = env_name("DATABASE_NAME", "NAME")
+    # Replace characters MongoDB rejects in a database name (pymongo InvalidName).
     DATABASE_NAME: str = "".join(
         char if char.isalnum() or char in "-_" else "_"
-        for char in NAME.strip()
+        for char in str_env(_database_name_key, "ThunderF2L")
     ) or "Thunder"
     if len(DATABASE_NAME.encode("utf-8")) >= 64:
-        PROBLEMS.append("NAME must produce a database name shorter than 64 UTF-8 bytes")
+        PROBLEMS.append(f"{_database_name_key} must produce a database name shorter than 64 UTF-8 bytes")
 
     SLEEP_THRESHOLD: int = int_env("SLEEP_THRESHOLD", 30, minimum=0, maximum=_MAX_TIMEOUT_SECONDS)
     WORKERS: int = int_env("WORKERS", 8, minimum=1)
@@ -110,7 +110,7 @@ class Var:
     # 0 disables the post-boot channel watcher.
     CHANNEL_WATCH_INTERVAL: int = int_env(
         "CHANNEL_WATCH_INTERVAL", 3600, minimum=0, maximum=_MAX_TIMEOUT_SECONDS)
-    NO_PORT: bool = bool_env("NO_PORT", True)
+    HIDE_PORT: bool = bool_env(env_name("HIDE_PORT", "NO_PORT"), True)
 
     OWNER_ID: int = int_env("OWNER_ID", 0, minimum=0)
 
@@ -122,7 +122,7 @@ class Var:
     HAS_SSL: bool = bool_env("HAS_SSL", True)
     PROTOCOL: str = "https" if HAS_SSL else "http"
     # An explicit FQDN port is public and wins over the bind port.
-    _public_port: int | None = FQDN_PORT or (None if NO_PORT else PORT)
+    _public_port: int | None = FQDN_PORT or (None if HIDE_PORT else PORT)
     PORT_SEGMENT: str = f":{_public_port}" if _public_port else ""
     URL: str = f"{PROTOCOL}://{_format_url_host(FQDN)}{PORT_SEGMENT}/"
 
@@ -158,7 +158,7 @@ class Var:
 
     MAX_BATCH_FILES: int = int_env("MAX_BATCH_FILES", 50, minimum=1)
 
-    CHANNEL: bool = bool_env("CHANNEL", False)
+    CHANNEL_LINKS: bool = bool_env(env_name("CHANNEL_LINKS", "CHANNEL"), False)
 
     BANNED_CHANNELS: set[int] = int_set_env("BANNED_CHANNELS")
 
@@ -183,7 +183,7 @@ class Var:
     TOKEN_ENABLED: bool = bool_env("TOKEN_ENABLED", False)
     TOKEN_TTL_HOURS: int = int_env("TOKEN_TTL_HOURS", 24, minimum=1, maximum=_MAX_TOKEN_TTL_HOURS)
 
-    SHORTEN_ENABLED: bool = bool_env("SHORTEN_ENABLED", False)
+    SHORTEN_TOKEN_LINKS: bool = bool_env(env_name("SHORTEN_TOKEN_LINKS", "SHORTEN_ENABLED"), False)
     SHORTEN_MEDIA_LINKS: bool = bool_env("SHORTEN_MEDIA_LINKS", False)
     URL_SHORTENER_API_KEY: str = str_env("URL_SHORTENER_API_KEY")
     URL_SHORTENER_SITE: str = str_env("URL_SHORTENER_SITE")

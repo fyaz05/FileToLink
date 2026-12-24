@@ -72,7 +72,7 @@ def install_session(monkeypatch, **session_kwargs):
 
 
 def enable_shortener(monkeypatch):
-    monkeypatch.setattr(Var, "SHORTEN_ENABLED", True, raising=False)
+    monkeypatch.setattr(Var, "SHORTEN_TOKEN_LINKS", True, raising=False)
     monkeypatch.setattr(Var, "SHORTEN_MEDIA_LINKS", False, raising=False)
     monkeypatch.setattr(Var, "URL_SHORTENER_SITE", "https://cutt.ly/", raising=False)
     monkeypatch.setattr(Var, "URL_SHORTENER_API_KEY", "key", raising=False)
@@ -119,7 +119,7 @@ class TestPluginSelection:
 class TestInitialize:
     async def test_disabled_system_stays_unready(self, monkeypatch):
         # Valid credentials are present; only the disabled flag can stop initialization.
-        monkeypatch.setattr(Var, "SHORTEN_ENABLED", False, raising=False)
+        monkeypatch.setattr(Var, "SHORTEN_TOKEN_LINKS", False, raising=False)
         monkeypatch.setattr(Var, "SHORTEN_MEDIA_LINKS", False, raising=False)
         monkeypatch.setattr(Var, "URL_SHORTENER_SITE", "cutt.ly", raising=False)
         monkeypatch.setattr(Var, "URL_SHORTENER_API_KEY", "key", raising=False)
@@ -130,7 +130,7 @@ class TestInitialize:
         assert created == [], "no session may be created while disabled"
 
     async def test_missing_site_or_key_stays_unready(self, monkeypatch):
-        monkeypatch.setattr(Var, "SHORTEN_ENABLED", True, raising=False)
+        monkeypatch.setattr(Var, "SHORTEN_TOKEN_LINKS", True, raising=False)
         monkeypatch.setattr(Var, "SHORTEN_MEDIA_LINKS", False, raising=False)
         monkeypatch.setattr(Var, "URL_SHORTENER_SITE", "", raising=False)
         monkeypatch.setattr(Var, "URL_SHORTENER_API_KEY", "", raising=False)
@@ -151,7 +151,7 @@ class TestInitialize:
         assert created[0].kwargs.get("trust_env") is False
 
     async def test_media_links_flag_alone_enables_shortening(self, monkeypatch):
-        monkeypatch.setattr(Var, "SHORTEN_ENABLED", False, raising=False)
+        monkeypatch.setattr(Var, "SHORTEN_TOKEN_LINKS", False, raising=False)
         monkeypatch.setattr(Var, "SHORTEN_MEDIA_LINKS", True, raising=False)
         monkeypatch.setattr(Var, "URL_SHORTENER_SITE", "https://cutt.ly/", raising=False)
         monkeypatch.setattr(Var, "URL_SHORTENER_API_KEY", "key", raising=False)

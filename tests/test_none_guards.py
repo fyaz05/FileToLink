@@ -429,7 +429,7 @@ async def test_a_channel_post_without_a_chat_id_is_ignored(monkeypatch, chat):
             return None
 
     db = FakeDB()
-    monkeypatch.setattr(Var, "CHANNEL", True)
+    monkeypatch.setattr(Var, "CHANNEL_LINKS", True)
     monkeypatch.setattr(stream, "db", db)
     msg = FakeMessage(chat=chat)
     await stream.channel_receive_handler(as_client(object()), as_message(msg))
@@ -2311,7 +2311,7 @@ async def test_channel_receive_handler_skips_double_forward_when_uniqid_present(
         fwd_calls.append(m)
         return None
 
-    monkeypatch.setattr(Var, "CHANNEL", True)
+    monkeypatch.setattr(Var, "CHANNEL_LINKS", True)
     monkeypatch.setattr(Var, "BANNED_CHANNELS", set())
     monkeypatch.setattr(stream, "db", FakeChannelDB())
     monkeypatch.setattr(stream, "is_admin", always_admin)
@@ -2361,7 +2361,7 @@ async def test_channel_receive_handler_skips_gen_links_when_stored_msg_lacks_uni
         gen_calls.append(True)
         return {"online_link": "x", "stream_link": "y", "media_name": "n", "media_size": "1 B"}
 
-    monkeypatch.setattr(Var, "CHANNEL", True)
+    monkeypatch.setattr(Var, "CHANNEL_LINKS", True)
     monkeypatch.setattr(Var, "BANNED_CHANNELS", set())
     monkeypatch.setattr(stream, "db", FakeChannelDB())
     monkeypatch.setattr(stream, "is_admin", always_admin)

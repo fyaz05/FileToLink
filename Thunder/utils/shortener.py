@@ -327,7 +327,7 @@ class ShortenerSystem:
         if self.ready:
             return True
 
-        if not (getattr(Var, "SHORTEN_ENABLED", False) or
+        if not (getattr(Var, "SHORTEN_TOKEN_LINKS", False) or
                 getattr(Var, "SHORTEN_MEDIA_LINKS", False)):
             return False
 
