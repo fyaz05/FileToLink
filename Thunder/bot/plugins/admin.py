@@ -3,14 +3,11 @@
 import asyncio
 import html
 import os
-import shutil
 import signal
 import stat
-import sys
 import time
 from functools import partial
 from io import BytesIO
-from pathlib import Path
 from typing import Any
 
 import psutil
@@ -22,12 +19,12 @@ from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from Thunder import __version__, uptime_seconds
 from Thunder.bot import StreamBot, client_bot_ids, client_keys, multi_clients, work_loads
-from Thunder.utils.bot_utils import get_user, reply, utf16_len
+from Thunder.utils.bot_utils import escape_markdown, get_user, reply, utf16_len
 from Thunder.utils.broadcast import broadcast_message
 from Thunder.utils.database import db
 from Thunder.utils.flood_wait import DEFAULT_MAX_FLOOD_WAIT_SECONDS, with_flood_retry
 from Thunder.utils.human_readable import humanbytes
-from Thunder.utils.logger import LOG_FILE, listener, logger
+from Thunder.utils.logger import LOG_FILE, logger
 from Thunder.utils.messages import (
     MSG_ADMIN_AUTH_LIST_HEADER,
     MSG_ADMIN_NO_BAN_REASON,
@@ -77,25 +74,12 @@ from Thunder.utils.messages import (
     MSG_USER_UNBANNED_NOTIFICATION,
     MSG_WORKLOAD_ITEM,
 )
+from Thunder.utils.restart import request_restart
 from Thunder.utils.time_format import get_readable_time
 from Thunder.utils.tokens import authorize, deauthorize, list_allowed
 from Thunder.vars import Var
 
 owner_filter = filters.private & filters.user(Var.OWNER_ID)
-
-_MARKDOWN_ESCAPE_TRANS = str.maketrans({
-    "\\": "\\\\",
-    "_": "\\_",
-    "*": "\\*",
-    "[": "\\[",
-    "]": "\\]",
-    "`": "\\`",
-})
-
-
-def _escape_markdown(text: str) -> str:
-    return text.translate(_MARKDOWN_ESCAPE_TRANS)
-
 
 TELEGRAM_MESSAGE_LIMIT = 4096
 
@@ -311,49 +295,6 @@ async def show_stats(client: Client, message: Message):
         await reply(message, text=MSG_STATUS_ERROR)
 
 
-def _flush_for_exec() -> None:
-    """Drain queued logs and stdio buffers before os.execv replaces this process."""
-    try:
-        if getattr(listener, "_thread", None) is not None:
-            listener.stop()
-    except Exception:
-        pass
-    for stream in (sys.stdout, sys.stderr):
-        if stream is not None:
-            try:
-                stream.flush()
-            except Exception:
-                pass
-
-
-def _exec_restart() -> None:
-    """Replace the running process via thunder.sh when available, else Python directly."""
-    # Prefer thunder.sh for updates; otherwise restart Python directly.
-    repo_dir = Path(__file__).resolve().parents[3]
-    script = repo_dir / "thunder.sh"
-    bash = shutil.which("bash")
-    extra_args = sys.argv[1:]
-    try:
-        previous_cwd: str | None = os.getcwd()
-    except OSError:
-        previous_cwd = None
-    os.chdir(repo_dir)
-    try:
-        # Flush only once exec is imminent: a failed exec must leave logging on.
-        if os.name != "nt" and bash and script.is_file():
-            _flush_for_exec()
-            os.execv(bash, ["bash", str(script), *extra_args])
-        _flush_for_exec()
-        os.execv(sys.executable, [sys.executable, "-m", "Thunder", *extra_args])
-    except Exception:
-        if previous_cwd is not None:
-            try:
-                os.chdir(previous_cwd)
-            except OSError:
-                pass
-        raise
-
-
 def _log_file_state() -> str | None:
     try:
         st = os.stat(LOG_FILE)
@@ -375,13 +316,9 @@ async def restart_bot(client: Client, message: Message):
     msg = await reply(message, text=MSG_RESTARTING)
     await db.add_restart_message(msg.id, chat.id)
 
-    try:
-        _exec_restart()
-    except Exception as e:
-        if getattr(listener, "_thread", None) is None:
-            listener.start()
+    if not request_restart():
         await db.delete_restart_message(msg.id)
-        logger.error(f"Could not restart the bot: {e}", exc_info=True)
+        logger.error("Could not restart the bot: no running service to stop")
         await reply(message, text=MSG_ERROR_GENERIC)
 
 
@@ -445,7 +382,7 @@ async def deauthorize_command(client: Client, message: Message):
 
 def _format_user_display_name(tg_user: Any) -> str:
     raw = f"@{tg_user.username}" if tg_user.username else tg_user.first_name or "Unknown"
-    return _escape_markdown(raw)
+    return escape_markdown(raw, html=False)
 
 
 @StreamBot.on_message(filters.command("listauth") & owner_filter)
@@ -472,7 +409,7 @@ async def list_authorized_command(client: Client, message: Message):
         except Exception:
             logger.error("Failed to batch-fetch authorized Telegram users", exc_info=True)
 
-    text = MSG_ADMIN_AUTH_LIST_HEADER
+    pages = [MSG_ADMIN_AUTH_LIST_HEADER]
     for i, user in enumerate(users, 1):
         tg_user = resolved_users.get(user["user_id"])
         display_name = "Unknown"
@@ -486,19 +423,23 @@ async def list_authorized_command(client: Client, message: Message):
             except Exception:
                 logger.error("Failed to fetch tg_user for user_id=%s", user["user_id"], exc_info=True)
 
-        text += MSG_AUTH_USER_INFO.format(
+        entry = MSG_AUTH_USER_INFO.format(
             i=i,
             display_name=display_name,
             user_id=user["user_id"],
             authorized_by=user["authorized_by"],
             auth_time=user["authorized_at"]
         )
+        if utf16_len(pages[-1] + entry) > TELEGRAM_MESSAGE_LIMIT:
+            pages.append("")
+        pages[-1] += entry
 
-    await reply(message,
-                text=text,
-                parse_mode=ParseMode.MARKDOWN,
-                reply_markup=InlineKeyboardMarkup(
-                    [[InlineKeyboardButton(MSG_BUTTON_CLOSE, callback_data="close_panel")]]))
+    for page in pages:
+        await reply(message,
+                    text=page,
+                    parse_mode=ParseMode.MARKDOWN,
+                    reply_markup=InlineKeyboardMarkup(
+                        [[InlineKeyboardButton(MSG_BUTTON_CLOSE, callback_data="close_panel")]]))
 
 
 @StreamBot.on_message(filters.command("ban") & owner_filter)

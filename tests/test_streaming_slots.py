@@ -2137,3 +2137,37 @@ async def test_lone_stalled_client_gets_new_connections_when_the_others_fill_up(
     assert (len(stalled.calls), stalled.resets, other.calls) == (2, 1, [])
     assert not stalled.reopened_during_reset, "wzgram keeps the dead sessions of a pool in use"
     work_loads[1] = 0
+
+
+@pytest.mark.parametrize("cause", ["missing", "wrong-tag"])
+async def test_a_dead_fallback_link_costs_one_telegram_lookup(server, monkeypatch, cause):
+    """Regression: every request for a dead link asked Telegram again."""
+    base, holder = server
+    streamer = holder["streamer"]
+    url = base
+    if cause == "missing":
+        async def missing(message_id, *_args, **_kwargs):
+            streamer.get_message_calls.append(message_id)
+            raise FileNotFound("Message 1 not found")
+
+        monkeypatch.setattr(streamer, "get_message", missing)
+    else:
+        url = base.replace(FALLBACK_TOKEN, "1-deadbeef")
+    async with aiohttp.ClientSession() as session:
+        for _ in range(5):
+            async with session.get(url) as response:
+                assert response.status == 404
+    assert len(streamer.get_message_calls) == 1
+    assert work_loads[0] == 0
+
+
+async def test_a_throttled_fallback_link_is_not_treated_as_dead(server):
+    base, holder = server
+    healthy = holder["streamer"]
+    holder["streamer"] = FakeStreamer("throttled_fetch")
+    async with aiohttp.ClientSession() as session:
+        async with session.get(base) as response:
+            assert response.status == 503
+        holder["streamer"] = healthy
+        async with session.get(base) as response:
+            assert response.status == 200

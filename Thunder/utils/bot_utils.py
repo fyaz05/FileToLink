@@ -23,6 +23,7 @@ from Thunder.utils.human_readable import humanbytes
 from Thunder.utils.logger import logger
 from Thunder.utils.messages import MSG_BUTTON_GET_HELP, MSG_DC_UNKNOWN, MSG_DC_USER_INFO, MSG_NEW_USER
 from Thunder.utils.shortener import shorten
+from Thunder.utils.ttl_cache import TTLCache
 from Thunder.vars import Var
 
 FALLBACK_HASH_LENGTH = 8
@@ -85,6 +86,21 @@ def build_fallback_tag(message_id: int, file_unique_id: str) -> str:
 
 def build_fallback_token(message_id: int, file_unique_id: str) -> str:
     return f"{message_id}-{build_fallback_tag(message_id, file_unique_id)}"
+
+
+def escape_markdown(text: str, *, code: bool = False, html: bool = True) -> str:
+    """Escape text for a wzgram Markdown message so it is shown as written.
+
+    `code` is for text inside backticks. Pass `html=False` when the message is sent with
+    ParseMode.MARKDOWN; the default mode reads HTML too.
+    """
+    if html:
+        text = text.replace("&", "&amp;").replace("<", "&lt;")
+    if code:
+        text = text.replace("\\", "\\\\").replace("`", "\\`")
+        return text.replace(">", "&gt;" if html else "\\>")
+    # wzgram keeps the backslash before a lone * _ ~ | or -, which is not markup.
+    return re.sub(r"[\\`\[\]!>]|([*_~|-])(?=\1)|(?<=([*_~|-]))\2", r"\\\g<0>", text)
 
 
 def utf16_len(text: str) -> int:
@@ -215,7 +231,7 @@ async def log_newusr(cli: Client, uid: int, fname: str | None):
             await with_flood_retry(
                 lambda: cli.send_message(
                     chat_id=Var.BIN_CHANNEL,
-                    text=MSG_NEW_USER.format(first_name=fname or "Unknown", user_id=uid),
+                    text=MSG_NEW_USER.format(first_name=escape_markdown(fname or "Unknown"), user_id=uid),
                 ),
                 max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
             )
@@ -244,7 +260,8 @@ async def gen_links(fwd_msg: Message, shortener: bool = True) -> dict[str, str]:
 
 async def gen_dc_txt(usr: User) -> str:
     dc_id_val = usr.dc_id if usr.dc_id is not None else MSG_DC_UNKNOWN
-    return MSG_DC_USER_INFO.format(user_name=usr.first_name or 'User', user_id=usr.id, dc_id=dc_id_val)
+    return MSG_DC_USER_INFO.format(
+        user_name=escape_markdown(usr.first_name or 'User'), user_id=usr.id, dc_id=dc_id_val)
 
 
 async def get_user(cli: Client, qry: Any) -> User | None:
@@ -268,10 +285,17 @@ async def get_user(cli: Client, qry: Any) -> User | None:
     return result if isinstance(result, User) else None
 
 
+# Confirmed rights only, so making the bot an admin takes effect at once.
+_admin_cache: TTLCache[tuple[int, int], bool] = TTLCache(300, 4096)
+
+
 async def is_admin(cli: Client, chat_id_val: int) -> bool:
     me = cli.me
     if me is None:
         return False
+    key = (me.id, chat_id_val)
+    if key in _admin_cache:
+        return True
     try:
         member = await with_flood_retry(
             lambda: cli.get_chat_member(chat_id_val, me.id),
@@ -281,7 +305,10 @@ async def is_admin(cli: Client, chat_id_val: int) -> bool:
         return False
     if member is None:
         return False
-    return member.status in [ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER]
+    if member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER):
+        return False
+    _admin_cache.set(key, True)
+    return True
 
 
 async def reply(msg: Message, **kwargs):

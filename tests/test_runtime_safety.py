@@ -617,46 +617,6 @@ def test_dependency_failure_does_not_start_the_bot(tmp_path):
     assert not call_log.exists(), "the bot must not start against partially changed dependencies"
 
 
-async def test_restart_bot_execs_resolved_script_and_preserves_flags(monkeypatch):
-    from Thunder.bot.plugins import admin
-
-    status_msg = SimpleNamespace(id=77)
-    calls = []
-
-    async def fake_reply(_message, **_kwargs):
-        return status_msg
-
-    async def fake_add_restart(msg_id, chat_id):
-        calls.append(("db", msg_id, chat_id))
-
-    monkeypatch.setattr(admin, "reply", fake_reply)
-    monkeypatch.setattr(admin.db, "add_restart_message", fake_add_restart)
-    monkeypatch.setattr(admin, "_flush_for_exec", lambda: calls.append(("flush",)))
-    monkeypatch.setattr(admin.os, "chdir", lambda path: calls.append(("chdir", pathlib.Path(path))))
-    monkeypatch.setattr(admin.os, "execv", lambda exe, argv: calls.append(("execv", exe, argv)))
-    monkeypatch.setattr(admin.sys, "argv", ["Thunder", "--verbose"])
-    monkeypatch.setattr(admin.shutil, "which", lambda _name: "/bin/bash")
-
-    msg = SimpleNamespace(chat=SimpleNamespace(id=999))
-    await admin.restart_bot(None, msg)
-
-    assert ("db", 77, 999) in calls
-    assert ("flush",) in calls
-    assert ("chdir", REPO) in calls
-    exec_call = next(c for c in calls if c[0] == "execv")
-    if os.name == "nt":
-        assert exec_call == ("execv", sys.executable, [sys.executable, "-m", "Thunder", "--verbose"])
-    else:
-        assert exec_call == ("execv", "/bin/bash", ["bash", str(REPO / "thunder.sh"), "--verbose"])
-
-    calls.clear()
-    monkeypatch.setattr(admin.shutil, "which", lambda _name: None)
-    await admin.restart_bot(None, msg)
-    assert next(c for c in calls if c[0] == "execv") == (
-        "execv", sys.executable, [sys.executable, "-m", "Thunder", "--verbose"]
-    )
-
-
 @pytest.mark.parametrize(
     ("args", "is_long"),
     [
@@ -820,7 +780,6 @@ entry.rate_limiter.shutdown = slow
 entry.cleanup_clients = slow
 entry.db.close = close
 entry.close_shortener = slow_shortener
-entry.drain_background_touch_tasks = lambda: asyncio.sleep(0)
 
 async def run():
     started = time.monotonic()
@@ -875,7 +834,6 @@ async def noop():
 
 entry.rate_limiter.shutdown = noop
 entry.cleanup_clients = noop
-entry.drain_background_touch_tasks = noop
 entry.db.close = noop
 
 async def run():
@@ -1177,36 +1135,6 @@ async def test_send_logs_reports_missing_empty_and_present_files(tmp_path, monke
     assert documents == [(str(nonempty), MSG_LOG_FILE_CAPTION)]
 
 
-async def test_restart_bot_skips_listener_restart_when_already_running(monkeypatch):
-    from Thunder.bot.plugins import admin
-    from Thunder.utils.messages import MSG_ERROR_GENERIC
-
-    replies = []
-    start_calls = []
-
-    async def fake_reply(_message, *, text):
-        replies.append(text)
-        return SimpleNamespace(id=1)
-
-    async def fake_add_restart(_msg_id, _chat_id):
-        return None
-
-    class RunningListener:
-        _thread = object()
-
-        def start(self):
-            start_calls.append(1)
-
-    monkeypatch.setattr(admin, "reply", fake_reply)
-    monkeypatch.setattr(admin.db, "add_restart_message", fake_add_restart)
-    monkeypatch.setattr(admin, "listener", RunningListener())
-    monkeypatch.setattr(admin, "_exec_restart", lambda: (_ for _ in ()).throw(OSError("chdir failed")))
-
-    await admin.restart_bot(None, SimpleNamespace(chat=SimpleNamespace(id=999)))
-    assert start_calls == []
-    assert replies[-1] == MSG_ERROR_GENERIC
-
-
 async def test_show_stats_batches_psutil_in_one_thread_call(monkeypatch):
     from Thunder.bot.plugins import admin
 
@@ -1237,20 +1165,6 @@ async def test_show_stats_batches_psutil_in_one_thread_call(monkeypatch):
     await admin.show_stats(None, object())
     assert thread_calls == ["_collect_system_stats"]
     assert len(replies) == 1
-
-
-def test_exec_restart_restores_cwd_when_execv_raises(monkeypatch):
-    from Thunder.bot.plugins import admin
-
-    chdirs = []
-    monkeypatch.setattr(admin, "_flush_for_exec", lambda: None)
-    monkeypatch.setattr(admin.os, "getcwd", lambda: "/original/cwd")
-    monkeypatch.setattr(admin.os, "chdir", lambda path: chdirs.append(str(path)))
-    monkeypatch.setattr(admin.os, "execv", lambda _exe, _argv: (_ for _ in ()).throw(OSError("exec failed")))
-
-    with pytest.raises(OSError, match="exec failed"):
-        admin._exec_restart()
-    assert chdirs[-1] == "/original/cwd"
 
 
 def test_thunder_skips_update_when_dyno_set(tmp_path):

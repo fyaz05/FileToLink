@@ -3,7 +3,9 @@
 import asyncio
 import json
 import re
-from collections.abc import Awaitable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
+from contextlib import asynccontextmanager
+from typing import Any
 
 import aiohttp
 
@@ -338,30 +340,68 @@ def _is_transient_config_error(exc: ConfigurationError) -> bool:
     return any(marker in text for marker in _DNS_ERROR_MARKERS)
 
 
+@asynccontextmanager
+async def _channel_probe(
+    client, channel_id: int, sample: int | Awaitable[int | None] | None
+) -> AsyncGenerator[tuple[asyncio.Task[Any], Callable[[], Awaitable[None]]]]:
+    """Look up our membership, overlapped with a history read; yields both."""
+    async def read_history() -> None:
+        message_id = sample
+        if isinstance(message_id, Awaitable):
+            try:
+                message_id = await asyncio.shield(message_id)
+            except Exception:
+                message_id = None
+        await _timed(_can_read_history(client, channel_id, message_id))
+
+    member_task = asyncio.create_task(_timed(client.get_chat_member(channel_id, "me")))
+    history_task: asyncio.Task | None = None
+    try:
+        # Yield once so synchronous failures skip the history probe.
+        await asyncio.wait({member_task}, timeout=0)
+        if not member_task.done():
+            history_task = asyncio.create_task(read_history())
+        yield member_task, lambda: read_history() if history_task is None else history_task
+    finally:
+        await _cancel_probes(history_task, member_task)
+
+
+async def _channel_rights_problem(
+    client, member, history: Callable[[], Awaitable[None]], channel_id: int,
+    *, label: str, post_disabled: str, unreadable: str,
+) -> Result | None:
+    """Check that an administrator can post and read; None when both work."""
+    # ChatMember._parse omits chat for admins/owners; resolve it before
+    # applying channel-only rights.
+    if getattr(getattr(member, "privileges", None), "can_post_messages", None) is False:
+        try:
+            if await _timed(_is_broadcast_target(client, member, channel_id)):
+                return FAIL, post_disabled
+        except Exception as e:
+            return WARN, f"⚠ {label}: posting right could not be checked ({_describe(e, 'Telegram')})."
+    try:
+        await history()
+    except MessageIdInvalid:
+        # A stale sample id is not a read problem: membership was verified above.
+        pass
+    except Exception as e:
+        if is_transient(e):
+            return WARN, f"⚠ {label}: read access could not be checked ({_describe(e, 'Telegram')})."
+        if isinstance(e, (TypeError, AttributeError)):
+            # Our call was wrong, not the operator's setup.
+            logger.error(f"Preflight read check misused the client: {e}", exc_info=True)
+            return WARN, f"⚠ {label}: read access could not be checked (the check itself failed; see the log)."
+        return FAIL, unreadable
+    return None
+
+
 async def check_storage_channel(
     client,
     channel_id: int,
     sample_message_id: int | Awaitable[int | None] | None = None,
 ) -> list[Result]:
-    """Membership, posting right and read access (history overlapped with membership)."""
-    results: list[Result] = []
-    sample = sample_message_id
-
-    async def read_history():
-        resolved_sample = sample
-        if isinstance(resolved_sample, Awaitable):
-            try:
-                resolved_sample = await asyncio.shield(resolved_sample)
-            except Exception:
-                resolved_sample = None
-        await _timed(_can_read_history(client, channel_id, resolved_sample))
-
-    member_task = asyncio.create_task(_timed(client.get_chat_member(channel_id, "me")))
-    history_task: asyncio.Task | None = None
-    try:
-        await asyncio.wait({member_task}, timeout=0)
-        if not member_task.done():
-            history_task = asyncio.create_task(read_history())
+    """Membership, posting right and read access."""
+    async with _channel_probe(client, channel_id, sample_message_id) as (member_task, history):
         try:
             member = await member_task
         except UserNotParticipant:
@@ -383,44 +423,21 @@ async def check_storage_channel(
         if status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER):
             return [(FAIL, MSG_PREFLIGHT_CHANNEL_CANNOT_POST.format(channel_id=channel_id))]
 
-        privileges = getattr(member, "privileges", None)
-        # ChatMember._parse omits chat for admins/owners; resolve it before
-        # applying channel-only rights.
-        if getattr(privileges, "can_post_messages", None) is False:
-            try:
-                if await _timed(_is_broadcast_target(client, member, channel_id)):
-                    return [(FAIL, MSG_PREFLIGHT_CHANNEL_POST_DISABLED.format(channel_id=channel_id))]
-            except Exception as e:
-                return [(WARN, f"⚠ BIN_CHANNEL {channel_id}: posting right could not be checked "
-                               f"({_describe(e, 'Telegram')}).")]
+        problem = await _channel_rights_problem(
+            client, member, history, channel_id,
+            label=f"BIN_CHANNEL {channel_id}",
+            post_disabled=MSG_PREFLIGHT_CHANNEL_POST_DISABLED.format(channel_id=channel_id),
+            unreadable=MSG_PREFLIGHT_CHANNEL_UNREADABLE.format(channel_id=channel_id),
+        )
+        if problem is not None:
+            return [problem]
 
-        try:
-            if history_task is None:
-                await read_history()
-            else:
-                await history_task
-        except MessageIdInvalid:
-            # A stale sample id is not a read problem: membership was verified above.
-            pass
-        except Exception as e:
-            if is_transient(e):
-                return [(WARN, f"⚠ BIN_CHANNEL {channel_id}: read access could not be checked "
-                               f"({_describe(e, 'Telegram')}).")]
-            if isinstance(e, (TypeError, AttributeError)):
-                # Our call was wrong, not the operator's setup.
-                logger.error(f"Preflight read check misused the client: {e}", exc_info=True)
-                return [(WARN, f"⚠ BIN_CHANNEL {channel_id}: read access could not be checked "
-                               "(the check itself failed; see the log).")]
-            return [(FAIL, MSG_PREFLIGHT_CHANNEL_UNREADABLE.format(channel_id=channel_id))]
-
-        can_delete = getattr(privileges, "can_delete_messages", None)
-        if can_delete is False:
+        results: list[Result] = []
+        if getattr(getattr(member, "privileges", None), "can_delete_messages", None) is False:
             results.append((WARN, MSG_PREFLIGHT_CHANNEL_DELETE_DISABLED.format(channel_id=channel_id)))
         role = "owner" if status == ChatMemberStatus.OWNER else "administrator"
         results.append((OK, f"BIN_CHANNEL {channel_id}: {role}, can post, can read"))
         return results
-    finally:
-        await _cancel_probes(history_task, member_task)
 
 
 async def check_owner(client, owner_id: int) -> list[Result]:
@@ -564,10 +581,6 @@ def _is_broadcast_chat(chat) -> bool:
     return getattr(chat_type, "name", "") in ("CHANNEL", "MONOFORUM", "COMMUNITY")
 
 
-def _is_broadcast_channel(member) -> bool:
-    return _is_broadcast_chat(getattr(member, "chat", None))
-
-
 async def _is_broadcast_target(client, member, channel_id: int) -> bool:
     """Resolve the chat type when ChatMember does not include its chat."""
     chat = getattr(member, "chat", None)
@@ -638,21 +651,7 @@ async def check_secondary_client(client, key: str, channel_id: int,
 
     name = f"@{me.username}" if getattr(me, "username", None) else f"id {me.id}"
 
-    async def fetch_member():
-        return await _timed(client.get_chat_member(channel_id, "me"))
-
-    async def read_history():
-        await _timed(_can_read_history(client, channel_id, sample_message_id))
-
-    member_task = asyncio.create_task(fetch_member())
-    history_task: asyncio.Task | None = None
-    try:
-        # Yield once so synchronous failures skip the history probe; I/O
-        # failures may have started it and are cancelled in finally.
-        await asyncio.wait({member_task}, timeout=0)
-        if not member_task.done():
-            history_task = asyncio.create_task(read_history())
-
+    async with _channel_probe(client, channel_id, sample_message_id) as (member_task, history):
         try:
             member = await member_task
         except UserNotParticipant:
@@ -665,39 +664,15 @@ async def check_secondary_client(client, key: str, channel_id: int,
             return [(FAIL, MSG_PREFLIGHT_SECONDARY_CHANNEL_DENIED.format(
                 key=key, name=name, channel_id=channel_id))]
 
-        privileges = getattr(member, "privileges", None)
         if getattr(member, "status", None) not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER):
             return [(FAIL, MSG_PREFLIGHT_SECONDARY_NOT_ADMIN.format(key=key, name=name))]
-        if getattr(privileges, "can_post_messages", None) is False:
-            try:
-                if await _timed(_is_broadcast_target(client, member, channel_id)):
-                    return [(FAIL, MSG_PREFLIGHT_SECONDARY_POST_DISABLED.format(key=key, name=name))]
-            except Exception as e:
-                return [(WARN, f"⚠ {key} {name}: posting right could not be checked "
-                               f"({_describe(e, 'Telegram')}).")]
-
-        try:
-            if history_task is None:
-                await _timed(_can_read_history(client, channel_id, sample_message_id))
-            else:
-                await history_task
-        except MessageIdInvalid:
-            # A stale sample id is not a read problem: membership was verified above.
-            pass
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            if isinstance(e, (TypeError, AttributeError)):
-                logger.error(f"Preflight read check misused the client: {e}", exc_info=True)
-                return [(WARN, f"⚠ {key} {name}: history could not be checked "
-                               "(the check itself failed; see the log).")]
-            if not is_transient(e):
-                return [(FAIL, MSG_PREFLIGHT_SECONDARY_UNREADABLE.format(key=key, name=name))]
-            return [(WARN, f"⚠ {key} {name}: history read could not be checked "
-                           f"({_describe(e, 'Telegram')}).")]
-        return [(OK, f"{key} {name}: administrator, can post, can read")]
-    finally:
-        await _cancel_probes(history_task, member_task)
+        problem = await _channel_rights_problem(
+            client, member, history, channel_id,
+            label=f"{key} {name}",
+            post_disabled=MSG_PREFLIGHT_SECONDARY_POST_DISABLED.format(key=key, name=name),
+            unreadable=MSG_PREFLIGHT_SECONDARY_UNREADABLE.format(key=key, name=name),
+        )
+        return [problem or (OK, f"{key} {name}: administrator, can post, can read")]
 
 
 # -- database -------------------------------------------------------------------

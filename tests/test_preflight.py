@@ -422,12 +422,12 @@ def test_broadcast_types_are_matched_by_name_not_enum_member(type_name):
     """Forum type names differ across builds."""
     admin = chat_member(
         ChatMemberStatus.ADMINISTRATOR, type_name=type_name, can_post=False)
-    assert preflight._is_broadcast_channel(admin) is True
+    assert preflight._is_broadcast_chat(admin.chat) is True
 
 
 def test_a_supergroup_is_not_a_broadcast_channel():
     admin = chat_member(ChatMemberStatus.ADMINISTRATOR, type_name="SUPERGROUP")
-    assert preflight._is_broadcast_channel(admin) is False
+    assert preflight._is_broadcast_chat(admin.chat) is False
 
 
 async def test_missing_owner_id_warns_with_where_to_get_it():
@@ -684,7 +684,6 @@ async def test_secondary_member_failure_makes_no_history_call(monkeypatch, error
     results = await preflight.check_secondary_client(client, "MULTI_TOKEN1", CHANNEL)
     assert len(results) == 1
     assert results[0][0] == status
-    assert any("fetch_member" in name for name in created)
     assert not any("read_history" in name for name in created)
 
 
@@ -712,7 +711,7 @@ async def test_secondary_member_failure_cancels_blocked_history():
     ("error", "status", "fragment"),
     [
         (ChatAdminRequired(), preflight.FAIL, "cannot read BIN_CHANNEL"),
-        (OSError("timeout"), preflight.WARN, "history read could not be checked"),
+        (OSError("timeout"), preflight.WARN, "read access could not be checked"),
         (TypeError("bad call"), preflight.WARN, "check itself failed"),
     ],
     ids=["definite", "transient", "misuse"],

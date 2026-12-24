@@ -21,6 +21,12 @@ class TTLCache[K, V]:
         self.max_items = max_items
         self._items: OrderedDict[K, tuple[float, V]] = OrderedDict()
 
+    def __contains__(self, key: K) -> bool:
+        return self.get(key, MISSING) is not MISSING
+
+    def __len__(self) -> int:
+        return len(self._items)
+
     def get[D](self, key: K, default: D) -> V | D:
         entry = self._items.get(key)
         if entry is None:

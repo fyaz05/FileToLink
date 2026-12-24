@@ -40,6 +40,9 @@ Plugins: `admin.py`, `common.py`, `stream.py`, `callbacks.py`.
 ## Gotchas
 
 - Create `LOOP` before importing `Thunder.bot`; wzgram binds clients at creation.
+- Load plugins before `StreamBot.start()`; updates received without handlers are dropped.
+- `/restart` requests a normal shutdown (`utils/restart.py`); `__main__` replaces the process afterwards.
+- Keep `SLEEP_THRESHOLD` well below `DEFAULT_MAX_FLOOD_WAIT_SECONDS`; wzgram sleeps out shorter waits before `with_flood_retry()` can refuse them.
 - Clean up sessions (`close_client_storage`) on failed/cancelled starts; `load_session()`/`connect()` can leave `SQLiteStorage`'s thread open.
 - `db` is a `Database` wrapper, not the raw Mongo client.
 - `is_admin()` (bot admin/owner in a chat) and `owner_only()` (callback owner) are async helpers, not filters; use `filters.user(Var.OWNER_ID)` on owner handlers.

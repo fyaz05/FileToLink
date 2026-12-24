@@ -14,7 +14,7 @@ from shutil import copytree, ignore_patterns, rmtree, which
 from sqlite3 import connect as sqlite_connect
 from stat import S_ISLNK, S_IWRITE
 from subprocess import DEVNULL, TimeoutExpired, run as srun
-from sys import executable, exit
+from sys import executable, exit, version as sys_version
 from tempfile import TemporaryDirectory, mkstemp
 from urllib.parse import unquote_plus, urlsplit, urlunsplit
 
@@ -24,10 +24,13 @@ from Thunder.utils.logger import logger
 # Rollback state lives beside the tree, so replacing the tree cannot overwrite it.
 _BOOTSTRAP = "bootstrap"
 _CHECKOUT_APPEARED = "checkout_appeared"
+_UP_TO_DATE = "up_to_date"
 _BACKUP = path.join("..", "thunder_rollback")
 _REBOOTSTRAP = path.join("..", ".thunder-rebootstrap")
 _BOOTSTRAP_MARKER = path.join("..", ".thunder-bootstrap")
 _LOCK = path.join("..", ".thunder-update.lock")
+# The commit whose dependencies were installed and checked; inside .git, so it is dropped with it.
+_VERIFIED = path.join(".git", "thunder-verified")
 _CONFIG_BACKUP = path.join("..", ".config.env.thunder.tmp")
 _GIT_NETWORK_TIMEOUT = 30
 _INSTALL_TIMEOUT = 300
@@ -252,9 +255,9 @@ def _on_rmtree_error(func, target, exc):
 def _preflight(repo: str, branch: str) -> bool | str | None:
     """Decide whether this deployment can self-update at all.
 
-    Returns True to proceed, None when the deployment structurally cannot update
-    (container image or dyno), _BOOTSTRAP when a checkout must be created, and
-    False when something is wrong.
+    Returns True to proceed, _UP_TO_DATE when there is nothing to do, None when the
+    deployment structurally cannot update (container image or dyno), _BOOTSTRAP when a
+    checkout must be created, and False when something is wrong.
     """
     enabled, _ = parse_bool_env(environ.get("SELF_UPDATE_ENABLED"), True)
     if enabled is not True:
@@ -352,7 +355,37 @@ def _preflight(repo: str, branch: str) -> bool | str | None:
             f"UPSTREAM_BRANCH; nothing has been changed.")
         return False
 
+    current = (head.stdout or b"").strip()
+    upstream = (check.stdout or b"").split(maxsplit=1)[:1]
+    if current and upstream == [current] and _read_verified() == _verified_state(current):
+        return _UP_TO_DATE
     return True
+
+
+def _verified_state(commit: bytes) -> bytes:
+    """The commit and the interpreter it was checked with."""
+    return b"\n".join((commit, os.fsencode(executable), sys_version.encode()))
+
+
+def _read_verified() -> bytes | None:
+    try:
+        with open(_VERIFIED, "rb") as handle:
+            return handle.read()
+    except OSError:
+        return None
+
+
+def _record_verified() -> None:
+    """Let the next start skip the update when upstream has not moved."""
+    try:
+        head = _git("rev-parse", "HEAD")
+        if head.returncode != 0:
+            return
+        fd = _open_nofollow(_VERIFIED, os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(_verified_state((head.stdout or b"").strip()))
+    except OSError as e:
+        logger.debug(f"Could not record the verified commit: {e}")
 
 
 def _prune(target: str) -> None:
@@ -894,6 +927,9 @@ def _run_update(repo: str, branch: str) -> bool | str | None:
             return False
         bootstrapped = True
         preflight = True
+    if preflight == _UP_TO_DATE:
+        logger.info("Already up to date.")
+        return True
     if preflight is not True:
         # False: preconditions failed. None: self-update does not apply here.
         return preflight
@@ -980,6 +1016,7 @@ def _run_update(repo: str, branch: str) -> bool | str | None:
                 "Update succeeded, but the bootstrap marker could not be removed; "
                 f"delete {_BOOTSTRAP_MARKER} manually if needed."
             )
+        _record_verified()
         logger.info("Successfully updated with Latest Updates!")
 
         # Advisory: never turns a good update into a failed one.

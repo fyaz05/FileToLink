@@ -23,7 +23,7 @@ from pyrogram.file_id import FileId
 from pyrogram.types import Message
 
 from Thunder.server.exceptions import FileNotFound, StreamRetryable, StreamThrottled
-from Thunder.utils import custom_dl, flood_wait
+from Thunder.utils import custom_dl, flood_wait, ttl_cache
 from Thunder.utils.custom_dl import ByteStreamer
 from Thunder.utils.flood_wait import FloodBudget
 
@@ -567,7 +567,7 @@ async def test_cached_message_expires_after_the_ttl(monkeypatch, sleeps):
             return self.now
 
     clock = Clock()
-    monkeypatch.setattr(custom_dl, "time", clock)
+    monkeypatch.setattr(ttl_cache, "time", clock)
     client = FloodingClient(4, fetch_doc_ids=[100, 200])
     streamer = streamer_for(client)
 
@@ -592,7 +592,7 @@ async def test_message_cache_evicts_the_least_recently_used_entry(monkeypatch, s
     await streamer.get_message(1)
     await streamer.get_message(3)
 
-    assert set(streamer._message_cache) == {1, 3}
+    assert [i in streamer._message_cache for i in (1, 2, 3)] == [True, False, True]
 
 
 async def test_stream_refresh_evicts_the_cached_message_before_fetching(sleeps):
@@ -683,7 +683,8 @@ async def test_pending_fetch_does_not_overwrite_a_newer_cache_entry(sleeps):
 
     assert FileId.decode(stale.document.file_id).file_reference == b"ref-1"
     assert FileId.decode(fresh.document.file_id).file_reference == b"ref-2"
-    cached = streamer._message_cache[42][1]
+    cached = streamer._message_cache.get(42, None)
+    assert cached is not None
     assert FileId.decode(cached.document.file_id).file_reference == b"ref-2"
 
 

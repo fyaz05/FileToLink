@@ -67,7 +67,7 @@ class Var:
     if len(DATABASE_NAME.encode("utf-8")) >= 64:
         PROBLEMS.append("NAME must produce a database name shorter than 64 UTF-8 bytes")
 
-    SLEEP_THRESHOLD: int = int_env("SLEEP_THRESHOLD", 600, minimum=0, maximum=_MAX_TIMEOUT_SECONDS)
+    SLEEP_THRESHOLD: int = int_env("SLEEP_THRESHOLD", 30, minimum=0, maximum=_MAX_TIMEOUT_SECONDS)
     WORKERS: int = int_env("WORKERS", 8, minimum=1)
     # Bounds peer resolution, message fetch and the first media chunk.
     OPERATION_SETUP_DEADLINE: int = int_env(

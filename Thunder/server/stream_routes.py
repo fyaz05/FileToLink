@@ -10,7 +10,8 @@ import re
 import secrets
 import time
 from collections import OrderedDict, deque
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Literal, NamedTuple, NoReturn
 from urllib.parse import quote
@@ -44,6 +45,7 @@ from Thunder.utils.flood_wait import (
 from Thunder.utils.logger import logger
 from Thunder.utils.render_template import render_fallback_page, render_media_page
 from Thunder.utils.time_format import get_readable_time
+from Thunder.utils.ttl_cache import TTLCache
 from Thunder.vars import Var
 
 routes = web.RouteTableDef()
@@ -107,6 +109,10 @@ _client_failures: dict[int, tuple[int, float]] = {}
 _late_replies: dict[int, float] = {}
 # (loop time, bytes) recently sent to viewers
 _delivered: deque[tuple[float, int]] = deque()
+
+# Fallback links whose file is gone or whose tag is wrong. Remembering them briefly keeps repeated
+# requests from costing a Telegram lookup each.
+_dead_tokens: TTLCache[str, bool] = TTLCache(30, 4096)
 
 HEADERS_SENT_KEY = web.RequestKey("thunder_media_headers_sent", bool)
 
@@ -210,6 +216,42 @@ async def _load_canonical_record(secure_hash: str) -> dict:
     if not record:
         raise FileNotFound("Canonical file not found")
     return record
+
+
+@contextmanager
+def _lookup_errors(label: str) -> Generator[None]:
+    """Map failures before a response starts to 404, 503 or 500."""
+    try:
+        yield
+    except (InvalidHash, FileNotFound, MessageIdInvalid) as e:
+        logger.debug(f"{label} client error: {type(e).__name__} - {e}")
+        raise web.HTTPNotFound(text="Resource not found", headers=CORS_HEADERS) from e
+    except Flood as e:
+        wait = flood_wait_seconds(e)
+        logger.warning(f"{label} throttled by Telegram; retry after {wait}s")
+        raise _unavailable("Telegram is throttling this request. Please retry shortly.", wait) from e
+    except TimeoutError as e:
+        logger.warning(f"{label} timed out waiting for Telegram")
+        raise _unavailable("Telegram did not answer in time. Please retry shortly.") from e
+    except web.HTTPException:
+        raise
+    except Exception as e:
+        error_id = secrets.token_hex(6)
+        logger.error(f"{label} error {error_id}: {e}", exc_info=True)
+        raise web.HTTPInternalServerError(
+            text=f"Server error occurred: {error_id}", headers=CORS_HEADERS) from e
+
+
+@contextmanager
+def _remember_dead_token(token: str) -> Generator[None]:
+    """Refuse a fallback token that just failed; remember this one if it fails now."""
+    if _dead_tokens.get(token, False):
+        raise InvalidHash("Fallback token failed recently")
+    try:
+        yield
+    except (InvalidHash, FileNotFound, MessageIdInvalid):
+        _dead_tokens.set(token, True)
+        raise
 
 
 def _failure_state(cid: int) -> tuple[int, float]:
@@ -1193,29 +1235,12 @@ async def _render_canonical_preview(secure_hash: str) -> web.Response:
 
 @routes.get(r"/w/{token}/{name:.+}", allow_head=True)
 async def media_preview_page(request: web.Request):
-    try:
+    with _lookup_errors("Preview"):
         parsed = parse_media_token(request.match_info["token"])
         if isinstance(parsed, CanonicalToken):
             return await _render_canonical_preview(parsed.value)
-        return _render_preview_html(await render_fallback_page(parsed.message_id, parsed.tag))
-    except (InvalidHash, FileNotFound, MessageIdInvalid) as e:
-        logger.debug(f"Preview client error: {type(e).__name__} - {e}")
-        raise web.HTTPNotFound(text="Resource not found", headers=CORS_HEADERS) from e
-    except Flood as e:
-        logger.warning(f"Preview throttled by Telegram; retry after {flood_wait_seconds(e)}s")
-        raise _unavailable(
-            "Telegram is throttling this request. Please retry shortly.",
-            flood_wait_seconds(e)) from e
-    except TimeoutError as e:
-        logger.warning("Preview timed out waiting for Telegram")
-        raise _unavailable("Telegram did not answer in time. Please retry shortly.") from e
-    except web.HTTPException:
-        raise
-    except Exception as e:
-        error_id = secrets.token_hex(6)
-        logger.error(f"Preview error {error_id}: {e}", exc_info=True)
-        raise web.HTTPInternalServerError(
-            text=f"Server error occurred: {error_id}", headers=CORS_HEADERS) from e
+        with _remember_dead_token(parsed.value):
+            return _render_preview_html(await render_fallback_page(parsed.message_id, parsed.tag))
 
 
 async def _deliver_canonical_media(
@@ -1224,21 +1249,11 @@ async def _deliver_canonical_media(
     *,
     forced_disposition: Literal["inline", "attachment"] | None = None,
 ) -> web.StreamResponse:
-    try:
+    with _lookup_errors("Canonical"):
+        # HEAD and conditional requests too: they must answer as the plain GET would.
         _raise_if_overloaded()
         file_record = await _load_canonical_record(secure_hash)
         unique_id, media_ref = _validate_canonical_record(file_record)
-    except (InvalidHash, FileNotFound) as e:
-        logger.debug(f"Canonical client error: {type(e).__name__} - {e}", exc_info=True)
-        raise web.HTTPNotFound(text="Resource not found", headers=CORS_HEADERS) from e
-    except web.HTTPException:
-        raise
-    except Exception as e:
-        error_id = secrets.token_hex(6)
-        logger.error(f"Canonical server error {error_id}: {e}", exc_info=True)
-        raise web.HTTPInternalServerError(
-            text=f"An unexpected server error occurred: {error_id}",
-            headers=CORS_HEADERS) from e
 
     async def serve(lease: _ClientLease, deadline: Deadline) -> web.StreamResponse:
         return await _serve_media_response(
@@ -1261,7 +1276,7 @@ async def _deliver_fallback_media(
     *,
     forced_disposition: Literal["inline", "attachment"],
 ) -> web.StreamResponse:
-    async def serve(lease: _ClientLease, deadline: Deadline) -> web.StreamResponse:
+    async def find_target(lease: _ClientLease, deadline: Deadline) -> tuple[Message, FloodBudget]:
         while True:
             budget = FloodBudget()
             # resolve_peer() has no flood threshold of its own; the deadline is the
@@ -1270,13 +1285,12 @@ async def _deliver_fallback_media(
                 raise TimeoutError("the setup deadline expired before the metadata fetch")
             old_client = lease.client_id
             try:
-                target = await lease.fetch(lease.streamer.get_message(
+                return await lease.fetch(lease.streamer.get_message(
                     message_id,
                     budget,
                     max_flood_wait=float(Var.STREAM_IDLE_TIMEOUT),
                     deadline=deadline,
-                ), deadline)
-                break
+                ), deadline), budget
             except _SWITCH_ERRORS as e:
                 if not lease.recover(deadline):
                     raise
@@ -1284,11 +1298,14 @@ async def _deliver_fallback_media(
                 logger.warning(
                     f"Client {old_client} {failure} looking up message {message_id}; "
                     f"trying client {lease.client_id}")
-        file_info = lease.streamer.get_file_info_sync(target)
-        unique_id = _resolve_unique_id(file_info)
 
-        if not hmac.compare_digest(build_fallback_tag(message_id, unique_id), tag):
-            raise InvalidHash("Fallback token does not match file's unique ID.")
+    async def serve(lease: _ClientLease, deadline: Deadline) -> web.StreamResponse:
+        with _remember_dead_token(f"{message_id}-{tag}"):
+            target, budget = await find_target(lease, deadline)
+            file_info = lease.streamer.get_file_info_sync(target)
+            unique_id = _resolve_unique_id(file_info)
+            if not hmac.compare_digest(build_fallback_tag(message_id, unique_id), tag):
+                raise InvalidHash("Fallback token does not match file's unique ID.")
         return await _serve_media_response(
             request,
             file_info=file_info,
@@ -1308,11 +1325,8 @@ async def _deliver_token_media(
     *,
     forced_disposition: Literal["inline", "attachment"],
 ) -> web.StreamResponse:
-    try:
+    with _lookup_errors("Media"):
         parsed = parse_media_token(request.match_info["token"])
-    except InvalidHash as e:
-        logger.debug(f"Client error: {type(e).__name__} - {e}", exc_info=True)
-        raise web.HTTPNotFound(text="Resource not found", headers=CORS_HEADERS) from e
     if isinstance(parsed, CanonicalToken):
         return await _deliver_canonical_media(
             request, parsed.value, forced_disposition=forced_disposition
@@ -1335,19 +1349,8 @@ async def media_stream(request: web.Request):
 # Compatibility routes for previously generated canonical links.
 @routes.get(r"/watch/f/{secure_hash}/{name:.+}", allow_head=True)
 async def canonical_media_preview(request: web.Request):
-    try:
-        secure_hash = validate_public_hash(request.match_info["secure_hash"])
-        return await _render_canonical_preview(secure_hash)
-    except (InvalidHash, FileNotFound) as e:
-        logger.debug(f"Canonical preview error: {type(e).__name__} - {e}", exc_info=True)
-        raise web.HTTPNotFound(text="Resource not found", headers=CORS_HEADERS) from e
-    except web.HTTPException:
-        raise
-    except Exception as e:
-        error_id = secrets.token_hex(6)
-        logger.error(f"Canonical preview error {error_id}: {e}", exc_info=True)
-        raise web.HTTPInternalServerError(
-            text=f"Server error occurred: {error_id}", headers=CORS_HEADERS) from e
+    with _lookup_errors("Canonical preview"):
+        return await _render_canonical_preview(validate_public_hash(request.match_info["secure_hash"]))
 
 
 async def _deliver_media(
@@ -1427,9 +1430,6 @@ async def _deliver_media(
 
 @routes.get(r"/f/{secure_hash}/{name:.+}", allow_head=True)
 async def canonical_media_delivery(request: web.Request):
-    try:
+    with _lookup_errors("Canonical"):
         secure_hash = validate_public_hash(request.match_info["secure_hash"])
-    except InvalidHash as e:
-        logger.debug(f"Canonical client error: {type(e).__name__} - {e}", exc_info=True)
-        raise web.HTTPNotFound(text="Resource not found", headers=CORS_HEADERS) from e
     return await _deliver_canonical_media(request, secure_hash)

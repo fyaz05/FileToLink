@@ -629,3 +629,49 @@ def test_preflight_keeps_healthy_checkout_with_stale_bootstrap_marker(tmp_path, 
     assert dropped == []
     assert (app / ".git").is_dir()
 
+
+def test_an_unchanged_upstream_skips_the_work_only_after_a_verified_update(tmp_path, monkeypatch):
+    """Regression: every restart took a backup, ran pip and re-checked the app for nothing."""
+    def git(*args, cwd):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                       cwd=cwd, env=GIT_ENV, check=True, capture_output=True)
+
+    upstream, app = tmp_path / "upstream", tmp_path / "work" / "app"
+    upstream.mkdir()
+    app.parent.mkdir()
+    git("init", "-q", "-b", "main", cwd=upstream)
+    (upstream / "a.txt").write_text("1", encoding="utf-8")
+    git("add", ".", cwd=upstream)
+    git("commit", "-qm", "1", cwd=upstream)
+    git("clone", "-q", str(upstream), str(app), cwd=tmp_path)
+    monkeypatch.chdir(app)
+    module = load_update()
+    installs, valid = [], [False]
+
+    def install():
+        installs.append(1)
+        return True, False
+
+    monkeypatch.setattr(module, "_install_requirements", install)
+    monkeypatch.setattr(module, "_validate", lambda: valid[0])
+    monkeypatch.setattr(module, "_stale_sessions", list)
+
+    def update():
+        return module._run_update(str(upstream), "main")
+
+    assert update() is False
+    valid[0] = True
+    assert update() is True, "a failed check must not be remembered as verified"
+    assert len(installs) == 2
+    assert update() is True
+    assert len(installs) == 2, "nothing changed since the verified update"
+
+    (upstream / "a.txt").write_text("2", encoding="utf-8")
+    git("commit", "-qam", "2", cwd=upstream)
+    assert update() is True
+    assert len(installs) == 3
+    assert (app / "a.txt").read_text(encoding="utf-8") == "2"
+
+    monkeypatch.setattr(module, "sys_version", "another interpreter")
+    assert update() is True
+    assert len(installs) == 4, "a new interpreter needs its own check"

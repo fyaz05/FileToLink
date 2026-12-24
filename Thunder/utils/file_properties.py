@@ -224,10 +224,6 @@ def mime_from_media(media: Any) -> str:
     return optional_mime_from_media(media) or "application/octet-stream"
 
 
-def get_mime_type(message: Message) -> str:
-    return mime_from_media(get_media(message))
-
-
 def parse_fid(message: Message) -> FileId | None:
     media = get_media(message)
     if media and hasattr(media, 'file_id'):

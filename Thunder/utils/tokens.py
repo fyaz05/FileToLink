@@ -154,14 +154,3 @@ async def list_allowed() -> list[dict[str, Any]]:
     except Exception as e:
         logger.error(f"Error in list_allowed: {e}", exc_info=True)
         return []
-
-async def cleanup_expired_tokens() -> int:
-    try:
-        current_time = _utcnow()
-        logger.debug("Cleaning up expired tokens")
-        result = await db.token_col.delete_many({"expires_at": {"$lte": current_time}})
-        logger.debug(f"Cleaned up {result.deleted_count} expired tokens")
-        return result.deleted_count
-    except Exception as e:
-        logger.error(f"Error in cleanup_expired_tokens: {e}", exc_info=True)
-        return 0

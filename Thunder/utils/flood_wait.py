@@ -11,8 +11,8 @@ from Thunder.utils.logger import logger
 FLOOD_WAIT_ERRORS = (FloodWait, FloodPremiumWait)
 UNKNOWN_WAIT = 60
 MAX_FLOOD_WAIT_SECONDS = 86_400 * 365
-# Default budget for call sites that opt into a flood-wait cap. Not global:
-# with_flood_retry defaults to None unless a caller passes max_wait/deadline.
+# Longest wait with_flood_retry sleeps out by default. SLEEP_THRESHOLD must stay below it:
+# wzgram sleeps out shorter waits itself, before this limit is checked.
 DEFAULT_MAX_FLOOD_WAIT_SECONDS = 300.0
 
 
@@ -101,14 +101,14 @@ async def with_flood_retry[T](
     call: Callable[[], Awaitable[T]],
     *,
     attempts: int = 2,
-    max_wait: float | None = None,
+    max_wait: float | None = DEFAULT_MAX_FLOOD_WAIT_SECONDS,
     deadline: Deadline | None = None,
 ) -> T:
     """Run `call`, sleeping out a FloodWait before retrying.
 
     `attempts` counts total tries. A wait longer than `max_wait` or than the
     time left on `deadline` is re-raised unchanged so the caller keeps the wait
-    value for Retry-After.
+    value for Retry-After. `max_wait=None` removes the first limit.
     """
     if attempts < 1:
         raise ValueError("attempts must be at least 1")

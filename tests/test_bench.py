@@ -108,7 +108,6 @@ async def test_cleanup_logs_failures_and_continues(monkeypatch, capsys):
         StreamBot=SimpleNamespace(is_initialized=False, is_connected=False),
         cleanup_clients=lambda: record("clients"),
         close_client_storage=lambda _bot: record("storage"),
-        drain_background_touch_tasks=lambda: record("touches"),
         db=SimpleNamespace(close=failing),
         close_shortener=lambda: record("shortener"),
         ReadAhead=SimpleNamespace(acquire=None, release=None),
@@ -127,7 +126,7 @@ async def test_cleanup_logs_failures_and_continues(monkeypatch, capsys):
     monkeypatch.setattr(capacity, "_ACTIVE", active)
     await capacity._cleanup_benchmark(rt, None, active)
     captured = capsys.readouterr()
-    assert calls == ["clients", "storage", "touches", "database", "shortener"]
+    assert calls == ["clients", "storage", "database", "shortener"]
     assert "cleanup database failed: RuntimeError" in captured.err
     assert secret_uri not in captured.err
     assert "*** boom" in captured.err
@@ -533,7 +532,6 @@ async def test_cleanup_benchmark_closes_secondary_storage_after_cleanup_timeout(
         cleanup_registry={1: secondary},
         cleanup_clients=failing_cleanup_clients,
         close_client_storage=close_storage,
-        drain_background_touch_tasks=noop,
         db=SimpleNamespace(close=noop),
         close_shortener=noop,
     )

@@ -9,6 +9,7 @@ from pyrogram.enums import ChatMemberStatus
 from pyrogram.errors import UserNotParticipant
 from pyrogram.types import Chat, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
+from Thunder.utils.bot_utils import escape_markdown
 from Thunder.utils.flood_wait import DEFAULT_MAX_FLOOD_WAIT_SECONDS, FLOOD_WAIT_ERRORS, with_flood_retry
 from Thunder.utils.logger import logger
 from Thunder.utils.messages import MSG_COMMUNITY_CHANNEL
@@ -50,7 +51,7 @@ async def _reply_join_prompt(client: Client, message: Message) -> None:
         if link and title:
             await with_flood_retry(
                 lambda: message.reply_text(
-                    MSG_COMMUNITY_CHANNEL.format(channel_title=title),
+                    MSG_COMMUNITY_CHANNEL.format(channel_title=escape_markdown(title)),
                     reply_markup=InlineKeyboardMarkup([[
                         InlineKeyboardButton("Join", url=link)
                     ]]),

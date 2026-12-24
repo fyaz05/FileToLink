@@ -276,7 +276,8 @@ async def _start_one_client(
             )
             # Keep unverified starts out of routing and /doctor until checks pass.
             cleanup_registry[client_id] = client
-            await with_flood_retry(lambda: client.start())
+            # Runs in the background, so a long login wait delays only this client.
+            await with_flood_retry(lambda: client.start(), max_wait=None)
         finally:
             if semaphore is not None:
                 semaphore.release()

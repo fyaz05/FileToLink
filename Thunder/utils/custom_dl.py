@@ -8,7 +8,6 @@ import asyncio
 import logging
 import math
 import re
-import time
 from collections import OrderedDict
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
@@ -48,6 +47,7 @@ from Thunder.utils.flood_wait import (
     sleep_flood_wait,
 )
 from Thunder.utils.logger import logger
+from Thunder.utils.ttl_cache import TTLCache
 from Thunder.vars import Var
 
 # Must match the 1 MiB chunk stream_media() reads; stream_routes slices with it.
@@ -173,7 +173,8 @@ class ByteStreamer:
     def __init__(self, client: Client) -> None:
         self.client = client
         self.chat_id = int(Var.BIN_CHANNEL)
-        self._message_cache: OrderedDict[int, tuple[float, Message]] = OrderedDict()
+        self._message_cache: TTLCache[int, Message] = TTLCache(
+            MESSAGE_CACHE_TTL_SECONDS, MESSAGE_CACHE_MAX_ITEMS)
         self._cache_generations: OrderedDict[int, int] = OrderedDict()
         self._eviction_seq = 0
         self._evicted_floor = 0
@@ -183,27 +184,11 @@ class ByteStreamer:
     def _message_generation(self, message_id: int) -> int:
         return self._cache_generations.get(message_id, self._evicted_floor)
 
-    def _cached_message(self, message_id: int) -> Message | None:
-        cached = self._message_cache.get(message_id)
-        if cached is None:
-            return None
-        expires_at, message = cached
-        if time.monotonic() >= expires_at:
-            self._message_cache.pop(message_id, None)
-            return None
-        self._message_cache.move_to_end(message_id)
-        return message
-
-    def _remember_message(self, message_id: int, message: Message) -> None:
-        self._message_cache[message_id] = (time.monotonic() + MESSAGE_CACHE_TTL_SECONDS, message)
-        self._message_cache.move_to_end(message_id)
-        while len(self._message_cache) > MESSAGE_CACHE_MAX_ITEMS:
-            self._message_cache.popitem(last=False)
-
     def _evict_message(self, message_id: int | None) -> None:
         if message_id is None:
             return
-        had_cache = self._message_cache.pop(message_id, None) is not None
+        had_cache = message_id in self._message_cache
+        self._message_cache.pop(message_id)
         if had_cache or message_id in self._active_fetches:
             self._eviction_seq += 1
             self._cache_generations[message_id] = self._eviction_seq
@@ -251,7 +236,7 @@ class ByteStreamer:
                 self._evict_message(message_id)
                 raise FileNotFound(f"Message {message_id} not found")
             if generation == self._message_generation(message_id):
-                self._remember_message(message_id, message)
+                self._message_cache.set(message_id, message)
             return message
         finally:
             remaining = self._active_fetches.get(message_id, 1) - 1
@@ -268,7 +253,7 @@ class ByteStreamer:
         max_flood_wait: float | None = None,
         deadline: Deadline | None = None,
     ) -> Message:
-        cached = self._cached_message(message_id)
+        cached = self._message_cache.get(message_id, None)
         if cached is not None:
             return cached
         return await self._fetch_message_uncached(

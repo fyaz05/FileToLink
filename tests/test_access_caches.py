@@ -158,3 +158,65 @@ async def test_database_outage_costs_one_timeout(monkeypatch, tokens_on, shorten
     result = await stream.validate_request_common(cast(Any, None), cast(Any, message))
     assert result is (None if tokens_on else shorten)
     assert len(calls) == reads
+
+
+class TestChannelBanCache:
+    async def test_lookups_are_cached_and_bans_apply_at_once(self, monkeypatch):
+        rows, lookups = {}, []
+
+        async def find_one(query, *_args):
+            lookups.append(query)
+            return rows.get(query["channel_id"])
+
+        async def update_one(query, *_args, **_kwargs):
+            rows[query["channel_id"]] = {"channel_id": query["channel_id"]}
+
+        async def delete_one(query):
+            return SimpleNamespace(deleted_count=int(rows.pop(query["channel_id"], None) is not None))
+
+        monkeypatch.setattr(db, "banned_channels_col", SimpleNamespace(
+            find_one=find_one, update_one=update_one, delete_one=delete_one))
+        assert [await db.is_channel_banned(-5) for _ in range(3)] == [None] * 3
+        assert len(lookups) == 1
+        await db.add_banned_channel(-5)
+        assert await db.is_channel_banned(-5) is not None
+        assert await db.remove_banned_channel(-5) is True
+        assert await db.is_channel_banned(-5) is None
+
+
+class TestKnownUsers:
+    @pytest.fixture
+    def users(self, monkeypatch):
+        """A users collection that counts its calls."""
+        rows, calls = set(), []
+
+        async def update_one(query, *_args, **_kwargs):
+            calls.append("write")
+            new = query["id"] not in rows
+            rows.add(query["id"])
+            return SimpleNamespace(upserted_id="new" if new else None)
+
+        async def find_one(query, *_args):
+            calls.append("read")
+            return {"_id": 1} if query["id"] in rows else None
+
+        async def delete_one(query):
+            rows.discard(query["id"])
+
+        monkeypatch.setattr(db, "col", SimpleNamespace(
+            update_one=update_one, find_one=find_one, delete_one=delete_one))
+        return calls
+
+    async def test_a_known_user_costs_no_database_call(self, users):
+        assert [await db.add_user(USER) for _ in range(3)] == [True, False, False]
+        assert await db.is_user_exist(USER) is True
+        assert users == ["write"]
+
+    async def test_an_unknown_user_is_looked_up_every_time(self, users):
+        assert [await db.is_user_exist(USER) for _ in range(2)] == [False, False]
+        assert users == ["read", "read"]
+
+    async def test_a_removed_user_registers_again(self, users):
+        await db.add_user(USER)
+        await db.delete_user(USER)
+        assert await db.add_user(USER) is True

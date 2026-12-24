@@ -8,6 +8,7 @@ from pymongo.asynchronous.collection import AsyncCollection
 from pymongo.errors import DuplicateKeyError, OperationFailure
 
 from Thunder.utils.database import PREFLIGHT_MARKER_TTL_SECONDS, Database
+from Thunder.utils.ttl_cache import TTLCache
 
 
 class FakeCursor:
@@ -65,6 +66,7 @@ class RecoveryCollection(FakeCollection):
 def make_db(users_col, preflight_col=None):
     """A Database with no client: only the collection attributes are used."""
     db = Database.__new__(Database)
+    db._known_users = TTLCache(60, 4)
     db.col = users_col
     for name in ("banned_users_col", "banned_channels_col", "token_col",
                  "authorized_users_col", "restart_message_col", "files_col",

@@ -3,7 +3,7 @@
 from pyrogram.types import BotCommand
 
 from Thunder.bot import StreamBot
-from Thunder.utils.flood_wait import DEFAULT_MAX_FLOOD_WAIT_SECONDS, with_flood_retry
+from Thunder.utils.flood_wait import with_flood_retry
 from Thunder.utils.logger import logger
 from Thunder.vars import Var
 
@@ -33,14 +33,13 @@ def get_commands():
     return [BotCommand(name, desc) for name, desc in command_descriptions.items()]
 
 
-async def set_commands():
-    if Var.SET_COMMANDS:
-        try:
-            commands = get_commands()
-            if commands:
-                await with_flood_retry(
-                    lambda: StreamBot.set_bot_commands(commands),
-                    max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
-                )
-        except Exception as e:
-            logger.error(f"Failed to set bot commands: {e}", exc_info=True)
+async def set_commands() -> bool:
+    """True only when Telegram accepted the command list."""
+    if not Var.SET_COMMANDS:
+        return False
+    try:
+        await with_flood_retry(lambda: StreamBot.set_bot_commands(get_commands()))
+        return True
+    except Exception as e:
+        logger.error(f"Failed to set bot commands: {e}", exc_info=True)
+        return False

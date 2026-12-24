@@ -3,7 +3,6 @@
 The token system is disabled by default in production, so these tests drive
 it with an enabled instance and a stubbed database.
 """
-import time
 
 import pytest
 
@@ -86,8 +85,8 @@ class TestAuthorization:
         assert calls[0][2] is True, "must upsert"
 
     async def test_authorize_invalidates_rate_limiter_auth_cache(self, token_enabled, monkeypatch):
-        now = time.time()
-        monkeypatch.setattr(rate_limiter, "auth_cache", {USER: (False, now), OTHER: (True, now)})
+        rate_limiter.auth_cache.set(USER, False)
+        rate_limiter.auth_cache.set(OTHER, True)
 
         async def update_one(query, update, upsert=False):
             return None
@@ -101,8 +100,8 @@ class TestAuthorization:
     async def test_deauthorize_invalidates_rate_limiter_auth_cache(
         self, token_enabled, monkeypatch, deleted_count
     ):
-        now = time.time()
-        monkeypatch.setattr(rate_limiter, "auth_cache", {USER: (True, now), OTHER: (True, now)})
+        rate_limiter.auth_cache.set(USER, True)
+        rate_limiter.auth_cache.set(OTHER, True)
 
         class Result:
             def __init__(self, count: int) -> None:
@@ -237,7 +236,7 @@ async def test_timed_out_write_still_clears_the_cached_answer(monkeypatch, call,
         raise TimeoutError
 
     monkeypatch.setattr(tokens.db.authorized_users_col, write, timed_out)
-    rate_limiter.auth_cache[USER] = (True, time.time())
+    rate_limiter.auth_cache.set(USER, True)
     with pytest.raises(TimeoutError):
         await call()
     assert USER not in rate_limiter.auth_cache
