@@ -879,6 +879,13 @@ def _handle_sigint(signum, frame):
     signal.default_int_handler(signum, frame)
 
 
+def _stop_for_restart(task: asyncio.Task, handlers: dict[signal.Signals, Any]) -> None:
+    """Take the signals back from idle(), so a stop signal can still cancel the restart."""
+    for signum, handler in handlers.items():
+        signal.signal(signum, handler)
+    task.cancel()
+
+
 if __name__ == "__main__":
     main_task = None
     previous_sigterm = None
@@ -886,7 +893,8 @@ if __name__ == "__main__":
         main_task = LOOP.create_task(start_services())
         previous_sigterm = _install_sigterm_handler(LOOP, main_task)
         signal.signal(signal.SIGINT, _handle_sigint)
-        arm_restart(main_task.cancel)
+        arm_restart(partial(_stop_for_restart, main_task, {
+            signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM)}))
         LOOP.run_until_complete(main_task)
     except asyncio.CancelledError:
         if _SIGTERM_RECEIVED:

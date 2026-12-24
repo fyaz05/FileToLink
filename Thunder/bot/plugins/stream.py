@@ -72,16 +72,20 @@ from Thunder.vars import Var
 BATCH_SIZE = 10
 LINK_CHUNK_SIZE = 20
 MESSAGE_DELAY = 0.5
+# Without the stored copy there are no links, so uploads outlast more flood waits than other sends.
+UPLOAD_ATTEMPTS = 4
 
 
 async def fwd_media(m_msg: Message) -> Message | None:
     try:
-        return await send_to_storage(lambda: m_msg.copy(chat_id=Var.BIN_CHANNEL))
+        return await send_to_storage(
+            lambda: m_msg.copy(chat_id=Var.BIN_CHANNEL), attempts=UPLOAD_ATTEMPTS)
     except Exception as e:
         if "MEDIA_CAPTION_TOO_LONG" in str(e):
             logger.debug(f"MEDIA_CAPTION_TOO_LONG error, retrying without caption: {e}")
             try:
-                return await send_to_storage(lambda: m_msg.copy(chat_id=Var.BIN_CHANNEL, caption=""))
+                return await send_to_storage(
+                    lambda: m_msg.copy(chat_id=Var.BIN_CHANNEL, caption=""), attempts=UPLOAD_ATTEMPTS)
             except Exception as retry_error:
                 logger.error(f"Error fwd_media captionless retry: {retry_error}", exc_info=True)
                 return None

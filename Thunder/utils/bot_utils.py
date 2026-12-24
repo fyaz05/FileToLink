@@ -164,13 +164,13 @@ async def gen_canonical_links(
 _storage_gate = asyncio.Lock()
 
 
-async def send_to_storage[T](call: Callable[[], Awaitable[T]]) -> T:
+async def send_to_storage[T](call: Callable[[], Awaitable[T]], *, attempts: int = 2) -> T:
     """Send to the storage channel one message at a time.
 
     Parallel senders would share one flood wait, then use up each other's retry.
     """
     async with _storage_gate:
-        return await with_flood_retry(call)
+        return await with_flood_retry(call, attempts=attempts)
 
 
 async def notify_own(cli: Client, txt: str):

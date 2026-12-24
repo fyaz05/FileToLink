@@ -76,6 +76,36 @@ def test_exec_restart_uses_the_script_when_it_can_and_keeps_flags(monkeypatch, b
     assert calls[:3] == [REPO, "flush", script if bash and os.name != "nt" else direct]
 
 
+@pytest.mark.parametrize("busy_seconds", [0.3, 1.5])
+def test_a_full_log_queue_does_not_stop_the_restart(tmp_path, busy_seconds):
+    """Regression: queue.Full escaped before the process was replaced, so the bot stayed down."""
+    code = (
+        "import logging, sys, time\n"
+        "import Thunder.utils.logger as lg\n"
+        "from Thunder.utils import restart\n"
+        "class Busy(logging.Handler):\n"
+        "    def emit(self, record):\n"
+        f"        time.sleep({busy_seconds})\n"
+        "lg.SENTINEL_TIMEOUT_SECONDS = 0.8\n"
+        "lg.listener.handlers = (Busy(),)\n"
+        "record = logging.makeLogRecord({'msg': 'x', 'levelno': 40})\n"
+        "lg.log_queue.put(record)\n"
+        "while not lg.log_queue.empty():\n"
+        "    time.sleep(0.01)\n"
+        "lg.log_queue.maxsize = 1\n"
+        "lg.log_queue.put(record)\n"
+        "def execv(*_args):\n"
+        "    print('replaced', flush=True)\n"
+        "    restart.os._exit(0)\n"
+        "restart.os.execv = execv\n"
+        "restart.exec_restart()\n"
+    )
+    env = {**os.environ, "LOG_DIR": str(tmp_path / "logs")}
+    result = subprocess.run(
+        [sys.executable, "-c", code], cwd=REPO, env=env, capture_output=True, text=True, timeout=30)
+    assert "replaced" in result.stdout, result.stderr
+
+
 END_TO_END = r'''
 import asyncio
 import contextlib
@@ -95,6 +125,7 @@ import pyrogram
 
 events = []
 scenario = sys.argv[1]
+STOPPED_AT_ONCE = {"terminated-at-once": signal.SIGTERM, "interrupted-at-once": signal.SIGINT}
 
 
 async def start(self):
@@ -144,6 +175,11 @@ real_idle = pyrogram.idle
 async def idle():
     if scenario == "restart-after-terminated":
         asyncio.get_running_loop().call_soon(signal.raise_signal, signal.SIGTERM)
+    elif scenario in STOPPED_AT_ONCE:
+        def restart_then_stop():
+            assert restart.request_restart()
+            signal.raise_signal(STOPPED_AT_ONCE[scenario])
+        asyncio.get_running_loop().call_soon(restart_then_stop)
     else:
         assert restart.request_restart()
     await real_idle()
@@ -162,6 +198,8 @@ print("EVENTS", events)
     ("terminated-after-restart", ["stopped"]),
     ("interrupted-after-restart", ["stopped"]),
     ("restart-after-terminated", ["stopped", "refused"]),
+    ("terminated-at-once", ["stopped"]),
+    ("interrupted-at-once", ["stopped"]),
 ])
 def test_the_running_bot_is_replaced_only_when_nobody_asked_it_to_stop(tmp_path, scenario, events):
     """Regression: /restart during a service manager's shutdown started the bot again."""

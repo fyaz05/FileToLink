@@ -911,14 +911,16 @@ def _release_lock(fd: int) -> None:
         os.close(fd)
 
 
-def _forget_verified() -> None:
-    """Dependencies are about to change, so the last check no longer counts."""
+def _forget_verified() -> bool:
+    """Dependencies are about to change, so the last check no longer counts; False if it still would."""
     try:
         Path(_VERIFIED).unlink(missing_ok=True)
     except NotADirectoryError:
         pass  # A worktree's .git is a file, so nothing was recorded.
     except OSError as e:
-        logger.warning(f"Could not clear the verified commit: {e}")
+        logger.error(f"Could not clear {_VERIFIED} ({e}). Delete it and update again.")
+        return False
+    return True
 
 
 def _run_update(repo: str, branch: str, *, if_changed: bool = False) -> bool | str | None:
@@ -1008,7 +1010,8 @@ def _run_update(repo: str, branch: str, *, if_changed: bool = False) -> bool | s
                 repo, branch, protected={"config.env"} if config_backed_up else None
             )
         if ok:
-            _forget_verified()
+            ok = _forget_verified()
+        if ok:
             ok, installed = _install_requirements()
         if ok:
             ok = _validate()

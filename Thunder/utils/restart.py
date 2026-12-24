@@ -2,6 +2,7 @@
 
 import contextlib
 import os
+import queue
 import shutil
 import sys
 from collections.abc import Callable
@@ -41,7 +42,8 @@ def restart_requested() -> bool:
 
 def _flush_for_exec() -> None:
     """Drain queued logs and stdio buffers before os.execv replaces this process."""
-    listener.stop()
+    with contextlib.suppress(queue.Full):  # Losing log lines beats staying down.
+        listener.stop()
     for stream in (sys.stdout, sys.stderr):
         with contextlib.suppress(Exception):
             stream.flush()

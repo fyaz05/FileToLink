@@ -144,10 +144,13 @@ class Database:
         ]
         keep_ids = [doc["_id"] async for doc in await self.col.aggregate(pipeline)]
         if keep_ids:
-            result = await self.col.delete_many({"_id": {"$nin": keep_ids}})
-            # A user added after the listing may have been deleted; let them register again.
-            self._known_users_generation += 1
-            self._known_users.clear()
+            try:
+                result = await self.col.delete_many({"_id": {"$nin": keep_ids}})
+            finally:
+                # A user added after the listing may have been deleted, even if this failed;
+                # let them register again.
+                self._known_users_generation += 1
+                self._known_users.clear()
             if result.deleted_count > 0:
                 logger.warning(f"Deduplicated {result.deleted_count} duplicate user documents.")
 

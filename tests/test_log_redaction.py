@@ -334,16 +334,16 @@ def test_library_errors_reach_the_log_file_without_secrets(tmp_path):
     """Regression: wzgram and aiohttp errors skipped bot.txt and printed secrets to stderr."""
     token = "123456:AA" + "s" * 30
     code = (
-        "import logging, pathlib\n"
+        "import logging\n"
         "import Thunder.utils.logger as lg\n"
         f"logging.getLogger('pyrogram.dispatcher').error('handler failed for %s', {token!r})\n"
         "logging.getLogger('pyrogram.session').info('routine detail')\n"
         "lg.listener.stop()\n"
-        "print(pathlib.Path(lg.LOG_FILE).read_text(encoding='utf-8'))\n"
     )
     env = {**os.environ, "BOT_TOKEN": token, "LOG_DIR": str(tmp_path / "logs")}
     result = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stderr
-    assert "pyrogram.dispatcher - ERROR - handler failed for ***" in result.stdout
-    assert "routine detail" not in result.stdout
-    assert token not in result.stdout + result.stderr
+    log_text = (tmp_path / "logs" / "bot.txt").read_text(encoding="utf-8")
+    assert "pyrogram.dispatcher - ERROR - handler failed for ***" in log_text
+    assert "routine detail" not in log_text + result.stdout
+    assert token not in log_text + result.stdout + result.stderr

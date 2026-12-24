@@ -1,5 +1,6 @@
 """Regression tests for the update.py defects found in review."""
 import os
+import pathlib
 import subprocess
 import sys
 
@@ -693,3 +694,18 @@ def test_an_unchanged_upstream_skips_the_work_only_after_a_verified_update(tmp_p
     monkeypatch.setattr(module, "sys_version", "another interpreter")
     assert update() is True
     assert len(installs) == 7, "a new interpreter needs its own check"
+
+    # A record that cannot be cleared would outlive a failed install, so nothing may be installed.
+    (upstream / "a.txt").write_text("3", encoding="utf-8")
+    git("commit", "-qam", "3", cwd=upstream)
+    real_unlink = pathlib.Path.unlink
+
+    def unlink(self, *args, **kwargs):
+        if self == pathlib.Path(module._VERIFIED):
+            raise PermissionError("in use")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "unlink", unlink)
+    assert module._run_update(str(upstream), "main") is False
+    assert len(installs) == 7
+    assert (app / "a.txt").read_text(encoding="utf-8") == "2", "the code change must be undone"

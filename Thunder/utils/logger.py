@@ -40,6 +40,13 @@ logging.logThreads = False
 logging.logProcesses = False
 
 log_queue = queue.Queue(maxsize=10000)
+SENTINEL_TIMEOUT_SECONDS = 5.0
+
+
+class _Listener(QueueListener):
+    def enqueue_sentinel(self) -> None:
+        """Wait for room: the default raises queue.Full at once when the queue is full."""
+        log_queue.put(None, timeout=SENTINEL_TIMEOUT_SECONDS)
 
 
 def _looks_like_mongo_host(segment: str) -> bool:
@@ -277,7 +284,7 @@ if _console_stream is not None:
         console_handler.stream.reconfigure(encoding="utf-8", errors="replace")
     handlers.append(console_handler)
 
-listener = QueueListener(log_queue, *handlers, respect_handler_level=True)
+listener = _Listener(log_queue, *handlers, respect_handler_level=True)
 listener.start()
 
 logger = logging.getLogger("ThunderBot")

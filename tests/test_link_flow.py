@@ -12,7 +12,7 @@ from pyrogram.parser import Parser
 from pyrogram.types import Message
 
 from Thunder.bot.plugins import common, stream
-from Thunder.utils import bot_utils
+from Thunder.utils import bot_utils, flood_wait
 from Thunder.utils.bot_utils import escape_markdown
 from Thunder.utils.messages import (
     MSG_DC_FILE_INFO,
@@ -208,6 +208,26 @@ async def test_parallel_sends_all_survive_a_busy_storage_channel(monkeypatch):
         stream.send_channel_links(links, "Ada", 9, target_msg=target) for target in [message, None] * 4))
     assert None not in stored[:4]
     assert len(sent) == 12
+
+
+@pytest.mark.parametrize(("refusals", "stored"), [(2, True), (3, True), (4, False)])
+async def test_an_upload_outlasts_repeated_flood_waits(monkeypatch, refusals, stored):
+    """Regression: a second flood wait in a row cost the user their links."""
+    waits, calls = [], []
+
+    async def sleep(seconds):
+        waits.append(seconds)
+
+    async def copy(**_kwargs):
+        calls.append(1)
+        if len(calls) <= refusals:
+            raise FloodWait(value=60)
+        return make_message()
+
+    monkeypatch.setattr(flood_wait.asyncio, "sleep", sleep)
+    result = await stream.fwd_media(cast(Message, make_message(copy=copy)))
+    assert (result is not None) is stored
+    assert waits == [60] * min(refusals, 3)
 
 
 async def test_the_group_name_in_a_dm_is_shown_as_written():
