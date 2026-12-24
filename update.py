@@ -14,7 +14,7 @@ from shutil import copytree, ignore_patterns, rmtree, which
 from sqlite3 import connect as sqlite_connect
 from stat import S_ISLNK, S_IWRITE
 from subprocess import DEVNULL, TimeoutExpired, run as srun
-from sys import executable, exit, version as sys_version
+from sys import argv, executable, exit, version as sys_version
 from tempfile import TemporaryDirectory, mkstemp
 from urllib.parse import unquote_plus, urlsplit, urlunsplit
 
@@ -255,7 +255,7 @@ def _on_rmtree_error(func, target, exc):
 def _preflight(repo: str, branch: str) -> bool | str | None:
     """Decide whether this deployment can self-update at all.
 
-    Returns True to proceed, _UP_TO_DATE when there is nothing to do, None when the
+    Returns True to proceed, _UP_TO_DATE when this commit is already verified, None when the
     deployment structurally cannot update (container image or dyno), _BOOTSTRAP when a
     checkout must be created, and False when something is wrong.
     """
@@ -909,7 +909,17 @@ def _release_lock(fd: int) -> None:
         os.close(fd)
 
 
-def _run_update(repo: str, branch: str) -> bool | str | None:
+def _forget_verified() -> None:
+    """Dependencies are about to change, so the last check no longer counts."""
+    try:
+        remove(_VERIFIED)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        logger.warning(f"Could not clear the verified commit: {e}")
+
+
+def _run_update(repo: str, branch: str, *, if_changed: bool = False) -> bool | str | None:
     def rollback_bootstrap() -> None:
         _rollback("")
         _drop_checkout()
@@ -928,8 +938,10 @@ def _run_update(repo: str, branch: str) -> bool | str | None:
         bootstrapped = True
         preflight = True
     if preflight == _UP_TO_DATE:
-        logger.info("Already up to date.")
-        return True
+        if if_changed:
+            logger.info("Already up to date.")
+            return True
+        preflight = True
     if preflight is not True:
         # False: preconditions failed. None: self-update does not apply here.
         return preflight
@@ -994,6 +1006,7 @@ def _run_update(repo: str, branch: str) -> bool | str | None:
                 repo, branch, protected={"config.env"} if config_backed_up else None
             )
         if ok:
+            _forget_verified()
             ok, installed = _install_requirements()
         if ok:
             ok = _validate()
@@ -1086,7 +1099,8 @@ def main() -> int:
             logger.info("No UPSTREAM_REPO set, skipping update")
             return 0
         try:
-            result = _run_update(repo, branch)
+            # thunder.sh passes the flag; run by hand, the update also repairs the environment.
+            result = _run_update(repo, branch, if_changed="--if-changed" in argv[1:])
         except DependencyUpdateError:
             return 2
         return 0 if result in (True, None) else 1

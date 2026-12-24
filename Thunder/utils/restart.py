@@ -12,11 +12,10 @@ _stop: Callable[[], object] | None = None
 _requested = False
 
 
-def arm(stop: Callable[[], object]) -> None:
-    """Register how to begin the shutdown that a restart request needs."""
-    global _stop, _requested
+def arm(stop: Callable[[], object] | None) -> None:
+    """Register how to begin the shutdown that a restart request needs; None refuses requests."""
+    global _stop
     _stop = stop
-    _requested = False
 
 
 def request_restart() -> bool:

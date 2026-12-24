@@ -650,16 +650,17 @@ def test_an_unchanged_upstream_skips_the_work_only_after_a_verified_update(tmp_p
 
     def install():
         installs.append(1)
-        return True, False
+        return True, True
 
     monkeypatch.setattr(module, "_install_requirements", install)
     monkeypatch.setattr(module, "_validate", lambda: valid[0])
     monkeypatch.setattr(module, "_stale_sessions", list)
 
     def update():
-        return module._run_update(str(upstream), "main")
+        return module._run_update(str(upstream), "main", if_changed=True)
 
-    assert update() is False
+    with pytest.raises(module.DependencyUpdateError):
+        update()
     valid[0] = True
     assert update() is True, "a failed check must not be remembered as verified"
     assert len(installs) == 2
@@ -672,6 +673,20 @@ def test_an_unchanged_upstream_skips_the_work_only_after_a_verified_update(tmp_p
     assert len(installs) == 3
     assert (app / "a.txt").read_text(encoding="utf-8") == "2"
 
+    assert module._run_update(str(upstream), "main") is True
+    assert len(installs) == 4, "a manual run repairs the environment"
+
+    git("branch", "stable", cwd=upstream)
+    (upstream / "a.txt").write_text("3", encoding="utf-8")
+    git("commit", "-qam", "3", cwd=upstream)
+    valid[0] = False
+    with pytest.raises(module.DependencyUpdateError):
+        update()
+    valid[0] = True
+    git("reset", "-q", "--hard", "stable", cwd=upstream)
+    assert update() is True
+    assert len(installs) == 6, "the failed update changed the environment, so the old check no longer counts"
+
     monkeypatch.setattr(module, "sys_version", "another interpreter")
     assert update() is True
-    assert len(installs) == 4, "a new interpreter needs its own check"
+    assert len(installs) == 7, "a new interpreter needs its own check"

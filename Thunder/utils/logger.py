@@ -283,9 +283,10 @@ listener.start()
 logger = logging.getLogger("ThunderBot")
 logger.setLevel(logging.INFO)
 logger.propagate = False
-logger.addHandler(QueueHandler(log_queue))
+_queue_handler = QueueHandler(log_queue)
+logger.addHandler(_queue_handler)
 # Library warnings and errors (wzgram, aiohttp, asyncio) get the same file and redaction.
-logging.getLogger().addHandler(QueueHandler(log_queue))
+logging.getLogger().addHandler(_queue_handler)
 
 if file_handler is None:
     logger.warning("File logging disabled; no writable log directory found")

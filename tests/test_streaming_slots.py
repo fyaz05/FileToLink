@@ -2157,8 +2157,11 @@ async def test_a_dead_fallback_link_costs_one_telegram_lookup(server, monkeypatc
         for _ in range(5):
             async with session.get(url) as response:
                 assert response.status == 404
+        work_loads[0] = sr.MAX_CONCURRENT_PER_CLIENT
+        async with session.get(url) as response:
+            assert response.status == 404, "a known dead link needs no stream slot"
+        work_loads[0] = 0
     assert len(streamer.get_message_calls) == 1
-    assert work_loads[0] == 0
 
 
 async def test_a_throttled_fallback_link_is_not_treated_as_dead(server):

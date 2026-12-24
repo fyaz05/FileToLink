@@ -1,18 +1,25 @@
-"""Links survive side failures, non-files are refused, and names are shown as written."""
+"""Uploads survive flood waits, links survive side failures, non-files are refused, and names are shown as written."""
+import asyncio
+import time
 from types import SimpleNamespace
 from typing import cast
 
 import pytest
 from pyrogram.client import Client
 from pyrogram.enums import ChatType, ParseMode
-from pyrogram.errors import UserIsBlocked
+from pyrogram.errors import FloodWait, UserIsBlocked
 from pyrogram.parser import Parser
 from pyrogram.types import Message
 
-from Thunder.bot.plugins import stream
+from Thunder.bot.plugins import common, stream
 from Thunder.utils import bot_utils
 from Thunder.utils.bot_utils import escape_markdown
-from Thunder.utils.messages import MSG_ERROR_NO_FILE, MSG_ERROR_PROCESSING_MEDIA, MSG_NEW_FILE_REQUEST
+from Thunder.utils.messages import (
+    MSG_DC_FILE_INFO,
+    MSG_ERROR_NO_FILE,
+    MSG_ERROR_PROCESSING_MEDIA,
+    MSG_NEW_FILE_REQUEST,
+)
 
 RECORD = {"file_name": "a.mkv", "file_size": 1, "public_hash": "a" * 20, "canonical_message_id": 5}
 MEDIA_KINDS = ("audio", "document", "photo", "sticker", "animation", "video", "voice", "video_note")
@@ -141,6 +148,7 @@ async def test_a_batch_edits_its_status_once_per_step(monkeypatch):
 NAMES = [
     "some_user", "a__b", "**x**", "[x](y)", "Bob] (x) [", "a`b`c.mkv", "<b>x", "R&D", "&lt;x", "a\\b", "x!",
     ">q", "a--b", "tail\\", "_", "~~", "||s||", "a>b<c", "*", "\\`", "__init__.py",
+    "a\n>b", "a\n**>b", "a\\>b",
 ]
 
 
@@ -151,6 +159,10 @@ async def test_names_are_shown_as_written(name):
     source = MSG_NEW_FILE_REQUEST.format(
         source_info=escape_markdown(name), id_=42, online_link="https://h/d", stream_link="https://h/w")
     assert f"Source: {name}\n" in (await parser.parse(source))["message"]
+
+    file_info = MSG_DC_FILE_INFO.format(
+        file_name=escape_markdown(name, code=True), file_size="1 MB", file_type="Document", dc_id=2)
+    assert f"{name}\n" in (await parser.parse(file_info))["message"]
 
     links = stream._links_text(
         {"media_name": name, "media_size": "1 MB", "online_link": "https://h/d", "stream_link": "https://h/w"})
@@ -169,3 +181,66 @@ async def test_admin_status_is_cached_only_once_confirmed(monkeypatch):
     client = cast(Client, SimpleNamespace(me=SimpleNamespace(id=1), get_chat_member=get_chat_member))
     assert [await bot_utils.is_admin(client, -5) for _ in range(3)] == [False, True, True]
     assert lookups == [-5, -5]
+
+
+async def test_parallel_sends_all_survive_a_busy_storage_channel(monkeypatch):
+    """Regression: parallel uploads and log entries woke from one flood wait together and used up each other's retry."""
+    window, sent = 0.1, []
+
+    async def limited(*_args, **_kwargs):
+        now = time.monotonic()
+        recent = [at for at in sent if at > now - window]
+        if len(recent) >= 3:
+            error = FloodWait(value=0)
+            error.value = recent[0] + window - now + 0.01
+            raise error
+        sent.append(now)
+        return make_message()
+
+    monkeypatch.setattr(bot_utils, "_storage_gate", asyncio.Lock())
+    monkeypatch.setattr(stream, "StreamBot", SimpleNamespace(send_message=limited))
+    message = cast(Message, make_message(copy=limited, reply_text=limited))
+    links = {"online_link": "https://h/d", "stream_link": "https://h/w"}
+    stored = await asyncio.gather(*(stream.fwd_media(message) for _ in range(4)), *(
+        stream.send_channel_links(links, "Ada", 9, target_msg=target) for target in [message, None] * 4))
+    assert None not in stored[:4]
+    assert len(sent) == 12
+
+
+async def test_the_group_name_in_a_dm_is_shown_as_written():
+    sent = []
+
+    async def send_message(**kwargs):
+        sent.append((await Parser(cast(Client, None)).parse(kwargs["text"], kwargs["parse_mode"]))["message"])
+
+    links = {"media_name": "a.mkv", "media_size": "1 MB", "online_link": "https://h/d", "stream_link": "https://h/w"}
+    await stream.send_dm_links(cast(Client, SimpleNamespace(send_message=send_message)), 9, links, "[a]**b**`c")
+    assert "From [a]**b**`c\n" in sent[0]
+
+
+async def test_a_new_users_start_does_not_wait_for_queued_uploads(monkeypatch):
+    """Regression: the reply waited behind every upload queued for the storage channel."""
+    async def yes(*_args):
+        return True
+
+    async def no_channel(_bot):
+        return None, None
+
+    alerts = []
+
+    async def send_message(**kwargs):
+        alerts.append(kwargs["text"])
+
+    gate = asyncio.Lock()
+    monkeypatch.setattr(bot_utils, "_storage_gate", gate)
+    monkeypatch.setattr(bot_utils, "db", SimpleNamespace(add_user=yes))
+    monkeypatch.setattr(common, "check_banned", yes)
+    monkeypatch.setattr(common, "get_force_info", no_channel)
+    message = make_message(command=["start"])
+    async with gate:
+        await asyncio.wait_for(
+            common.start_command(cast(Client, SimpleNamespace(send_message=send_message)), cast(Message, message)), 1)
+        assert len(message.replies) == 1
+        assert alerts == []
+    await asyncio.gather(*bot_utils.user_alerts)
+    assert len(alerts) == 1

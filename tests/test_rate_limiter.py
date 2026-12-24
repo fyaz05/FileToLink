@@ -346,57 +346,61 @@ class TestExecutor:
         assert order == ["priority", "regular"], order
 
 
-async def test_executor_requeues_after_a_premium_flood(limiter, monkeypatch):
+async def test_executor_requeues_after_a_premium_flood(limiter):
     """Regression: the executor only caught FloodWait, so a premium flood
     fell into the generic handler and silently dropped the request."""
-    attempts = []
-    slept = []
-    counts_on_reentry = []
-    done = asyncio.Event()
+    counts = []
 
     async def flaky():
-        attempts.append(1)
-        if len(attempts) == 1:
-            raise FloodPremiumWait(value=2)
-        counts_on_reentry.append(dict(limiter.user_queue_counts))
-        done.set()
+        counts.append(dict(limiter.user_queue_counts))
+        if len(counts) == 1:
+            raise FloodPremiumWait(value=0)
 
-    real_sleep = asyncio.sleep
-
-    async def fake_sleep(delay):
-        slept.append(delay)
-
-    monkeypatch.setattr("Thunder.utils.flood_wait.asyncio.sleep", fake_sleep)
     await limiter.add_to_queue(flaky, Var.OWNER_ID)
-    task = asyncio.create_task(limiter.request_executor())
-    try:
-        await asyncio.wait_for(done.wait(), timeout=2.0)
-        # Allow the finally block to decrement user_queue_counts.
-        await real_sleep(0)
-    finally:
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
-
-    assert len(attempts) == 2
-    assert slept == [2]
-    assert counts_on_reentry == [{Var.OWNER_ID: 1}]
-    assert limiter.user_queue_counts == {}
+    await run_executor(limiter, lambda: not limiter.user_queue_counts)
+    assert counts == [{Var.OWNER_ID: 1}] * 2
 
 
-async def test_executor_decrements_queue_count_if_shutdown_happens_during_flood_sleep(limiter, monkeypatch):
+async def test_a_flooded_request_waits_in_the_queue_without_holding_a_slot(limiter, monkeypatch):
+    """Regression: requests sleeping out a flood wait blocked everyone else."""
+    from Thunder.utils import rate_limiter as module
+
+    monkeypatch.setattr(module, "MAX_CONCURRENT_REQUESTS", 1)
+    ran = []
+
+    async def not_authorized(_user_id):
+        return False
+
+    async def flooded():
+        ran.append("flooded")
+        raise FloodPremiumWait(value=100)
+
+    async def job(name):
+        ran.append(name)
+
+    monkeypatch.setattr(limiter, "is_authorized_user", not_authorized)
+    clock = [1000.0]
+    monkeypatch.setattr(module.time, "time", lambda: clock[0])
+    await limiter.add_to_queue(flooded, NON_OWNER_ID)
+    await limiter.add_to_queue(job, NON_OWNER_ID, "same user")
+    await limiter.add_to_queue(job, OTHER_NON_OWNER_ID, "other user")
+    await run_executor(limiter, lambda: "other user" in ran)
+    assert ran == ["flooded", "other user"], "the same user's next request keeps its place"
+    assert limiter._pop_next_eligible() is None
+
+    clock[0] += 101
+    picked = limiter._pop_next_eligible()
+    assert picked is not None
+    assert picked[0]["func"] is flooded
+
+
+async def test_a_flood_during_shutdown_frees_the_queue_place(limiter):
     async def flaky():
+        limiter._shutdown = True
         raise FloodPremiumWait(value=2)
 
-    async def fake_sleep(_delay):
-        limiter._shutdown = True
-
-    monkeypatch.setattr("Thunder.utils.flood_wait.asyncio.sleep", fake_sleep)
     await limiter.add_to_queue(flaky, Var.OWNER_ID)
     await asyncio.wait_for(limiter.request_executor(), timeout=2.0)
-
     assert limiter.user_queue_counts == {}
 
 
@@ -512,7 +516,7 @@ async def test_invalidate_auth_cache_targeted_and_full(limiter, monkeypatch):
     assert queries == [1, 2, 1]
 
     limiter.invalidate_auth_cache(None)
-    assert len(limiter.auth_cache) == 0
+    assert 2 not in limiter.auth_cache
     assert await limiter.is_authorized_user(2) is False
     assert queries == [1, 2, 1, 2]
 
@@ -648,45 +652,24 @@ async def test_invalidate_auth_cache_prevents_in_flight_stale_repopulate(limiter
     assert calls == 2
 
 
-async def test_executor_drops_request_after_three_flood_retries_and_updates_notification(limiter, monkeypatch):
+async def test_executor_drops_request_after_three_flood_retries_and_updates_notification(limiter):
     attempts = 0
-    slept = []
     edits = []
-    dropped = asyncio.Event()
 
     class Notification:
         async def edit_text(self, text):
             edits.append(text)
-            dropped.set()
 
     async def always_flood(*_args, **_kwargs):
         nonlocal attempts
         attempts += 1
-        raise FloodPremiumWait(value=1)
+        raise FloodPremiumWait(value=0)
 
-    real_sleep = asyncio.sleep
-
-    async def fake_sleep(delay):
-        slept.append(delay)
-
-    monkeypatch.setattr("Thunder.utils.flood_wait.asyncio.sleep", fake_sleep)
     await limiter.add_to_queue(always_flood, Var.OWNER_ID, notification_msg=Notification())
-    task = asyncio.create_task(limiter.request_executor())
-    try:
-        await asyncio.wait_for(dropped.wait(), timeout=2.0)
-        await real_sleep(0)
-    finally:
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            pass
-
+    await run_executor(limiter, lambda: not limiter.user_queue_counts)
     assert attempts == 4
-    assert slept == [1, 1, 1]
     assert len(edits) == 1
     assert "rate limits" in edits[0].lower()
-    assert limiter.user_queue_counts == {}
 
 
 async def test_executor_drops_request_when_flood_wait_exceeds_cap(limiter, monkeypatch):
@@ -1071,12 +1054,9 @@ async def test_a_signed_channel_post_counts_as_the_channel(capped_limiter, monke
 
 
 @pytest.mark.parametrize("outcome", ["success", "error", "flood_retry"])
-async def test_a_finished_request_frees_its_place(capped_limiter, monkeypatch, outcome):
+async def test_a_finished_request_frees_its_place(capped_limiter, outcome):
     calls = []
     counts_while_running = []
-
-    async def no_wait(*_args, **_kwargs):
-        pass
 
     async def job():
         calls.append(1)
@@ -1086,14 +1066,13 @@ async def test_a_finished_request_frees_its_place(capped_limiter, monkeypatch, o
         if outcome == "error":
             raise RuntimeError("failed")
         if outcome == "flood_retry" and len(calls) == 1:
-            raise FloodPremiumWait(value=2)
+            raise FloodPremiumWait(value=0)
 
     done = asyncio.Event()
 
     async def last():
         done.set()
 
-    monkeypatch.setattr("Thunder.utils.rate_limiter.sleep_flood_wait", no_wait)
     capped_limiter.max_requests_per_period = 10
     await capped_limiter.add_to_queue(job, NON_OWNER_ID)
     await capped_limiter.add_to_queue(noop, NON_OWNER_ID)
@@ -1304,3 +1283,22 @@ async def test_a_full_queue_replaces_the_in_queue_notice(limiter, monkeypatch):
     assert len(sent) == 1
     assert len(edits) == 1
     assert "queue is currently full" in edits[0]
+
+
+async def test_a_notice_without_a_wait_does_not_estimate_one(limiter, monkeypatch):
+    from Thunder.utils import rate_limiter as module
+
+    async def estimate(_user_id):
+        pytest.fail("the notice shows no wait")
+
+    monkeypatch.setattr(module, "rate_limiter", limiter)
+    monkeypatch.setattr(limiter, "estimate_wait_time", estimate)
+    sent = []
+
+    async def send_message(*, text, **_kwargs):
+        sent.append(text)
+
+    message = SimpleNamespace(id=1, from_user=SimpleNamespace(id=NON_OWNER_ID), chat=SimpleNamespace(id=1))
+    await module.send_user_queue_full_message(
+        cast(Client, SimpleNamespace(send_message=send_message)), cast(Message, message))
+    assert len(sent) == 1

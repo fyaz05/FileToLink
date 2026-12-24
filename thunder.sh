@@ -46,7 +46,7 @@ case "$update_enabled" in
 esac
 # update.py handles a missing checkout itself (it bootstraps from UPSTREAM_REPO).
 if [ -z "${DYNO:-}" ] && [ "$update_enabled" != "0" ]; then
-    "$PYTHON" update.py
+    "$PYTHON" update.py --if-changed
     update_status=$?
     if [ "$update_status" -eq 2 ]; then
         echo "update aborted after dependency changes; repair the environment before restarting" >&2

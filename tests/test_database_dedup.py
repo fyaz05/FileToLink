@@ -67,6 +67,7 @@ def make_db(users_col, preflight_col=None):
     """A Database with no client: only the collection attributes are used."""
     db = Database.__new__(Database)
     db._known_users = TTLCache(60, 4)
+    db._known_users_generation = 0
     db.col = users_col
     for name in ("banned_users_col", "banned_channels_col", "token_col",
                  "authorized_users_col", "restart_message_col", "files_col",
@@ -80,9 +81,12 @@ async def test_deduplicate_users_awaits_the_aggregate_cursor():
     col = FakeCollection(keep_ids=[10, 20])
     db = make_db(col)
 
+    db._known_users.set(30, True)
+
     await db._deduplicate_users()
 
     assert col.deleted_filter == {"_id": {"$nin": [10, 20]}}
+    assert 30 not in db._known_users, "a user removed by the cleanup must be able to register again"
 
 
 async def test_ensure_indexes_recovers_from_duplicate_keys():

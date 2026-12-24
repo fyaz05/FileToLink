@@ -1,4 +1,5 @@
 """Canonical metadata cache invalidation."""
+import asyncio
 import datetime
 import time
 from types import SimpleNamespace
@@ -397,3 +398,35 @@ async def test_a_quick_ingest_does_not_renew_its_claim(monkeypatch):
     assert calls == [
         "get_file_by_unique_id", "acquire_file_ingest_claim", "get_file_by_unique_id",
         "copy", "create_file_record", "release_file_ingest_claim"]
+
+
+async def test_repeated_cancellation_does_not_cancel_a_claim_renewal(monkeypatch):
+    """Regression: a second cancellation reached the database call, which can break its connection."""
+    started, finish = asyncio.Event(), asyncio.Event()
+    outcome = []
+
+    async def renew(*_args, **_kwargs):
+        started.set()
+        try:
+            await finish.wait()
+        except asyncio.CancelledError:
+            outcome.append("cancelled")
+            raise
+        outcome.append("finished")
+        return True
+
+    async def ingest():
+        async with canonical_files._maintain_ingest_claim(UID, "token", 1, time.monotonic()):
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(canonical_files.db, "renew_file_ingest_claim", renew)
+    task = asyncio.create_task(ingest())
+    await started.wait()
+    for _ in range(3):
+        task.cancel()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+    finish.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert outcome == ["finished"]

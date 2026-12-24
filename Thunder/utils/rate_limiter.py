@@ -21,7 +21,6 @@ from Thunder.utils.flood_wait import (
     DEFAULT_MAX_FLOOD_WAIT_SECONDS,
     FLOOD_WAIT_ERRORS,
     flood_wait_seconds,
-    sleep_flood_wait,
     with_flood_retry,
 )
 from Thunder.utils.logger import logger
@@ -237,10 +236,15 @@ class RateLimiter:
         if len(self.user_requests) >= self.max_tracked_keys:
             # Once per pass: a scan per queued request would block the event loop.
             self._drop_stale_users(now)
+        # A waiting request also holds back its user's later ones, which keeps them in order.
+        busy = set(self._running_users)
         for queue, queue_type in ((self.priority_queue, "priority"), (self.request_queue, "regular")):
             for index, request_data in enumerate(queue):
                 user_id = request_data["user_id"]
-                if user_id in self._running_users:
+                if user_id in busy:
+                    continue
+                if request_data.get("not_before", 0) > now:
+                    busy.add(user_id)
                     continue
                 if unlimited or self.is_owner(user_id) or (
                         self._within_limits(user_id, now) and self._can_track(user_id)):
@@ -267,10 +271,8 @@ class RateLimiter:
             await func(*args, **kwargs)
             return
 
-        request_data = {
-            'func': func, 'user_id': user_id, 'args': args, 'kwargs': kwargs,
-            'timestamp': time.time(), 'user_priority': await self.get_user_priority(user_id),
-        }
+        request_data = {'func': func, 'user_id': user_id, 'args': args, 'kwargs': kwargs}
+        is_priority = await self.get_user_priority(user_id) == 'authorized'
 
         async with self.request_lock:
             if self.is_shutdown:
@@ -281,7 +283,7 @@ class RateLimiter:
             if total_queued >= self.max_queue_size:
                 raise QueueFullError("Queue is full")
 
-            if request_data['user_priority'] == 'authorized':
+            if is_priority:
                 self.priority_queue.append(request_data)
                 queue_name = "priority"
             else:
@@ -370,9 +372,7 @@ class RateLimiter:
     async def _retry_after_flood(
         self, e: FloodWait | FloodPremiumWait, request_data: dict, queue_type: str
     ) -> bool:
-        """Sleep out the wait and queue the request again; False when it is dropped."""
-        if self._shutdown:
-            return False
+        """Queue the request again for after the wait; False when it is dropped."""
         user_id = request_data['user_id']
         wait = flood_wait_seconds(e)
         retries = request_data.get('_flood_retries', 0)
@@ -383,9 +383,10 @@ class RateLimiter:
             await self._notify_dropped_request(request_data, user_id)
             return False
         request_data['_flood_retries'] = retries + 1
-        logger.warning(f"{type(e).__name__} for user {user_id}, waiting {wait}s before re-queuing.")
-        await sleep_flood_wait(e, seconds=wait)
-        return not self._shutdown and await self._requeue_request(request_data, queue_type)
+        logger.warning(f"{type(e).__name__} for user {user_id}, retrying in {wait}s.")
+        # Waiting in the queue leaves the slot to other users.
+        request_data['not_before'] = time.time() + wait
+        return await self._requeue_request(request_data, queue_type)
 
     async def _notify_dropped_request(self, request_data: dict, user_id: int) -> None:
         notification_msg = request_data.get("kwargs", {}).get("notification_msg")
@@ -396,7 +397,6 @@ class RateLimiter:
                 lambda: notification_msg.edit_text(
                     "Request could not be processed due to Telegram rate limits. Please try again later."
                 ),
-                max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
             )
         except Exception as notify_err:
             logger.debug(
@@ -521,8 +521,10 @@ async def handle_rate_limited_request(bot: Client, message: Message, handler: Ca
 
 
 async def _notice_text(user_id: int, template: str, **format_kwargs) -> str:
-    wait_estimate = max(1, math.ceil(await rate_limiter.estimate_wait_time(user_id) / 60))
-    return template.format(wait_estimate=wait_estimate, s="s" if wait_estimate > 1 else "", **format_kwargs)
+    if "{wait_estimate}" in template:
+        minutes = max(1, math.ceil(await rate_limiter.estimate_wait_time(user_id) / 60))
+        format_kwargs |= {"wait_estimate": minutes, "s": "s" if minutes > 1 else ""}
+    return template.format(**format_kwargs)
 
 
 async def _send_notification(bot: Client, message: Message, template: str, **format_kwargs):
@@ -542,7 +544,6 @@ async def _send_notification(bot: Client, message: Message, template: str, **for
                     text=text,
                     reply_to_message_id=message.id
                 ),
-                max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
             )
         else:
             logger.debug("Skipping notification for channel message (no from_user)")

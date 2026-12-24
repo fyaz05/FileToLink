@@ -22,7 +22,7 @@ from Thunder.bot import StreamBot, client_bot_ids, client_keys, multi_clients, w
 from Thunder.utils.bot_utils import escape_markdown, get_user, reply, utf16_len
 from Thunder.utils.broadcast import broadcast_message
 from Thunder.utils.database import db
-from Thunder.utils.flood_wait import DEFAULT_MAX_FLOOD_WAIT_SECONDS, with_flood_retry
+from Thunder.utils.flood_wait import with_flood_retry
 from Thunder.utils.human_readable import humanbytes
 from Thunder.utils.logger import LOG_FILE, logger
 from Thunder.utils.messages import (
@@ -397,10 +397,7 @@ async def list_authorized_command(client: Client, message: Message):
     for start in range(0, len(user_ids), 200):
         batch = user_ids[start:start + 200]
         try:
-            fetched = await with_flood_retry(
-                partial(client.get_users, batch),
-                max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
-            )
+            fetched = await with_flood_retry(partial(client.get_users, batch))
             items = fetched if isinstance(fetched, list) else [fetched]
             for tg_user in items:
                 uid = getattr(tg_user, "id", None)

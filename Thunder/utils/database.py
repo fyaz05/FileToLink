@@ -112,6 +112,12 @@ class Database:
             BAN_CACHE_TTL_SECONDS, BAN_CACHE_MAX_ITEMS)
         self._ban_generation = 0
         self._known_users: TTLCache[int, bool] = TTLCache(KNOWN_USER_TTL_SECONDS, KNOWN_USER_MAX_ITEMS)
+        self._known_users_generation = 0
+
+    def _remember_user(self, user_id: int, generation: int) -> None:
+        """Skip an answer that a deletion has overtaken."""
+        if generation == self._known_users_generation:
+            self._known_users.set(user_id, True)
 
     def invalidate_ban_cache(self, target_id: int) -> None:
         self._ban_generation += 1
@@ -140,6 +146,7 @@ class Database:
         if keep_ids:
             result = await self.col.delete_many({"_id": {"$nin": keep_ids}})
             # A user added after the listing may have been deleted; let them register again.
+            self._known_users_generation += 1
             self._known_users.clear()
             if result.deleted_count > 0:
                 logger.warning(f"Deduplicated {result.deleted_count} duplicate user documents.")
@@ -256,13 +263,14 @@ class Database:
     async def add_user(self, user_id: int) -> bool:
         if user_id in self._known_users:
             return False
+        generation = self._known_users_generation
         try:
             result = await self.col.update_one(
                 {'id': user_id},
                 {'$setOnInsert': self.new_user(user_id)},
                 upsert=True
             )
-            self._known_users.set(user_id, True)
+            self._remember_user(user_id, generation)
             if result.upserted_id:
                 logger.debug(f"Added new user {user_id} to database.")
                 return True
@@ -276,10 +284,11 @@ class Database:
         """Read-only existence check. For user registration, use add_user() instead."""
         if user_id in self._known_users:
             return True
+        generation = self._known_users_generation
         try:
             user = await self.col.find_one({'id': user_id}, {'_id': 1})
             if user:
-                self._known_users.set(user_id, True)
+                self._remember_user(user_id, generation)
             return bool(user)
         except Exception as e:
             logger.error(f"Error in is_user_exist for user {user_id}: {e}", exc_info=True)
@@ -337,6 +346,7 @@ class Database:
             try:
                 await self.col.delete_one({'id': user_id})
             finally:
+                self._known_users_generation += 1
                 self._known_users.pop(user_id)
             logger.debug(f"Deleted user {user_id}.")
         except Exception as e:

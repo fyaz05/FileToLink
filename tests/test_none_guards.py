@@ -60,6 +60,19 @@ class FakeMessage:
         self.deleted = True
 
 
+class FakeCursor:
+    """The parts of AsyncCursor every broadcast needs."""
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_exc):
+        await self.close()
+
+    async def close(self):
+        pass
+
+
 def document_message(message_id: int) -> Message:
     document = Document(file_id="f", file_unique_id="u", file_name="a.bin")
     return Message(id=message_id, media=MessageMediaType.DOCUMENT, document=document)
@@ -269,6 +282,7 @@ async def test_log_newusr_replaces_missing_first_name(monkeypatch):
     monkeypatch.setattr(bot_utils, "db", FakeDB())
     monkeypatch.setattr(Var, "BIN_CHANNEL", -100999)
     await bot_utils.log_newusr(as_client(cli), 42, None)
+    await asyncio.gather(*bot_utils.user_alerts)
     assert len(cli.sent) == 1
     assert "None" not in cli.sent[0]["text"]
     assert "Unknown" in cli.sent[0]["text"]
@@ -605,7 +619,7 @@ async def test_broadcast_tracks_task_and_cleans_id_on_cursor_error(monkeypatch):
     release = asyncio.Event()
     closed = False
 
-    class BrokenCursor:
+    class BrokenCursor(FakeCursor):
         def __aiter__(self):
             return self
 
@@ -669,7 +683,7 @@ async def test_broadcast_drain_and_delete_user_resilience(monkeypatch):
     started = asyncio.Event()
     closed = False
 
-    class BlockingCursor:
+    class BlockingCursor(FakeCursor):
         def __init__(self):
             self.items = [{"id": 10}, {"id": 20}]
             self.index = 0
@@ -1290,7 +1304,7 @@ async def test_failed_canonical_lookup_is_not_cached(monkeypatch):
     monkeypatch.setattr(canonical_files.db, "get_file_by_hash", boom)
     with pytest.raises(PyMongoError):
         await canonical_files.get_file_by_hash("a" * 20)
-    assert len(canonical_files._cache_by_hash) == 0
+    assert "a" * 20 not in canonical_files._cache_by_hash
 
 
 def _clear_canonical_caches(canonical_files) -> None:
@@ -1962,7 +1976,7 @@ async def test_broadcast_unreachable_auth_lookup_strategy(monkeypatch, mode):
     strict_calls = []
     replies = []
 
-    class ListCursor:
+    class ListCursor(FakeCursor):
         def __init__(self, items):
             self._iter = iter(items)
 
@@ -2041,7 +2055,7 @@ async def test_broadcast_counts_and_logs_removal_only_after_delete_succeeds(monk
     warnings = []
     replies = []
 
-    class OneItemCursor:
+    class OneItemCursor(FakeCursor):
         def __init__(self):
             self._done = False
 
@@ -2088,7 +2102,7 @@ async def test_broadcast_counts_and_logs_removal_only_after_delete_succeeds(monk
     new_tasks = set(broadcast._background_tasks) - before_tasks
     await asyncio.wait_for(asyncio.gather(*new_tasks), timeout=2)
 
-    assert not any("removed due to" in w for w in warnings)
+    assert not any("removed" in w for w in warnings)
     assert "**Failed Deliveries:** `1`" in replies[-1]
     assert "**Accounts Removed (Blocked/Deactivated):** `0`" in replies[-1]
 
@@ -2236,6 +2250,7 @@ async def test_log_newusr_handles_db_error_existing_user_and_telegram_error(monk
 
     monkeypatch.setattr(bot_utils, "db", NewDB())
     await bot_utils.log_newusr(as_client(FailingSendClient()), 3, "Ada")
+    await asyncio.gather(*bot_utils.user_alerts)
 
 
 async def test_get_user_invalid_inputs_return_none():

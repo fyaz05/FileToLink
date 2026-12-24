@@ -64,6 +64,7 @@ try:
         set_indexes_ok,
     )
     from Thunder.utils import preflight
+    from Thunder.utils.bot_utils import user_alerts
     from Thunder.utils.broadcast import drain_broadcast_tasks
     from Thunder.utils.channel_watch import watch_channel
     from Thunder.utils.commands import set_commands
@@ -83,6 +84,7 @@ try:
         cancel_shortener_close,
         close_shortener,
     )
+    from Thunder.utils.task_utils import cancel_and_join
     from Thunder.vars import CORRECTIONS, Var
 except ConfigError as config_error:
     _config_path = resolve_config_file()
@@ -152,7 +154,7 @@ def schedule_index_ensure(status: dict) -> asyncio.Task[bool]:
     return task
 
 
-async def import_plugins(report=None):
+async def import_plugins(report: preflight.Report) -> int:
     """Load the plugins; a broken one degrades readiness but keeps existing links working."""
     print("╠════════════════════ IMPORTING PLUGINS ════════════════════╣")
     plugins = sorted(glob.glob(PLUGIN_PATH))
@@ -193,11 +195,10 @@ async def import_plugins(report=None):
     )
     if failed_plugins:
         print(f"   ▶ Failed plugins: {', '.join(failed_plugins)}")
-        if report is not None:
-            for name in failed_plugins:
-                report.add(
-                    preflight.WARN,
-                    f"⚠ Plugin {name} could not be loaded; its commands are unavailable. See the log.")
+        for name in failed_plugins:
+            report.add(
+                preflight.WARN,
+                f"⚠ Plugin {name} could not be loaded; its commands are unavailable. See the log.")
 
     # Registration is scheduled on the loop; let it finish before updates can arrive.
     await asyncio.sleep(0)
@@ -211,7 +212,6 @@ async def notify_owner(message: str) -> None:
     await with_flood_retry(
         lambda: StreamBot.send_message(Var.OWNER_ID, message),
         attempts=3,
-        max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
     )
 
 
@@ -352,6 +352,7 @@ async def _cleanup_services(resources: dict) -> None:
             logger.error(f"Background task {task.get_name()} did not stop after cancellation")
 
     await step("broadcast task cleanup", drain_broadcast_tasks)
+    await step("new-user alert cleanup", lambda: cancel_and_join(user_alerts))
     await step("client cleanup", cleanup_clients)
 
     # Early failures happen before the primary is added to multi_clients.
@@ -456,10 +457,7 @@ def start_prewarm() -> preflight.Prewarm:
 
 async def _connect_primary():
     """Connect the primary client, retrying one Telegram rate limit per call."""
-    await with_flood_retry(
-        lambda: StreamBot.start(),
-        max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
-    )
+    await with_flood_retry(lambda: StreamBot.start())
 
     bot_info = getattr(StreamBot, "me", None)
     if bot_info is None:
@@ -592,6 +590,8 @@ async def start_services():
     try:
         return await _start_services(resources)
     finally:
+        # A shutdown someone else asked for must not turn into a restart.
+        arm_restart(None)
         await cleanup_services(resources)
 
 
@@ -890,7 +890,7 @@ if __name__ == "__main__":
         _cancel_and_drain(main_task)
         _close_loop(LOOP)
 
-    if restart_requested():
+    if restart_requested() and not _SIGTERM_RECEIVED:
         print("   ▶ Restarting...", flush=True)
         try:
             exec_restart()

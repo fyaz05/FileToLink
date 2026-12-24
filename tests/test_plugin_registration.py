@@ -69,7 +69,7 @@ def commands_in(filt, depth=0):
 async def main():
     dispatcher = StreamBot.dispatcher
     before = count(dispatcher)
-    imported = await entry.import_plugins()
+    imported = await entry.import_plugins(entry.preflight.Report())
 
     # One task per handler, plus the locks they take; wait for the count to stop
     # moving rather than guessing a number of ticks.

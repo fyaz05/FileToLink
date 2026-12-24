@@ -586,7 +586,7 @@ def test_startup_update_gate(tmp_path, self_update, has_checkout, expect_update)
                             capture_output=True, text=True, timeout=30)
 
     assert result.returncode == 0, result.stderr[-500:]
-    expected = ["update.py", "-m Thunder --check"] if expect_update else ["-m Thunder --check"]
+    expected = ["update.py --if-changed", "-m Thunder --check"] if expect_update else ["-m Thunder --check"]
     assert call_log.read_text(encoding="utf-8").splitlines() == expected
 
 

@@ -16,7 +16,6 @@ from Thunder.utils.bot_utils import safe_delete_message
 from Thunder.utils.database import db
 from Thunder.utils.file_properties import fetch_message, get_fname, get_media, get_uniqid, mime_from_media
 from Thunder.utils.flood_wait import (
-    DEFAULT_MAX_FLOOD_WAIT_SECONDS,
     FLOOD_WAIT_ERRORS,
     Deadline,
     with_flood_retry,
@@ -166,7 +165,6 @@ async def _fetch_canonical_message(record: dict[str, Any]) -> Message | None:
             lambda: fetch_message(
                 StreamBot, int(Var.BIN_CHANNEL), int(canonical_message_id),
                 deadline=deadline),
-            max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
             deadline=deadline,
         )
     except Exception as e:
@@ -404,7 +402,7 @@ async def _maintain_ingest_claim(
         cancelled = False
         while not task.done():
             try:
-                await task
+                await asyncio.shield(task)
             except asyncio.CancelledError:
                 cancelled = True
         if cancelled:

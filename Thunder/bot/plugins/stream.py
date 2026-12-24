@@ -31,13 +31,14 @@ from Thunder.utils.bot_utils import (
     reply_user_err,
     safe_delete_message,
     safe_edit_message,
+    send_to_storage,
     utf16_len,
 )
 from Thunder.utils.canonical_files import get_or_create_canonical_file
 from Thunder.utils.database import db
 from Thunder.utils.decorators import check_banned, get_shortener_status, require_token
 from Thunder.utils.file_properties import fetch_messages, get_media, get_uniqid
-from Thunder.utils.flood_wait import DEFAULT_MAX_FLOOD_WAIT_SECONDS, Deadline, with_flood_retry
+from Thunder.utils.flood_wait import Deadline, with_flood_retry
 from Thunder.utils.force_channel import force_channel_check
 from Thunder.utils.logger import logger
 from Thunder.utils.messages import (
@@ -74,12 +75,12 @@ MESSAGE_DELAY = 0.5
 
 async def fwd_media(m_msg: Message) -> Message | None:
     try:
-        return await with_flood_retry(lambda: m_msg.copy(chat_id=Var.BIN_CHANNEL))
+        return await send_to_storage(lambda: m_msg.copy(chat_id=Var.BIN_CHANNEL))
     except Exception as e:
         if "MEDIA_CAPTION_TOO_LONG" in str(e):
             logger.debug(f"MEDIA_CAPTION_TOO_LONG error, retrying without caption: {e}")
             try:
-                return await with_flood_retry(lambda: m_msg.copy(chat_id=Var.BIN_CHANNEL, caption=""))
+                return await send_to_storage(lambda: m_msg.copy(chat_id=Var.BIN_CHANNEL, caption=""))
             except Exception as retry_error:
                 logger.error(f"Error fwd_media captionless retry: {retry_error}", exc_info=True)
                 return None
@@ -152,13 +153,13 @@ async def send_channel_links(
     )
     try:
         if target_msg:
-            await with_flood_retry(lambda: target_msg.reply_text(
+            await send_to_storage(lambda: target_msg.reply_text(
                 text,
                 disable_web_page_preview=True,
                 quote=True
             ))
         else:
-            await with_flood_retry(lambda: StreamBot.send_message(
+            await send_to_storage(lambda: StreamBot.send_message(
                 chat_id=Var.BIN_CHANNEL,
                 text=text,
                 disable_web_page_preview=True,
@@ -552,7 +553,6 @@ async def process_batch(
             fetch_deadline = Deadline(Var.OPERATION_SETUP_DEADLINE)
             messages = await with_flood_retry(
                 partial(fetch_messages, bot, chat_id, batch_ids, deadline=fetch_deadline),
-                max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
                 deadline=fetch_deadline,
             )
             missing = max(0, len(batch_ids) - len(messages))

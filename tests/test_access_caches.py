@@ -220,3 +220,26 @@ class TestKnownUsers:
         await db.add_user(USER)
         await db.delete_user(USER)
         assert await db.add_user(USER) is True
+
+    @pytest.mark.parametrize("lookup", ["is_user_exist", "add_user"])
+    async def test_a_lookup_overtaken_by_a_deletion_is_not_cached(self, users, monkeypatch, lookup):
+        """Regression: the deleted user stayed cached and was not registered again for an hour."""
+        await db.add_user(USER)
+        db._known_users.clear()
+        answered, resume = asyncio.Event(), asyncio.Event()
+        method = {"is_user_exist": "find_one", "add_user": "update_one"}[lookup]
+        real = getattr(db.col, method)
+
+        async def delayed(*args, **kwargs):
+            result = await real(*args, **kwargs)
+            answered.set()
+            await resume.wait()
+            return result
+
+        monkeypatch.setattr(db.col, method, delayed)
+        pending = asyncio.create_task(getattr(db, lookup)(USER))
+        await answered.wait()
+        await db.delete_user(USER)
+        resume.set()
+        await pending
+        assert await db.add_user(USER) is True

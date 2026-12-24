@@ -5,7 +5,6 @@ says are gone.
 """
 
 import asyncio
-import inspect
 import secrets
 import time
 from functools import partial
@@ -16,7 +15,6 @@ from pyrogram.enums import ParseMode
 from pyrogram.errors import (
     InputUserDeactivated,
     PeerIdInvalid,
-    UserDeactivated,
     UserIsBlocked,
 )
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
@@ -39,7 +37,8 @@ from Thunder.utils.time_format import get_readable_time
 broadcast_ids = {}
 _background_tasks: set[asyncio.Task[None]] = set()
 # Proof that the user is gone. PeerIdInvalid is not: a bot with a new session may not know the user yet.
-_GONE_ERRORS = (InputUserDeactivated, UserDeactivated, UserIsBlocked)
+# UserDeactivated is not either: it reports the bot's own account.
+_GONE_ERRORS = (InputUserDeactivated, UserIsBlocked)
 # Telegram allows about 30 messages per second.
 SEND_INTERVAL_SECONDS = 0.04
 MAX_CONCURRENT_SENDS = 8
@@ -115,18 +114,25 @@ async def _send_to_all(source: Message, cursor: Any, mode: str, stats: dict[str,
         finally:
             slots.release()
 
+    cursor_error: Exception | None = None
     async with asyncio.TaskGroup() as sends:
-        async for user in cursor:
-            user_id = user.get('id') or user.get('user_id')
-            if not user_id:
-                logger.warning("Skipping broadcast recipient with no ID")
-                continue
-            await slots.acquire()
-            if stats["cancelled"]:
-                slots.release()
-                break
-            sends.create_task(send(user_id))
-            await asyncio.sleep(SEND_INTERVAL_SECONDS)
+        try:
+            async for user in cursor:
+                user_id = user.get('id') or user.get('user_id')
+                if not user_id:
+                    logger.warning("Skipping broadcast recipient with no ID")
+                    continue
+                await slots.acquire()
+                if stats["cancelled"]:
+                    slots.release()
+                    break
+                sends.create_task(send(user_id))
+                await asyncio.sleep(SEND_INTERVAL_SECONDS)
+        except Exception as e:
+            # Raised inside the group it would cancel the sends in progress.
+            cursor_error = e
+    if cursor_error is not None:
+        raise cursor_error
 
 
 async def _run_broadcast(
@@ -134,7 +140,8 @@ async def _run_broadcast(
 ) -> None:
     start_time = time.monotonic()
     try:
-        await _send_to_all(source, cursor, mode, stats)
+        async with cursor:
+            await _send_to_all(source, cursor, mode, stats)
         try:
             await with_flood_retry(lambda: status_msg.delete())
         except Exception as e:
@@ -155,16 +162,8 @@ async def _run_broadcast(
             logger.error(f"Failed to send broadcast completion message: {e}", exc_info=True)
     except Exception as e:
         logger.error(f"Broadcast aborted unexpectedly: {e}", exc_info=True)
-        await _edit_status(status_msg, f"❌ **Broadcast Failed:** Unexpected error for mode '{mode}'.")
-    finally:
-        close = getattr(cursor, "close", None)
-        if callable(close):
-            try:
-                result = close()
-                if inspect.isawaitable(result):
-                    await result
-            except Exception:
-                pass
+        await _edit_status(
+            status_msg, f"❌ **Broadcast Failed:** Unexpected error after {stats['success']} deliveries.")
 
 
 async def broadcast_message(client: Client, message: Message, mode: str = "all"):

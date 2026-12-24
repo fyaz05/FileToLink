@@ -1,6 +1,7 @@
 """/restart stops the services first, then replaces the process."""
 import os
 import pathlib
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -73,3 +74,90 @@ def test_exec_restart_uses_the_script_when_it_can_and_keeps_flags(monkeypatch, b
     direct = (sys.executable, [sys.executable, "-m", "Thunder", "--verbose"])
     script = ("/bin/bash", ["bash", str(REPO / "thunder.sh"), "--verbose"])
     assert calls[:3] == [REPO, "flush", script if bash and os.name != "nt" else direct]
+
+
+END_TO_END = r'''
+import asyncio
+import runpy
+import signal
+import socket
+import sys
+from types import SimpleNamespace
+
+with socket.create_server(("127.0.0.1", 0)) as probe:
+    port = probe.getsockname()[1]
+import os
+os.environ.update(PORT=str(port), BIND_ADDRESS="127.0.0.1", FQDN="127.0.0.1", HAS_SSL="False", NO_PORT="False")
+
+import Thunder
+import pyrogram
+
+events = []
+scenario = sys.argv[1]
+
+
+async def start(self):
+    self.me = SimpleNamespace(id=1, username="bot", first_name="Bot")
+    self.is_connected = self.is_initialized = True
+
+
+async def stop(self, *_args, **_kwargs):
+    events.append("stopped")
+    if scenario == "terminated-after-restart":
+        signal.raise_signal(signal.SIGTERM)
+    if scenario == "restart-after-terminated":
+        events.append("accepted" if restart.request_restart() else "refused")
+    self.is_connected = self.is_initialized = False
+
+
+pyrogram.Client.start, pyrogram.Client.stop = start, stop
+
+from Thunder.utils import commands, preflight, restart
+from Thunder.utils.database import db
+
+
+def returns(value):
+    async def call(*_args, **_kwargs):
+        return value
+    return call
+
+
+preflight.check_database = preflight.check_shortener = returns([])
+preflight.verify_configuration = preflight.sample_message_id = returns(None)
+db.get_restart_message = returns(None)
+db.ensure_indexes = returns(True)
+commands.set_commands = returns(False)
+restart.os.execv = lambda _exe, _argv: events.append("replaced")
+real_idle = pyrogram.idle
+
+
+async def idle():
+    if scenario == "restart-after-terminated":
+        asyncio.get_running_loop().call_soon(signal.raise_signal, signal.SIGTERM)
+    else:
+        assert restart.request_restart()
+    await real_idle()
+
+
+pyrogram.idle = idle
+sys.argv = ["Thunder"]
+runpy.run_module("Thunder", run_name="__main__")
+print("EVENTS", events)
+'''
+
+
+@pytest.mark.parametrize(("scenario", "events"), [
+    ("restart", ["stopped", "replaced"]),
+    ("terminated-after-restart", ["stopped"]),
+    ("restart-after-terminated", ["stopped", "refused"]),
+])
+def test_the_running_bot_is_replaced_only_when_nobody_asked_it_to_stop(tmp_path, scenario, events):
+    """Regression: /restart during a service manager's shutdown started the bot again."""
+    env = {**os.environ, "LOG_DIR": str(tmp_path / "logs"), "SESSION_DIR": str(tmp_path / "sessions")}
+    result = subprocess.run(
+        [sys.executable, "-c", END_TO_END, scenario], cwd=REPO, env=env,
+        capture_output=True, timeout=60, encoding="utf-8", errors="replace")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert f"EVENTS {events}" in result.stdout
+    assert "Bot commands could not be set" in result.stdout
+    assert "Bot commands set successfully" not in result.stdout

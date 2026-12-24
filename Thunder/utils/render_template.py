@@ -22,7 +22,6 @@ from Thunder.utils.file_properties import (
     normalize_mime_type,
 )
 from Thunder.utils.flood_wait import (
-    DEFAULT_MAX_FLOOD_WAIT_SECONDS,
     Deadline,
     with_flood_retry,
 )
@@ -143,7 +142,6 @@ async def render_fallback_page(message_id: int, tag: str) -> str:
         message = await with_flood_retry(
             lambda: fetch_message(
                 StreamBot, int(Var.BIN_CHANNEL), message_id, deadline=deadline),
-            max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
             deadline=deadline,
         )
 

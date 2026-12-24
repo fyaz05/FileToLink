@@ -10,7 +10,7 @@ from pyrogram.errors import UserNotParticipant
 from pyrogram.types import Chat, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from Thunder.utils.bot_utils import escape_markdown
-from Thunder.utils.flood_wait import DEFAULT_MAX_FLOOD_WAIT_SECONDS, FLOOD_WAIT_ERRORS, with_flood_retry
+from Thunder.utils.flood_wait import FLOOD_WAIT_ERRORS, with_flood_retry
 from Thunder.utils.logger import logger
 from Thunder.utils.messages import MSG_COMMUNITY_CHANNEL
 from Thunder.utils.ttl_cache import TTLCache
@@ -32,10 +32,7 @@ async def get_force_info(bot: Client):
 
     channel_id = Var.FORCE_CHANNEL_ID
     try:
-        chat = await with_flood_retry(
-            lambda: bot.get_chat(channel_id),
-            max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
-        )
+        chat = await with_flood_retry(lambda: bot.get_chat(channel_id))
         if isinstance(chat, Chat):
             _force_link = chat.invite_link or (f"https://t.me/{chat.username}" if chat.username else None)
             _force_title = chat.title or "Channel"
@@ -56,13 +53,9 @@ async def _reply_join_prompt(client: Client, message: Message) -> None:
                         InlineKeyboardButton("Join", url=link)
                     ]]),
                 ),
-                max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
             )
         else:
-            await with_flood_retry(
-                lambda: message.reply_text("You must join the channel to use this bot."),
-                max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
-            )
+            await with_flood_retry(lambda: message.reply_text("You must join the channel to use this bot."))
     except Exception as reply_error:
         logger.error(f"Failed to send force-channel prompt: {reply_error}", exc_info=True)
 
@@ -82,7 +75,6 @@ async def force_channel_check(client: Client, message: Message):
         member = await with_flood_retry(
             lambda: client.get_chat_member(channel_id, user_id),
             attempts=2,
-            max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
         )
         if member is None:
             logger.error(
@@ -108,7 +100,6 @@ async def force_channel_check(client: Client, message: Message):
                 lambda: message.reply_text(
                     "Unable to verify channel membership right now due to rate limits. Please try again shortly."
                 ),
-                max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
             )
         except Exception as reply_error:
             logger.error(f"Failed to send force-channel error reply: {reply_error}", exc_info=True)
@@ -120,7 +111,6 @@ async def force_channel_check(client: Client, message: Message):
                 lambda: message.reply_text(
                     "An unexpected error occurred while checking channel membership. Please try again."
                 ),
-                max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
             )
         except Exception as reply_error:
             logger.error(f"Failed to send force-channel error reply: {reply_error}", exc_info=True)

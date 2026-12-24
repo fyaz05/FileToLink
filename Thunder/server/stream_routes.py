@@ -244,14 +244,19 @@ def _lookup_errors(label: str) -> Generator[None]:
 
 @contextmanager
 def _remember_dead_token(token: str) -> Generator[None]:
-    """Refuse a fallback token that just failed; remember this one if it fails now."""
-    if _dead_tokens.get(token, False):
-        raise InvalidHash("Fallback token failed recently")
+    """Let _request_token() refuse this fallback token for a while if it fails now."""
     try:
         yield
     except (InvalidHash, FileNotFound, MessageIdInvalid):
         _dead_tokens.set(token, True)
         raise
+
+
+def _request_token(request: web.Request) -> MediaToken:
+    token = parse_media_token(request.match_info["token"])
+    if token.value in _dead_tokens:
+        raise InvalidHash("Fallback token failed recently")
+    return token
 
 
 def _failure_state(cid: int) -> tuple[int, float]:
@@ -1236,7 +1241,7 @@ async def _render_canonical_preview(secure_hash: str) -> web.Response:
 @routes.get(r"/w/{token}/{name:.+}", allow_head=True)
 async def media_preview_page(request: web.Request):
     with _lookup_errors("Preview"):
-        parsed = parse_media_token(request.match_info["token"])
+        parsed = _request_token(request)
         if isinstance(parsed, CanonicalToken):
             return await _render_canonical_preview(parsed.value)
         with _remember_dead_token(parsed.value):
@@ -1326,7 +1331,7 @@ async def _deliver_token_media(
     forced_disposition: Literal["inline", "attachment"],
 ) -> web.StreamResponse:
     with _lookup_errors("Media"):
-        parsed = parse_media_token(request.match_info["token"])
+        parsed = _request_token(request)
     if isinstance(parsed, CanonicalToken):
         return await _deliver_canonical_media(
             request, parsed.value, forced_disposition=forced_disposition
