@@ -29,6 +29,7 @@ from Thunder.utils.bot_utils import (
     log_newusr,
     notify_own,
     reply_user_err,
+    run_in_background,
     safe_delete_message,
     safe_edit_message,
     send_to_storage,
@@ -156,7 +157,6 @@ async def send_channel_links(
             await send_to_storage(lambda: target_msg.reply_text(
                 text,
                 disable_web_page_preview=True,
-                quote=True
             ))
         else:
             await send_to_storage(lambda: StreamBot.send_message(
@@ -187,7 +187,6 @@ async def send_dm_links(bot: Client, user_id: int, links: dict[str, Any], chat_t
 async def send_link(msg: Message, links: dict[str, Any]):
     await with_flood_retry(lambda: msg.reply_text(
         _links_text(links),
-        quote=True,
         parse_mode=enums.ParseMode.MARKDOWN,
         disable_web_page_preview=True,
         reply_markup=get_link_buttons(links)
@@ -216,7 +215,6 @@ async def link_handler(bot: Client, msg: Message, **kwargs):
                 disable_web_page_preview=True,
                 parse_mode=enums.ParseMode.MARKDOWN,
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(MSG_BUTTON_START_CHAT, url=invite_link)]]),
-                quote=True
             ))
             return
 
@@ -247,7 +245,7 @@ async def link_handler(bot: Client, msg: Message, **kwargs):
                 await reply_user_err(message, MSG_ERROR_INVALID_NUMBER)
                 return
 
-        status_msg = await with_flood_retry(lambda: message.reply_text(MSG_PROCESSING_REQUEST, quote=True))
+        status_msg = await with_flood_retry(lambda: message.reply_text(MSG_PROCESSING_REQUEST))
         if num_files == 1:
             await process_single(
                 client,
@@ -275,7 +273,7 @@ async def link_handler(bot: Client, msg: Message, **kwargs):
             await reply_user_err(msg, MSG_ERROR_ANONYMOUS_LINK)
         return
 
-    await handle_rate_limited_request(bot, msg, _actual_link_handler, **kwargs)
+    run_in_background(handle_rate_limited_request(bot, msg, _actual_link_handler, **kwargs))
 
 
 @StreamBot.on_message(
@@ -297,11 +295,11 @@ async def private_receive_handler(bot: Client, msg: Message, **kwargs):
 
         _, status_msg = await asyncio.gather(
             log_newusr(client, message.from_user.id, message.from_user.first_name or ""),
-            with_flood_retry(lambda: message.reply_text(MSG_PROCESSING_FILE, quote=True)),
+            with_flood_retry(lambda: message.reply_text(MSG_PROCESSING_FILE)),
         )
         await process_single(client, message, message, status_msg, shortener_val, notification_msg=notification_msg)
 
-    await handle_rate_limited_request(bot, msg, _actual_private_receive_handler, **kwargs)
+    run_in_background(handle_rate_limited_request(bot, msg, _actual_private_receive_handler, **kwargs))
 
 
 @StreamBot.on_message(
@@ -354,13 +352,13 @@ async def channel_receive_handler(bot: Client, msg: Message):
                 return
             links, stored_msg, bin_message_id = stored
             # Without a new copy the log entry replies to the stored one.
-            await send_channel_links(
+            run_in_background(send_channel_links(
                 links,
                 chat.title or "Unknown Channel",
                 chat_id,
                 target_msg=stored_msg,
                 reply_to_message_id=bin_message_id
-            )
+            ))
 
             try:
                 await with_flood_retry(lambda: message.edit_reply_markup(reply_markup=get_link_buttons(links)))
@@ -388,7 +386,7 @@ async def channel_receive_handler(bot: Client, msg: Message):
         await _actual_channel_receive_handler(bot, msg)
         return
 
-    await handle_rate_limited_request(bot, msg, _actual_channel_receive_handler, rl_user_id=rl_user_id)
+    run_in_background(handle_rate_limited_request(bot, msg, _actual_channel_receive_handler, rl_user_id=rl_user_id))
 
 
 def _request_source(msg: Message) -> tuple[str, int] | None:
@@ -447,12 +445,12 @@ async def process_single(
             await _deliver_links(bot, msg, links, notification_msg)
         source = _request_source(msg)
         if source:
-            await send_channel_links(
+            run_in_background(send_channel_links(
                 links,
                 *source,
                 target_msg=stored_msg,
                 reply_to_message_id=bin_message_id
-            )
+            ))
         if status_msg:
             await safe_delete_message(status_msg)
         return links
@@ -585,7 +583,6 @@ async def process_batch(
         await with_flood_retry(partial(
             msg.reply_text,
             chunk_text,
-            quote=True,
             disable_web_page_preview=True,
             parse_mode=enums.ParseMode.HTML,
         ))

@@ -282,7 +282,7 @@ async def test_log_newusr_replaces_missing_first_name(monkeypatch):
     monkeypatch.setattr(bot_utils, "db", FakeDB())
     monkeypatch.setattr(Var, "BIN_CHANNEL", -100999)
     await bot_utils.log_newusr(as_client(cli), 42, None)
-    await asyncio.gather(*bot_utils.user_alerts)
+    await asyncio.gather(*bot_utils.background_tasks)
     assert len(cli.sent) == 1
     assert "None" not in cli.sent[0]["text"]
     assert "Unknown" in cli.sent[0]["text"]
@@ -381,6 +381,7 @@ async def test_a_link_request_without_a_chat_id_is_ignored(monkeypatch, chat):
     monkeypatch.setattr(stream, "is_admin", not_admin)
     msg = FakeMessage(chat=chat, from_user=User(id=5, first_name="Ada"))
     await stream.link_handler(as_client(object()), as_message(msg))
+    await asyncio.gather(*bot_utils.background_tasks)
     assert msg.replies == []
     assert validate_calls == []
     assert admin_calls == []
@@ -391,6 +392,7 @@ async def test_a_link_request_before_the_client_is_started_is_ignored(monkeypatc
     msg = FakeMessage(chat=Chat(id=-100123, type=ChatType.SUPERGROUP),
                       from_user=User(id=5, first_name="Ada"))
     await stream.link_handler(as_client(FakeClient()), as_message(msg))
+    await asyncio.gather(*bot_utils.background_tasks)
     assert msg.replies == []
 
 
@@ -411,6 +413,7 @@ async def test_a_senderless_link_request_is_refused(monkeypatch, chat_type, repl
     chat = Chat(id=-100123, type=chat_type)
     msg = FakeMessage(chat=chat, sender_chat=chat)
     await stream.link_handler(as_client(FakeClient()), as_message(msg))
+    await asyncio.gather(*bot_utils.background_tasks)
     assert msg.replies == replies
     assert processed == []
 
@@ -431,6 +434,7 @@ async def test_a_channel_post_without_a_chat_id_is_ignored(monkeypatch, chat):
     monkeypatch.setattr(stream, "db", db)
     msg = FakeMessage(chat=chat)
     await stream.channel_receive_handler(as_client(object()), as_message(msg))
+    await asyncio.gather(*bot_utils.background_tasks)
     assert db.checked == []
 
 
@@ -517,6 +521,7 @@ async def test_a_source_without_a_sender_or_a_channel_sends_no_channel_links(mon
     result = await stream.process_single(
         as_client(FakeClient()), as_message(msg), as_message(FakeMessage()),
         None, False, deliver=False)
+    await asyncio.gather(*bot_utils.background_tasks)
     assert result is not None
     assert channel_calls == []
     assert msg.replies == []
@@ -535,6 +540,7 @@ async def test_channel_links_attribute_to_the_request_chat(monkeypatch):
     result = await stream.process_single(
         as_client(FakeClient()), as_message(orig), as_message(FakeMessage()),
         None, False, deliver=False)
+    await asyncio.gather(*bot_utils.background_tasks)
     assert result is not None
     assert channel_calls == [("OrigChan", -100222)]
     assert alerts == []
@@ -561,6 +567,7 @@ async def test_process_single_retries_channel_links_only_once_on_flood_wait(monk
     result = await stream.process_single(
         as_client(FakeClient()), as_message(msg), as_message(FakeMessage()),
         None, False, deliver=False)
+    await asyncio.gather(*bot_utils.background_tasks)
     assert result is not None, "a failed log entry must not cost the links"
     assert stored.attempts == 2
 
@@ -2250,7 +2257,7 @@ async def test_log_newusr_handles_db_error_existing_user_and_telegram_error(monk
 
     monkeypatch.setattr(bot_utils, "db", NewDB())
     await bot_utils.log_newusr(as_client(FailingSendClient()), 3, "Ada")
-    await asyncio.gather(*bot_utils.user_alerts)
+    await asyncio.gather(*bot_utils.background_tasks)
 
 
 async def test_get_user_invalid_inputs_return_none():
@@ -2332,6 +2339,7 @@ async def test_channel_receive_handler_skips_double_forward_when_uniqid_present(
         video_note=None,
     )
     await stream.channel_receive_handler(as_client(FakeClient()), as_message(msg))
+    await asyncio.gather(*bot_utils.background_tasks)
     assert fwd_calls == []
 
 
@@ -2384,6 +2392,7 @@ async def test_channel_receive_handler_skips_gen_links_when_stored_msg_lacks_uni
         video_note=None,
     )
     await stream.channel_receive_handler(as_client(FakeClient()), as_message(msg))
+    await asyncio.gather(*bot_utils.background_tasks)
     assert gen_calls == []
 
 
@@ -2401,6 +2410,7 @@ async def test_private_receive_handler_ignores_anonymous_message(monkeypatch):
     monkeypatch.setattr(stream, "handle_rate_limited_request", run_now)
     msg = FakeMessage(from_user=None, chat=Chat(id=50, type=ChatType.PRIVATE))
     await stream.private_receive_handler(as_client(FakeClient()), as_message(msg))
+    await asyncio.gather(*bot_utils.background_tasks)
     assert called == []
     assert msg.replies == []
 

@@ -59,6 +59,9 @@ def clean_workloads():
             stream_routes._leases.clear()
             stream_routes._dead_tokens.clear()
             stream_routes.reset_selection_state()
+        bot_utils_mod = sys.modules.get("Thunder.utils.bot_utils")
+        if bot_utils_mod is not None:
+            bot_utils_mod.background_tasks.clear()
         rate_limiter_mod = sys.modules.get("Thunder.utils.rate_limiter")
         if rate_limiter_mod is not None:
             rate_limiter_mod.rate_limiter.invalidate_auth_cache()

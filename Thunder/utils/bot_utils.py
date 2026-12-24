@@ -8,7 +8,7 @@ import asyncio
 import hashlib
 import re
 import unicodedata
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from typing import Any
 from urllib.parse import quote
 
@@ -24,6 +24,7 @@ from Thunder.utils.human_readable import humanbytes
 from Thunder.utils.logger import logger
 from Thunder.utils.messages import MSG_BUTTON_GET_HELP, MSG_DC_UNKNOWN, MSG_DC_USER_INFO, MSG_NEW_USER
 from Thunder.utils.shortener import shorten
+from Thunder.utils.task_utils import cancel_and_join
 from Thunder.utils.ttl_cache import TTLCache
 from Thunder.vars import Var
 
@@ -224,8 +225,22 @@ async def safe_delete_message(message: Message, *, attempts: int = 2) -> None:
         logger.error(f"Error deleting message {message.id}: {e}", exc_info=True)
 
 
-# Running alerts, kept so that they are not garbage-collected and shutdown can stop them.
-user_alerts: set[asyncio.Task[None]] = set()
+# Kept so that running tasks are not garbage-collected and shutdown can drain them.
+background_tasks: set[asyncio.Task[None]] = set()
+
+
+def run_in_background(work: Coroutine[Any, Any, None]) -> None:
+    """Do slow work without holding the update worker that commands also need."""
+    task = asyncio.create_task(work)
+    background_tasks.add(task)
+    task.add_done_callback(background_tasks.discard)
+
+
+async def drain_background_tasks(grace: float) -> None:
+    """Let running tasks finish for `grace` seconds, then cancel the rest."""
+    if background_tasks:
+        await asyncio.wait(background_tasks, timeout=grace)
+    await cancel_and_join(background_tasks)
 
 
 async def _alert_new_user(cli: Client, uid: int, fname: str | None) -> None:
@@ -241,16 +256,13 @@ async def _alert_new_user(cli: Client, uid: int, fname: str | None) -> None:
 
 
 async def log_newusr(cli: Client, uid: int, fname: str | None):
-    """Register the user; the storage-channel alert must not delay their reply behind queued uploads."""
     try:
         is_new = await db.add_user(uid)
     except Exception as e:
         logger.error(f"Database error in log_newusr for user {uid}: {e}", exc_info=True)
         return
     if is_new:
-        task = asyncio.create_task(_alert_new_user(cli, uid, fname), name="new_user_alert")
-        user_alerts.add(task)
-        task.add_done_callback(user_alerts.discard)
+        run_in_background(_alert_new_user(cli, uid, fname))
 
 
 async def gen_links(fwd_msg: Message, shortener: bool = True) -> dict[str, str]:
@@ -320,4 +332,4 @@ async def is_admin(cli: Client, chat_id_val: int) -> bool:
 
 
 async def reply(msg: Message, **kwargs):
-    return await with_flood_retry(lambda: msg.reply_text(**kwargs, quote=True, disable_web_page_preview=True))
+    return await with_flood_retry(lambda: msg.reply_text(**kwargs, disable_web_page_preview=True))

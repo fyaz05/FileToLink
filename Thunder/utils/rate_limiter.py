@@ -35,6 +35,8 @@ from Thunder.vars import Var
 
 QUEUE_RECHECK_SECONDS = 0.5
 MAX_CONCURRENT_REQUESTS = 4
+# Requests that never had to queue; more would only wait for the storage channel.
+MAX_CONCURRENT_DIRECT_REQUESTS = 8
 
 
 class QueueFullError(Exception):
@@ -450,6 +452,7 @@ class RateLimiter:
 
 
 rate_limiter = RateLimiter()
+_direct_slots = asyncio.Semaphore(MAX_CONCURRENT_DIRECT_REQUESTS)
 
 
 async def request_executor():
@@ -469,16 +472,10 @@ async def handle_rate_limited_request(bot: Client, message: Message, handler: Ca
         logger.debug("Ignoring request received during rate limiter shutdown.")
         return
 
-    if rate_limiter.is_owner(user_id):
-        logger.debug(f"Owner {user_id} bypassing rate limit.")
-        await handler(bot, message, *args, **kwargs)
-        return
-
     if await rate_limiter.check_limits(user_id, record=True):
-        if rate_limiter.is_shutdown:
-            return
-        logger.debug(f"User {user_id} within rate limits, executing immediately.")
-        await handler(bot, message, *args, **kwargs)
+        async with _direct_slots:
+            if not rate_limiter.is_shutdown:
+                await handler(bot, message, *args, **kwargs)
         return
 
     if rate_limiter.at_user_queue_limit(user_id):

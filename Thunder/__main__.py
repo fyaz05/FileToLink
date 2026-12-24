@@ -64,7 +64,7 @@ try:
         set_indexes_ok,
     )
     from Thunder.utils import preflight
-    from Thunder.utils.bot_utils import user_alerts
+    from Thunder.utils.bot_utils import drain_background_tasks
     from Thunder.utils.broadcast import drain_broadcast_tasks
     from Thunder.utils.channel_watch import watch_channel
     from Thunder.utils.commands import set_commands
@@ -84,7 +84,6 @@ try:
         cancel_shortener_close,
         close_shortener,
     )
-    from Thunder.utils.task_utils import cancel_and_join
     from Thunder.vars import CORRECTIONS, Var
 except ConfigError as config_error:
     _config_path = resolve_config_file()
@@ -352,7 +351,10 @@ async def _cleanup_services(resources: dict) -> None:
             logger.error(f"Background task {task.get_name()} did not stop after cancellation")
 
     await step("broadcast task cleanup", drain_broadcast_tasks)
-    await step("new-user alert cleanup", lambda: cancel_and_join(user_alerts))
+    await step(
+        "background task cleanup",
+        lambda: drain_background_tasks(min(REQUEST_DRAIN_SECONDS, remaining_for_work())),
+    )
     await step("client cleanup", cleanup_clients)
 
     # Early failures happen before the primary is added to multi_clients.

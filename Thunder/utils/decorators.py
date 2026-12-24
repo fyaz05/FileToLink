@@ -42,7 +42,6 @@ async def check_banned(client, message: Message):
                         reason=ban_details.get('reason') or 'Not specified',
                         ban_time=ban_time,
                     ),
-                    quote=True,
                 ),
             )
             logger.debug(f"Blocked banned user {user_id}.")
@@ -51,7 +50,7 @@ async def check_banned(client, message: Message):
     except Exception as e:
         logger.error(f"Error in check_banned; refusing the request: {e}", exc_info=True)
         try:
-            await with_flood_retry(lambda: message.reply_text(MSG_ERROR_GENERIC, quote=True))
+            await with_flood_retry(lambda: message.reply_text(MSG_ERROR_GENERIC))
         except Exception as reply_error:
             logger.error(f"Could not tell the user the ban check failed: {reply_error}", exc_info=True)
         return False
@@ -75,7 +74,7 @@ async def require_token(client, message: Message):
             logger.error(f"Failed to generate temporary token for user {user_id} in require_token: {e}", exc_info=True)
             await with_flood_retry(
                 lambda: message.reply_text(
-                    "Sorry, could not generate an access token link. Please try again later.", quote=True
+                    "Sorry, could not generate an access token link. Please try again later."
                 ),
             )
             return False
@@ -86,7 +85,7 @@ async def require_token(client, message: Message):
             )
             await with_flood_retry(
                 lambda: message.reply_text(
-                    "Sorry, could not generate an access token link. Please try again later.", quote=True
+                    "Sorry, could not generate an access token link. Please try again later."
                 ),
             )
             return False
@@ -95,7 +94,7 @@ async def require_token(client, message: Message):
         if not me or not me.username:
             logger.error(f"Failed to get bot info for user {user_id} in require_token.")
             await with_flood_retry(
-                lambda: message.reply_text("Sorry, an unexpected error occurred. Please try again later.", quote=True),
+                lambda: message.reply_text("Sorry, an unexpected error occurred. Please try again later."),
             )
             return False
         deep_link = f"https://t.me/{me.username}?start={temp_token_string}"
@@ -114,7 +113,6 @@ async def require_token(client, message: Message):
                 reply_markup=InlineKeyboardMarkup([
                     [InlineKeyboardButton("Activate Access", url=short_url)]
                 ]),
-                quote=True,
             ),
         )
         logger.debug(f"Sent temporary token activation link to user {user_id}.")
@@ -124,7 +122,7 @@ async def require_token(client, message: Message):
         try:
             await with_flood_retry(
                 lambda: message.reply_text(
-                    "An error occurred while checking your authorization. Please try again.", quote=True
+                    "An error occurred while checking your authorization. Please try again."
                 ),
             )
         except Exception as inner_e:

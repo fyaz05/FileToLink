@@ -78,6 +78,7 @@ def test_exec_restart_uses_the_script_when_it_can_and_keeps_flags(monkeypatch, b
 
 END_TO_END = r'''
 import asyncio
+import contextlib
 import runpy
 import signal
 import socket
@@ -127,7 +128,14 @@ preflight.verify_configuration = preflight.sample_message_id = returns(None)
 db.get_restart_message = returns(None)
 db.ensure_indexes = returns(True)
 commands.set_commands = returns(False)
-restart.os.execv = lambda _exe, _argv: events.append("replaced")
+
+
+def execv(_exe, _argv):
+    events.append("replaced")
+    raise SystemExit  # The real call never returns.
+
+
+restart.os.execv = execv
 real_idle = pyrogram.idle
 
 
@@ -141,7 +149,8 @@ async def idle():
 
 pyrogram.idle = idle
 sys.argv = ["Thunder"]
-runpy.run_module("Thunder", run_name="__main__")
+with contextlib.suppress(SystemExit):
+    runpy.run_module("Thunder", run_name="__main__")
 print("EVENTS", events)
 '''
 

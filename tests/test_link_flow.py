@@ -70,9 +70,11 @@ def pipeline(monkeypatch):
 
 
 async def process(message, status=None, **kwargs):
-    return await stream.process_single(
+    links = await stream.process_single(
         cast(Client, None), cast(Message, message), cast(Message, message),
         cast(Message, status) if status else None, False, **kwargs)
+    await asyncio.gather(*bot_utils.background_tasks)
+    return links
 
 
 async def test_a_failed_log_entry_does_not_fail_a_finished_link(pipeline):
@@ -126,6 +128,7 @@ async def test_link_on_a_poll_says_there_is_no_file(monkeypatch):
         chat=SimpleNamespace(id=-5, type=ChatType.SUPERGROUP, title="G"),
         reply_to_message=make_message(media="poll"))
     await stream.link_handler(cast(Client, None), cast(Message, message))
+    await asyncio.gather(*bot_utils.background_tasks)
     assert message.replies == [MSG_ERROR_NO_FILE]
 
 
@@ -242,5 +245,26 @@ async def test_a_new_users_start_does_not_wait_for_queued_uploads(monkeypatch):
             common.start_command(cast(Client, SimpleNamespace(send_message=send_message)), cast(Message, message)), 1)
         assert len(message.replies) == 1
         assert alerts == []
-    await asyncio.gather(*bot_utils.user_alerts)
+    await asyncio.gather(*bot_utils.background_tasks)
     assert len(alerts) == 1
+
+
+async def test_a_finished_request_does_not_wait_to_log_itself(pipeline, monkeypatch):
+    """Regression: in a burst every worker waited to log links that users already had."""
+    logged = []
+
+    async def send_message(**kwargs):
+        logged.append(kwargs["reply_to_message_id"])
+
+    gate = asyncio.Lock()
+    monkeypatch.setattr(bot_utils, "_storage_gate", gate)
+    monkeypatch.setattr(stream, "StreamBot", SimpleNamespace(send_message=send_message))
+    message, status = make_message(), make_message()
+    async with gate:
+        links = await asyncio.wait_for(stream.process_single(
+            cast(Client, None), cast(Message, message), cast(Message, message), cast(Message, status), False), 1)
+        assert links is not None
+        assert status.deleted
+        assert logged == []
+    await asyncio.gather(*bot_utils.background_tasks)
+    assert logged == [RECORD["canonical_message_id"]]

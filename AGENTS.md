@@ -64,6 +64,7 @@ Container runs use uid `10001` without a build toolchain; `.dockerignore` exclud
 - Keep the event loop non-blocking: use async I/O (or `asyncio.to_thread()` for sync libraries) and `asyncio.sleep()`.
 - Wrap Telegram calls in `with_flood_retry(lambda: ...)` (or `functools.partial(...)` in loops; `Thunder/utils/flood_wait.py`), never a pre-built coroutine object; use `sleep_flood_wait(e)` only without retries.
 - Send to the storage channel through `send_to_storage()` (`Thunder/utils/bot_utils.py`), which allows one message at a time.
+- Start slow handlers with `run_in_background()` (`Thunder/utils/bot_utils.py`), so commands keep their update workers.
 - Route user/media handlers through `handle_rate_limited_request()` (`Thunder/utils/rate_limiter.py`).
 - Log exceptions with `logger.error(..., exc_info=True)`.
 - Keep all text lean and to the point: comments, docstrings, docs, logs, errors, test names/messages, and config comments must state only what is necessary; remove the rest.

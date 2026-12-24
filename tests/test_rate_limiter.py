@@ -14,6 +14,7 @@ from pyrogram.client import Client
 from pyrogram.errors import FloodPremiumWait
 from pyrogram.types import Message
 
+from Thunder.utils import bot_utils
 from Thunder.utils.rate_limiter import (
     QueueFullError,
     RateLimiter,
@@ -911,6 +912,7 @@ async def send_link_command(limiter, monkeypatch, *, user_id, count, error=None)
         from_user=SimpleNamespace(id=user_id),
         reply_to_message=SimpleNamespace(id=5, document=object()))
     await stream.link_handler(cast(Client, SimpleNamespace()), cast(Message, message))
+    await asyncio.gather(*bot_utils.background_tasks)
     return batches
 
 
@@ -1050,6 +1052,7 @@ async def test_a_signed_channel_post_counts_as_the_channel(capped_limiter, monke
         chat=SimpleNamespace(id=-100123))
     for _ in range(3):
         await stream.channel_receive_handler(cast(Client, SimpleNamespace()), cast(Message, post))
+        await asyncio.gather(*bot_utils.background_tasks)
     assert capped_limiter.user_queue_counts == {-100123: 3}
 
 
@@ -1302,3 +1305,47 @@ async def test_a_notice_without_a_wait_does_not_estimate_one(limiter, monkeypatc
     await module.send_user_queue_full_message(
         cast(Client, SimpleNamespace(send_message=send_message)), cast(Message, message))
     assert len(sent) == 1
+
+
+async def test_waiting_requests_do_not_hold_the_update_worker(limiter, monkeypatch):
+    """Regression: a burst of files kept every worker, so /ping waited until the uploads were done."""
+    from Thunder.bot.plugins import stream
+    from Thunder.utils import rate_limiter as module
+
+    limiter.enabled = False
+    release = asyncio.Event()
+    running = peak = 0
+
+    async def validate(*_args):
+        nonlocal running, peak
+        running += 1
+        peak = max(peak, running)
+        await release.wait()
+        running -= 1
+
+    monkeypatch.setattr(module, "rate_limiter", limiter)
+    monkeypatch.setattr(module, "_direct_slots", asyncio.Semaphore(module.MAX_CONCURRENT_DIRECT_REQUESTS))
+    monkeypatch.setattr(stream, "validate_request_common", validate)
+    message = SimpleNamespace(id=1, from_user=SimpleNamespace(id=NON_OWNER_ID), chat=SimpleNamespace(id=1))
+    async with asyncio.timeout(1):
+        for _ in range(20):
+            await stream.private_receive_handler(cast(Client, None), cast(Message, message))
+    await asyncio.sleep(0.05)
+    assert peak == module.MAX_CONCURRENT_DIRECT_REQUESTS
+    release.set()
+    await asyncio.gather(*bot_utils.background_tasks)
+    assert running == 0
+
+
+async def test_shutdown_lets_background_work_finish_then_cancels_the_rest():
+    finished = []
+
+    async def work(name, seconds):
+        await asyncio.sleep(seconds)
+        finished.append(name)
+
+    bot_utils.run_in_background(work("short", 0.01))
+    bot_utils.run_in_background(work("long", 30))
+    await asyncio.wait_for(bot_utils.drain_background_tasks(0.2), 2)
+    assert finished == ["short"]
+    assert not bot_utils.background_tasks
