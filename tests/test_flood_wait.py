@@ -1,10 +1,16 @@
 """FloodWait policy: sleep the integer wait, retry once by default, re-raise after `attempts`."""
+import os
+import pathlib
+import subprocess
+import sys
 from typing import cast
 
 import pytest
 from pyrogram.errors import FloodPremiumWait, FloodWait
 
 from Thunder.utils import flood_wait
+
+REPO = pathlib.Path(__file__).resolve().parent.parent
 
 
 @pytest.fixture
@@ -302,3 +308,23 @@ def test_the_budget_rejects_non_finite_and_clamps_negative_waits():
 
     assert budget.claim(-15) is True
     assert (budget.retries, budget.total_wait) == (1, 0.0)
+
+
+async def test_long_waits_are_refused_by_default(sleeps):
+    """Regression: calls without a limit could hold a worker for as long as Telegram asked."""
+    async def call():
+        raise FloodWait(value=3600)
+
+    with pytest.raises(FloodWait):
+        await flood_wait.with_flood_retry(call)
+    assert sleeps == []
+
+
+def test_the_library_leaves_long_waits_to_the_bot():
+    """Regression: at 600 the library slept out every wait the 300 s limit was meant to refuse."""
+    env = {key: value for key, value in os.environ.items() if key != "SLEEP_THRESHOLD"}
+    result = subprocess.run(
+        [sys.executable, "-c", "from Thunder.vars import Var; print(Var.SLEEP_THRESHOLD)"],
+        cwd=REPO, env=env, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    assert int(result.stdout) < flood_wait.DEFAULT_MAX_FLOOD_WAIT_SECONDS

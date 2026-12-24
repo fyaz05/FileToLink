@@ -9,10 +9,14 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
+from typing import cast
 
 import minijinja
 import pytest
+from aiohttp import web
 
+from Thunder.server.exceptions import InvalidHash
 from Thunder.utils import render_template
 
 TEMPLATE_DIR = Path(__file__).resolve().parent.parent / "Thunder" / "template"
@@ -680,3 +684,21 @@ console.log(JSON.stringify({
 """
     )
     assert labels == {"copy": "Copy Link", "download": "Download"}
+
+
+async def test_a_dead_fallback_page_costs_one_telegram_lookup(monkeypatch):
+    """Regression: every visit to a dead /w/ link asked Telegram again."""
+    from Thunder.server import stream_routes
+
+    lookups = []
+
+    async def missing(message_id, _tag):
+        lookups.append(message_id)
+        raise InvalidHash("Message not found")
+
+    monkeypatch.setattr(stream_routes, "render_fallback_page", missing)
+    request = cast(web.Request, SimpleNamespace(match_info={"token": "77-deadbeef"}))
+    for _ in range(3):
+        with pytest.raises(web.HTTPNotFound):
+            await stream_routes.media_preview_page(request)
+    assert lookups == [77]

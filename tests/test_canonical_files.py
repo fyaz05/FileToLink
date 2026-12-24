@@ -1,6 +1,7 @@
 """Canonical metadata cache invalidation."""
 import asyncio
 import datetime
+import time
 from types import SimpleNamespace
 from typing import cast
 
@@ -25,9 +26,6 @@ def make_record(*, message_id=77, updated_at=datetime.datetime(2026, 1, 1, tzinf
         "mime_type": "video/mp4",
         "file_size": 1234,
         "created_at": datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC),
-        "last_seen_at": datetime.datetime(2026, 1, 1, tzinfo=datetime.UTC),
-        "seen_count": 1,
-        "reuse_count": 0,
     }
     if updated_at is not None:
         record["updated_at"] = updated_at
@@ -39,28 +37,21 @@ def clean_canonical_cache():
     def clear():
         canonical_files._cache_by_unique_id.clear()
         canonical_files._cache_by_hash.clear()
-        canonical_files._cache_by_message_id.clear()
-        canonical_files._pending_touches.clear()
-        if canonical_files._flush_task is not None:
-            canonical_files._flush_task.cancel()
-            canonical_files._flush_task = None
 
     clear()
     yield
     clear()
 
 
-async def test_replacing_a_record_evicts_the_old_message_id_key():
+async def test_a_newer_record_replaces_the_cached_one():
     old = make_record(message_id=77)
     new = make_record(message_id=88, updated_at=datetime.datetime(2026, 1, 2, tzinfo=datetime.UTC))
 
     canonical_files._remember(old)
     canonical_files._remember(new)
 
-    assert canonical_files._cache_by_unique_id[UID][1] is new
-    assert canonical_files._cache_by_hash[HASH][1] is new
-    assert canonical_files._cache_by_message_id.get(77) is None
-    assert canonical_files._cache_get(canonical_files._cache_by_message_id, 88) is new
+    assert canonical_files._cache_by_unique_id.get(UID, None) is new
+    assert canonical_files._cache_by_hash.get(HASH, None) is new
 
 
 async def test_late_old_lookup_does_not_roll_back_the_new_record():
@@ -72,9 +63,8 @@ async def test_late_old_lookup_does_not_roll_back_the_new_record():
     returned = canonical_files._remember(old)
 
     assert returned is new
-    assert canonical_files._cache_by_unique_id[UID][1] is new
-    assert canonical_files._cache_by_hash[HASH][1] is new
-    assert canonical_files._cache_by_message_id.get(77) is None
+    assert canonical_files._cache_by_unique_id.get(UID, None) is new
+    assert canonical_files._cache_by_hash.get(HASH, None) is new
 
 
 async def test_legacy_record_without_updated_at_cannot_override_a_replacement():
@@ -84,22 +74,7 @@ async def test_legacy_record_without_updated_at_cannot_override_a_replacement():
     canonical_files._remember(old)
     canonical_files._remember(new)
     assert canonical_files._remember(old) is new
-    assert canonical_files._cache_by_hash[HASH][1] is new
-    assert canonical_files._cache_by_message_id.get(77) is None
-
-
-async def test_replaced_message_id_lookup_does_not_serve_the_old_record(monkeypatch):
-    async def missing(_message_id):
-        return None
-
-    monkeypatch.setattr(canonical_files.db, "get_file_by_message_id", missing)
-    old = make_record(message_id=77)
-    new = make_record(message_id=88, updated_at=datetime.datetime(2026, 1, 2, tzinfo=datetime.UTC))
-    canonical_files._remember(old)
-    canonical_files._remember(new)
-
-    assert await canonical_files.get_file_by_message_id(77) is None
-    assert await canonical_files.get_file_by_hash(HASH) is new
+    assert canonical_files._cache_by_hash.get(HASH, None) is new
 
 
 async def test_forget_does_not_drop_a_newer_record():
@@ -110,9 +85,8 @@ async def test_forget_does_not_drop_a_newer_record():
 
     canonical_files._forget(old)
 
-    assert canonical_files._cache_by_unique_id[UID][1] is new
-    assert canonical_files._cache_by_hash[HASH][1] is new
-    assert canonical_files._cache_get(canonical_files._cache_by_message_id, 88) is new
+    assert canonical_files._cache_by_unique_id.get(UID, None) is new
+    assert canonical_files._cache_by_hash.get(HASH, None) is new
 
 
 async def test_stale_record_recached_after_eviction_is_removed_on_replacement():
@@ -124,9 +98,8 @@ async def test_stale_record_recached_after_eviction_is_removed_on_replacement():
 
     canonical_files._remember(new)
 
-    assert canonical_files._cache_by_unique_id[UID][1] is new
-    assert canonical_files._cache_by_hash[HASH][1] is new
-    assert canonical_files._cache_by_message_id.get(77) is None
+    assert canonical_files._cache_by_unique_id.get(UID, None) is new
+    assert canonical_files._cache_by_hash.get(HASH, None) is new
 
 
 async def test_replacement_merge_advances_updated_at():
@@ -174,19 +147,16 @@ async def test_same_millisecond_replacement_cannot_be_rolled_back():
     canonical_files._remember(merged)
 
     assert canonical_files._remember(existing) is merged
-    assert canonical_files._cache_by_hash[HASH][1] is merged
-    assert canonical_files._cache_by_message_id.get(77) is None
+    assert canonical_files._cache_by_hash.get(HASH, None) is merged
 
 
 async def test_expired_sibling_cache_entry_is_not_reused(monkeypatch):
     record = make_record(
         updated_at=datetime.datetime(2026, 1, 1, 0, 0, 0, 500999, tzinfo=datetime.UTC))
     canonical_files._remember(record)
-    loop = asyncio.get_running_loop()
-    expired = loop.time() - canonical_files._CACHE_TTL_SECONDS - 1
-    canonical_files._cache_by_unique_id[UID] = (expired, record)
-    canonical_files._cache_by_hash[HASH] = (expired, record)
-    canonical_files._cache_by_message_id[77] = (expired, record)
+    expired = time.monotonic() - 1
+    canonical_files._cache_by_unique_id._items[UID] = (expired, record)
+    canonical_files._cache_by_hash._items[HASH] = (expired, record)
 
     # BSON truncates to milliseconds and returns naive UTC.
     db_record = bson.decode(bson.encode(record))
@@ -204,7 +174,7 @@ async def test_expired_sibling_cache_entry_is_not_reused(monkeypatch):
     assert calls == [HASH]
     assert first is db_record
     assert second is db_record
-    assert canonical_files._cache_by_hash[HASH][1] is db_record
+    assert canonical_files._cache_by_hash.get(HASH, None) is db_record
 
 
 async def test_equal_timestamp_replacement_cannot_be_rolled_back():
@@ -215,14 +185,13 @@ async def test_equal_timestamp_replacement_cannot_be_rolled_back():
     canonical_files._remember(new)
 
     assert canonical_files._remember(old) is new
-    assert canonical_files._cache_by_hash[HASH][1] is new
-    assert canonical_files._cache_by_message_id.get(77) is None
+    assert canonical_files._cache_by_hash.get(HASH, None) is new
 
 
 async def test_equal_timestamp_same_record_repopulates_evicted_sibling_cache(monkeypatch):
     record = make_record(updated_at=datetime.datetime(2026, 1, 1, 0, 0, 0, 123000, tzinfo=datetime.UTC))
     canonical_files._remember(record)
-    canonical_files._cache_by_hash.pop(HASH, None)
+    canonical_files._cache_by_hash.pop(HASH)
     calls = []
 
     async def fake_get_by_hash(public_hash):
@@ -242,8 +211,7 @@ async def test_older_incoming_record_repopulates_missing_hash_cache(monkeypatch)
     old = make_record(message_id=77)
     new = make_record(message_id=88, updated_at=datetime.datetime(2026, 1, 2, tzinfo=datetime.UTC))
     canonical_files._remember(new)
-    original_ts = canonical_files._cache_by_unique_id[UID][0]
-    canonical_files._cache_by_hash.pop(HASH, None)
+    canonical_files._cache_by_hash.pop(HASH)
     calls = []
 
     async def fake_get_by_hash(public_hash):
@@ -258,50 +226,7 @@ async def test_older_incoming_record_repopulates_missing_hash_cache(monkeypatch)
     assert calls == [HASH]
     assert first is new
     assert second is new
-    assert canonical_files._cache_by_hash[HASH] == (original_ts, new)
-    assert canonical_files._cache_by_message_id.get(77) is None
-
-
-async def test_pending_touches_flush_fifo(monkeypatch):
-    calls = []
-
-    async def fake_touch(public_hash, *, reused=False):
-        calls.append((public_hash, reused))
-
-    monkeypatch.setattr(canonical_files.db, "touch_file_record", fake_touch)
-    for public_hash, reused in (("h1", False), ("h2", True), ("h3", False), ("h1", True)):
-        canonical_files.schedule_touch_file_record({"public_hash": public_hash}, reused=reused)
-
-    await canonical_files.drain_background_touch_tasks()
-
-    assert calls == [("h1", True), ("h2", True), ("h3", False)]
-    assert canonical_files._pending_touches == {}
-
-
-async def test_flush_pending_touches_cancelled_mid_flush_keeps_remaining_items(monkeypatch):
-    calls = []
-    started = asyncio.Event()
-
-    async def slow_touch(public_hash, *, reused=False):
-        calls.append((public_hash, reused))
-        if public_hash == "h1":
-            started.set()
-            await asyncio.Event().wait()
-
-    monkeypatch.setattr(canonical_files, "_FLUSH_DELAY_SECONDS", 0)
-    monkeypatch.setattr(canonical_files.db, "touch_file_record", slow_touch)
-    canonical_files._pending_touches.update({"h1": True, "h2": False})
-
-    task = asyncio.create_task(canonical_files._flush_pending_touches())
-    canonical_files._flush_task = task
-    await asyncio.wait_for(started.wait(), timeout=1)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-
-    assert calls == [("h1", True)]
-    assert list(canonical_files._pending_touches.items()) == [("h2", False), ("h1", True)]
-    assert canonical_files._flush_task is None
+    assert canonical_files._cache_by_hash.get(HASH, None) is new
 
 
 def make_media_message(message_id: int = 10, *, on_delete=None):
@@ -351,8 +276,8 @@ async def test_transient_validation_error_preserves_cached_record_without_recopy
     source = cast(Message, make_media_message(10))
 
     assert await canonical_files.get_or_create_canonical_file(source, forbid_copy) == (None, None, True)
-    assert canonical_files._cache_by_unique_id[UID][1] is record
-    assert canonical_files._cache_by_hash[HASH][1] is record
+    assert canonical_files._cache_by_unique_id.get(UID, None) is record
+    assert canonical_files._cache_by_hash.get(HASH, None) is record
 
 
 async def test_duplicate_key_preserves_stored_message_when_competing_record_unconfirmed(monkeypatch):
@@ -392,28 +317,6 @@ async def test_duplicate_key_preserves_stored_message_when_competing_record_unco
 
     assert result == (None, stored, False)
     assert deleted == []
-
-
-async def test_flush_pending_touches_cancelled_while_sleeping_propagates_without_flushing(monkeypatch):
-    calls = []
-
-    async def record_touch(public_hash, *, reused=False):
-        calls.append((public_hash, reused))
-
-    monkeypatch.setattr(canonical_files, "_FLUSH_DELAY_SECONDS", 60)
-    monkeypatch.setattr(canonical_files.db, "touch_file_record", record_touch)
-    canonical_files._pending_touches.update({"h1": True, "h2": False})
-
-    task = asyncio.create_task(canonical_files._flush_pending_touches())
-    canonical_files._flush_task = task
-    await asyncio.sleep(0)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
-
-    assert calls == []
-    assert list(canonical_files._pending_touches.items()) == [("h1", True), ("h2", False)]
-    assert canonical_files._flush_task is None
 
 
 @pytest.mark.parametrize("delete_error", [None, RuntimeError("delete failed")])
@@ -469,3 +372,61 @@ async def test_duplicate_key_deletes_stored_message_when_competing_record_confir
 
     assert result == (competing, None, True)
     assert deleted == [True]
+
+
+async def test_a_quick_ingest_does_not_renew_its_claim(monkeypatch):
+    """A claim cannot be taken before it expires, so a fresh one needs no confirmation."""
+    calls = []
+
+    def record(name, result):
+        async def call(*_args, **_kwargs):
+            calls.append(name)
+            return result
+        return call
+
+    for name, result in {
+        "get_file_by_unique_id": None, "acquire_file_ingest_claim": (True, "token"),
+        "renew_file_ingest_claim": True, "create_file_record": None, "release_file_ingest_claim": True,
+    }.items():
+        monkeypatch.setattr(canonical_files.db, name, record(name, result))
+    stored = cast(Message, make_media_message(99))
+
+    result = await canonical_files.get_or_create_canonical_file(
+        cast(Message, make_media_message(10)), record("copy", stored))
+
+    assert result[1] is stored
+    assert calls == [
+        "get_file_by_unique_id", "acquire_file_ingest_claim", "get_file_by_unique_id",
+        "copy", "create_file_record", "release_file_ingest_claim"]
+
+
+async def test_repeated_cancellation_does_not_cancel_a_claim_renewal(monkeypatch):
+    """Regression: a second cancellation reached the database call, which can break its connection."""
+    started, finish = asyncio.Event(), asyncio.Event()
+    outcome = []
+
+    async def renew(*_args, **_kwargs):
+        started.set()
+        try:
+            await finish.wait()
+        except asyncio.CancelledError:
+            outcome.append("cancelled")
+            raise
+        outcome.append("finished")
+        return True
+
+    async def ingest():
+        async with canonical_files._maintain_ingest_claim(UID, "token", 1, time.monotonic()):
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(canonical_files.db, "renew_file_ingest_claim", renew)
+    task = asyncio.create_task(ingest())
+    await started.wait()
+    for _ in range(3):
+        task.cancel()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+    finish.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert outcome == ["finished"]

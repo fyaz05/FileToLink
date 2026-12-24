@@ -15,7 +15,7 @@ os.environ.setdefault("BOT_TOKEN", "123456:AA" + "x" * 30)
 os.environ.setdefault("BIN_CHANNEL", "-1001234567890")
 os.environ.setdefault("OWNER_ID", "123456")
 os.environ.setdefault("DATABASE_URL", "mongodb://localhost:27017/thunder_test")
-os.environ.setdefault("NAME", "thunder_test")
+os.environ.setdefault("DATABASE_NAME", "thunder_test")
 
 # Isolate logs, sessions, and config from the repo and host.
 _test_state_dir = tempfile.mkdtemp(prefix="thunder_test_state_")
@@ -57,13 +57,18 @@ def clean_workloads():
         if stream_routes is not None:
             stream_routes.streamers.clear()
             stream_routes._leases.clear()
+            stream_routes._dead_tokens.clear()
             stream_routes.reset_selection_state()
+        bot_utils_mod = sys.modules.get("Thunder.utils.bot_utils")
+        if bot_utils_mod is not None:
+            bot_utils_mod.background_tasks.clear()
         rate_limiter_mod = sys.modules.get("Thunder.utils.rate_limiter")
         if rate_limiter_mod is not None:
             rate_limiter_mod.rate_limiter.invalidate_auth_cache()
         database_mod = sys.modules.get("Thunder.utils.database")
         if database_mod is not None:
             database_mod.db._ban_cache.clear()
+            database_mod.db._known_users.clear()
         force_channel_mod = sys.modules.get("Thunder.utils.force_channel")
         if force_channel_mod is not None:
             force_channel_mod._member_cache.clear()

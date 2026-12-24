@@ -7,7 +7,7 @@ refusal and returns falsy so the caller stops.
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from Thunder.utils.database import db
-from Thunder.utils.flood_wait import DEFAULT_MAX_FLOOD_WAIT_SECONDS, with_flood_retry
+from Thunder.utils.flood_wait import with_flood_retry
 from Thunder.utils.logger import logger
 from Thunder.utils.messages import (
     MSG_DECORATOR_BANNED,
@@ -42,9 +42,7 @@ async def check_banned(client, message: Message):
                         reason=ban_details.get('reason') or 'Not specified',
                         ban_time=ban_time,
                     ),
-                    quote=True,
                 ),
-                max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
             )
             logger.debug(f"Blocked banned user {user_id}.")
             return False
@@ -52,10 +50,7 @@ async def check_banned(client, message: Message):
     except Exception as e:
         logger.error(f"Error in check_banned; refusing the request: {e}", exc_info=True)
         try:
-            await with_flood_retry(
-                lambda: message.reply_text(MSG_ERROR_GENERIC, quote=True),
-                max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
-            )
+            await with_flood_retry(lambda: message.reply_text(MSG_ERROR_GENERIC))
         except Exception as reply_error:
             logger.error(f"Could not tell the user the ban check failed: {reply_error}", exc_info=True)
         return False
@@ -79,9 +74,8 @@ async def require_token(client, message: Message):
             logger.error(f"Failed to generate temporary token for user {user_id} in require_token: {e}", exc_info=True)
             await with_flood_retry(
                 lambda: message.reply_text(
-                    "Sorry, could not generate an access token link. Please try again later.", quote=True
+                    "Sorry, could not generate an access token link. Please try again later."
                 ),
-                max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
             )
             return False
 
@@ -91,21 +85,16 @@ async def require_token(client, message: Message):
             )
             await with_flood_retry(
                 lambda: message.reply_text(
-                    "Sorry, could not generate an access token link. Please try again later.", quote=True
+                    "Sorry, could not generate an access token link. Please try again later."
                 ),
-                max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
             )
             return False
 
-        me = getattr(client, "me", None) or await with_flood_retry(
-            lambda: client.get_me(),
-            max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
-        )
+        me = getattr(client, "me", None) or await with_flood_retry(lambda: client.get_me())
         if not me or not me.username:
             logger.error(f"Failed to get bot info for user {user_id} in require_token.")
             await with_flood_retry(
-                lambda: message.reply_text("Sorry, an unexpected error occurred. Please try again later.", quote=True),
-                max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
+                lambda: message.reply_text("Sorry, an unexpected error occurred. Please try again later."),
             )
             return False
         deep_link = f"https://t.me/{me.username}?start={temp_token_string}"
@@ -124,9 +113,7 @@ async def require_token(client, message: Message):
                 reply_markup=InlineKeyboardMarkup([
                     [InlineKeyboardButton("Activate Access", url=short_url)]
                 ]),
-                quote=True,
             ),
-            max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
         )
         logger.debug(f"Sent temporary token activation link to user {user_id}.")
         return False
@@ -135,9 +122,8 @@ async def require_token(client, message: Message):
         try:
             await with_flood_retry(
                 lambda: message.reply_text(
-                    "An error occurred while checking your authorization. Please try again.", quote=True
+                    "An error occurred while checking your authorization. Please try again."
                 ),
-                max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
             )
         except Exception as inner_e:
             logger.error(f"Failed to send error message to user in require_token: {inner_e}", exc_info=True)
@@ -173,10 +159,7 @@ async def owner_only(client, update):
 
         if not user or user.id != Var.OWNER_ID:
             if hasattr(update, 'answer'):
-                await with_flood_retry(
-                    lambda: update.answer(MSG_ERROR_UNAUTHORIZED, show_alert=True),
-                    max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
-                )
+                await with_flood_retry(lambda: update.answer(MSG_ERROR_UNAUTHORIZED, show_alert=True))
             logger.warning(f"Unauthorized access attempt by {user.id if user else 'unknown'} to owner_only function.")
             return False
 
@@ -185,10 +168,7 @@ async def owner_only(client, update):
         logger.error(f"Error in owner_only: {e}", exc_info=True)
         try:
             if hasattr(update, 'answer'):
-                await with_flood_retry(
-                    lambda: update.answer("An error occurred. Please try again.", show_alert=True),
-                    max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
-                )
+                await with_flood_retry(lambda: update.answer("An error occurred. Please try again.", show_alert=True))
         except Exception as inner_e:
             logger.error(f"Failed to send error answer in owner_only: {inner_e}", exc_info=True)
         return False

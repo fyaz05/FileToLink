@@ -68,9 +68,6 @@ async def cleanup_clients():
 async def shutdown():
     calls.append("limiter")
 
-async def drain():
-    calls.append("touches")
-
 async def close():
     calls.append("database")
 
@@ -79,7 +76,6 @@ async def close_shortener():
 
 entry.rate_limiter.shutdown = shutdown
 entry.cleanup_clients = cleanup_clients
-entry.drain_background_touch_tasks = drain
 entry.close_shortener = close_shortener
 entry.db.close = close
 entry.StreamBot = Client()
@@ -95,7 +91,7 @@ async def main():
     task = asyncio.create_task(worker(), name="keepalive_task")
     await asyncio.sleep(0)
     await entry.cleanup_services({"app_runner": Runner(), "background_tasks": [task]})
-    assert calls == ["runner", "limiter", "task", "clients", "primary", "touches", "shortener", "database"], calls
+    assert calls == ["runner", "limiter", "task", "clients", "primary", "shortener", "database"], calls
     assert task.cancelled()
     print("CLEANUP_OK")
 
@@ -132,9 +128,6 @@ async def cleanup_clients():
 async def shutdown():
     calls.append("limiter")
 
-async def drain():
-    calls.append("touches")
-
 async def close():
     calls.append("database")
 
@@ -142,11 +135,10 @@ entry.StreamBot = Client()
 entry.asyncio.sleep = no_sleep
 entry.cleanup_clients = cleanup_clients
 entry.rate_limiter.shutdown = shutdown
-entry.drain_background_touch_tasks = drain
 entry.db.close = close
 
 entry.LOOP.run_until_complete(entry.cleanup_services({"app_runner": None, "background_tasks": []}))
-assert calls == ["limiter", "clients", "stop", "stop", "stop", "touches", "database"], calls
+assert calls == ["limiter", "clients", "stop", "stop", "stop", "database"], calls
 from Thunder.utils.logger import listener
 listener.stop()
 entry.LOOP.close()
@@ -178,7 +170,6 @@ entry.StreamBot = Client()
 entry.asyncio.sleep = no_sleep
 entry.cleanup_clients = noop
 entry.rate_limiter.shutdown = noop
-entry.drain_background_touch_tasks = noop
 entry.db.close = noop
 
 entry.LOOP.run_until_complete(entry.cleanup_services({"app_runner": None, "background_tasks": []}))
@@ -209,9 +200,6 @@ async def cleanup_clients():
 async def shutdown():
     calls.append("limiter")
 
-async def drain():
-    calls.append("touches")
-
 async def close():
     calls.append("database")
 
@@ -219,7 +207,6 @@ entry.CHECK_ONLY = False
 entry.StreamBot = Client()
 entry.cleanup_clients = cleanup_clients
 entry.rate_limiter.shutdown = shutdown
-entry.drain_background_touch_tasks = drain
 entry.db.close = close
 
 
@@ -232,7 +219,7 @@ except SystemExit as exc:
 else:
     raise AssertionError("startup should fail")
 
-assert calls == ["limiter", "clients", "touches", "database"], calls
+assert calls == ["limiter", "clients", "database"], calls
 from Thunder.utils.logger import listener
 listener.stop()
 entry.LOOP.close()
@@ -270,9 +257,6 @@ async def cleanup_clients():
 async def shutdown():
     calls.append("limiter")
 
-async def drain():
-    calls.append("touches")
-
 async def close():
     calls.append("database")
 
@@ -280,7 +264,6 @@ entry.CHECK_ONLY = False
 entry.StreamBot = Client()
 entry.cleanup_clients = cleanup_clients
 entry.rate_limiter.shutdown = shutdown
-entry.drain_background_touch_tasks = drain
 entry.db.close = close
 
 async def slow_probe():
@@ -344,7 +327,6 @@ entry.REQUEST_CANCEL_SECONDS = 0.05
 entry.StreamBot = type("Client", (), {"is_initialized": False, "is_connected": False})()
 entry.rate_limiter.shutdown = noop
 entry.cleanup_clients = noop
-entry.drain_background_touch_tasks = noop
 entry.db.close = close
 
 async def main():
@@ -541,7 +523,6 @@ entry._handle_restart_message = noop
 entry.import_plugins = noop
 entry.request_executor = noop
 entry.ping_server = noop
-entry.schedule_token_cleanup = noop
 entry.watch_channel = noop
 entry.idle = noop
 entry.start_prewarm = lambda: Prewarm()
@@ -653,7 +634,6 @@ entry._handle_restart_message = noop
 entry.import_plugins = noop
 entry.request_executor = noop
 entry.ping_server = noop
-entry.schedule_token_cleanup = noop
 entry.watch_channel = noop
 entry.idle = noop
 entry.start_prewarm = start_prewarm
@@ -748,7 +728,6 @@ entry._handle_restart_message = noop
 entry.import_plugins = noop
 entry.request_executor = noop
 entry.ping_server = noop
-entry.schedule_token_cleanup = noop
 entry.watch_channel = noop
 entry.idle = noop
 entry.start_prewarm = lambda: Prewarm()
@@ -787,16 +766,12 @@ async def cleanup_clients():
 async def shutdown():
     calls.append("limiter")
 
-async def drain():
-    calls.append("touches")
-
 async def close():
     calls.append("database")
 
 entry.StreamBot = type("Client", (), {"is_initialized": False, "is_connected": False})()
 entry.cleanup_clients = cleanup_clients
 entry.rate_limiter.shutdown = shutdown
-entry.drain_background_touch_tasks = drain
 entry.db.close = close
 
 async def main():
@@ -815,7 +790,7 @@ async def main():
         pass
     else:
         raise AssertionError("cleanup cancellation must propagate after safe teardown")
-    assert calls == ["runner", "limiter", "clients", "touches", "database"], calls
+    assert calls == ["runner", "limiter", "clients", "database"], calls
     print("CLEANUP_OK")
 
 entry.LOOP.run_until_complete(main())
@@ -900,9 +875,6 @@ async def verify(report, **_kwargs):
 async def shutdown():
     calls.append("limiter")
 
-async def drain():
-    calls.append("touches")
-
 async def close():
     calls.append("database")
 
@@ -911,7 +883,6 @@ entry.StreamBot = Client()
 entry.preflight.verify_configuration = verify
 entry.cleanup_clients = cleanup_clients
 entry.rate_limiter.shutdown = shutdown
-entry.drain_background_touch_tasks = drain
 entry.db.close = close
 
 
@@ -925,7 +896,7 @@ async def main():
         pass
     else:
         raise AssertionError("cancellation should propagate")
-    assert calls == ["start", "limiter", "clients", "primary", "touches", "database"], calls
+    assert calls == ["start", "limiter", "clients", "primary", "database"], calls
     print("CLEANUP_OK")
 
 entry.LOOP.run_until_complete(main())
@@ -1308,9 +1279,6 @@ async def shutdown():
 async def cleanup_clients():
     calls.append("clients")
 
-async def drain():
-    calls.append("touches")
-
 async def close():
     calls.append("database")
 
@@ -1325,7 +1293,6 @@ async def executor():
 entry.StreamBot = type("Client", (), {"is_initialized": False, "is_connected": False})()
 entry.rate_limiter.shutdown = shutdown
 entry.cleanup_clients = cleanup_clients
-entry.drain_background_touch_tasks = drain
 entry.db.close = close
 
 async def main():
@@ -1339,7 +1306,7 @@ async def main():
     assert "executor" not in calls
     release.set()
     await cleanup
-    assert calls == ["limiter", "executor", "clients", "touches", "database"], calls
+    assert calls == ["limiter", "executor", "clients", "database"], calls
     print("CLEANUP_OK")
 
 entry.LOOP.run_until_complete(main())
@@ -1361,16 +1328,12 @@ async def shutdown():
 async def cleanup_clients():
     calls.append("clients")
 
-async def drain():
-    calls.append("touches")
-
 async def close():
     calls.append("database")
 
 entry.StreamBot = type("Client", (), {"is_initialized": False, "is_connected": False})()
 entry.rate_limiter.shutdown = shutdown
 entry.cleanup_clients = cleanup_clients
-entry.drain_background_touch_tasks = drain
 entry.db.close = close
 real_shield = entry.asyncio.shield
 state = {"calls": 0}
@@ -1390,7 +1353,7 @@ except KeyboardInterrupt:
     pass
 else:
     raise AssertionError("the repeated interrupt should propagate after cleanup")
-assert calls == ["limiter", "clients", "touches", "database"], calls
+assert calls == ["limiter", "clients", "database"], calls
 from Thunder.utils.logger import listener
 listener.stop()
 entry.LOOP.close()
@@ -1411,9 +1374,6 @@ async def shutdown():
 async def cleanup_clients():
     calls.append("clients")
 
-async def drain():
-    calls.append("touches")
-
 async def close():
     calls.append("database")
 
@@ -1423,7 +1383,6 @@ async def executor():
 entry.StreamBot = type("Client", (), {"is_initialized": False, "is_connected": False})()
 entry.rate_limiter.shutdown = shutdown
 entry.cleanup_clients = cleanup_clients
-entry.drain_background_touch_tasks = drain
 entry.db.close = close
 real_wait = entry.asyncio.wait
 state = {"calls": 0}
@@ -1448,7 +1407,7 @@ except KeyboardInterrupt:
     pass
 else:
     raise AssertionError("the interrupt should propagate after cleanup")
-assert calls == ["limiter", "clients", "touches", "database"], calls
+assert calls == ["limiter", "clients", "database"], calls
 from Thunder.utils.logger import listener
 listener.stop()
 entry.LOOP.close()
@@ -1470,9 +1429,6 @@ async def shutdown():
 async def cleanup_clients():
     calls.append("clients")
 
-async def drain():
-    calls.append("touches")
-
 async def close():
     calls.append("database")
 
@@ -1489,7 +1445,6 @@ entry.REQUEST_CANCEL_SECONDS = 0.01
 entry.StreamBot = type("Client", (), {"is_initialized": False, "is_connected": False})()
 entry.rate_limiter.shutdown = shutdown
 entry.cleanup_clients = cleanup_clients
-entry.drain_background_touch_tasks = drain
 entry.db.close = close
 
 async def main():
@@ -1542,7 +1497,6 @@ entry.SHORTENER_CLOSE_SECONDS = 2.0
 entry.StreamBot = Client()
 entry.rate_limiter.shutdown = noop
 entry.cleanup_clients = noop
-entry.drain_background_touch_tasks = noop
 entry.db.close = close
 
 entry.LOOP.run_until_complete(entry.cleanup_services({"app_runner": None, "background_tasks": []}))
@@ -1799,7 +1753,6 @@ entry.record_shortener_probe = noop
 entry.import_plugins = noop
 entry.request_executor = noop
 entry.ping_server = noop
-entry.schedule_token_cleanup = noop
 entry.watch_channel = noop
 entry.idle = noop
 entry.start_prewarm = lambda: Prewarm()
@@ -2047,21 +2000,17 @@ async def cleanup_clients():
 async def shutdown():
     calls.append("limiter")
 
-async def drain():
-    calls.append("touches")
-
 async def close_db():
     calls.append("database")
 
 entry.rate_limiter.shutdown = shutdown
 entry.cleanup_clients = cleanup_clients
-entry.drain_background_touch_tasks = drain
 entry.db.close = close_db
 entry.StreamBot = Client()
 
 async def main():
     await entry.cleanup_services({"app_runner": None, "background_tasks": []})
-    assert calls == ["limiter", "clients", "primary_storage", "touches", "database"], calls
+    assert calls == ["limiter", "clients", "primary_storage", "database"], calls
     assert entry.StreamBot.storage.conn is None
     print("CLEANUP_OK")
 
@@ -2136,7 +2085,6 @@ entry.SHORTENER_CLOSE_SECONDS = 0
 entry.StreamBot = type("Client", (), {"is_initialized": False, "is_connected": False})()
 entry.rate_limiter.shutdown = noop
 entry.cleanup_clients = noop
-entry.drain_background_touch_tasks = noop
 entry.db.close = noop
 entry.begin_close_shortener = lambda: None
 entry.cancel_shortener_close = lambda: DoneErrorTask("close_task")
@@ -2236,16 +2184,12 @@ async def shutdown():
 async def cleanup_clients():
     calls.append("clients")
 
-async def drain():
-    calls.append("touches")
-
 async def close():
     calls.append("database")
 
 entry.StreamBot = type("Client", (), {"is_initialized": False, "is_connected": False})()
 entry.rate_limiter.shutdown = shutdown
 entry.cleanup_clients = cleanup_clients
-entry.drain_background_touch_tasks = drain
 entry.db.close = close
 entry.logger.error = lambda *args, **kwargs: None
 
@@ -2258,11 +2202,63 @@ async def main():
         assert exc.args == (2,), exc.args
     else:
         raise AssertionError("WorkerFatal should be re-raised after teardown")
-    assert calls == ["limiter", "worker_exit", "clients", "touches", "database"], calls
+    assert calls == ["limiter", "worker_exit", "clients", "database"], calls
     print("CLEANUP_OK")
 
 entry.LOOP.run_until_complete(main())
 from Thunder.utils.logger import listener
 listener.stop()
 entry.LOOP.close()
+''')
+
+
+def test_handlers_are_registered_before_the_client_connects():
+    '''Regression: messages received during startup were dropped because no handler existed yet.'''
+    run_probe(r'''
+import asyncio
+import Thunder.__main__ as entry
+from Thunder.bot import StreamBot
+
+seen = []
+
+async def connect():
+    seen.append(sum(len(group) for group in StreamBot.dispatcher.groups.values()))
+    raise RuntimeError("stop here")
+
+async def main():
+    before = sum(len(group) for group in StreamBot.dispatcher.groups.values())
+    entry.CHECK_ONLY = False
+    entry.start_prewarm = lambda: None
+    entry._connect_primary = connect
+    try:
+        await entry._start_services({"app_runner": None, "background_tasks": []})
+    except SystemExit:
+        pass
+    assert seen[0] > before + 20, (before, seen)
+
+entry.LOOP.run_until_complete(main())
+from Thunder.utils.logger import listener
+listener.stop()
+entry.LOOP.close()
+print("CLEANUP_OK")
+''')
+
+
+def test_a_broken_plugin_degrades_readiness(tmp_path):
+    '''Regression: the bot reported ready while that plugin's commands were missing.'''
+    (tmp_path / "broken.py").write_text("raise RuntimeError('bad plugin')", encoding="utf-8")
+    run_probe(rf'''
+import Thunder.__main__ as entry
+from Thunder.server.stream_routes import configuration_summary
+from Thunder.utils import preflight
+
+entry.PLUGIN_PATH = {str(tmp_path / "*.py")!r}
+report = preflight.Report()
+assert entry.LOOP.run_until_complete(entry.import_plugins(report)) == 0
+assert "broken" in report.warnings[0][1], report.results
+assert configuration_summary(report)["ready"] is False
+from Thunder.utils.logger import listener
+listener.stop()
+entry.LOOP.close()
+print("CLEANUP_OK")
 ''')

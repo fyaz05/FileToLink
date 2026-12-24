@@ -29,6 +29,9 @@ PREFLIGHT_MARKER_TTL_SECONDS = 3600
 # processes see a change within the TTL.
 BAN_CACHE_TTL_SECONDS = 60
 BAN_CACHE_MAX_ITEMS = 4096
+# Saves a write per message; a user removed by another process is added back within the TTL.
+KNOWN_USER_TTL_SECONDS = 3600
+KNOWN_USER_MAX_ITEMS = 8192
 
 _UNCONDITIONAL = object()
 
@@ -104,13 +107,34 @@ class Database:
         self.preflight_col: AsyncCollection = _acknowledged_write(
             self.db[PREFLIGHT_COLLECTION]
         )
+        # Users and channels share it: channel IDs are negative.
         self._ban_cache: TTLCache[int, dict[str, Any] | None] = TTLCache(
             BAN_CACHE_TTL_SECONDS, BAN_CACHE_MAX_ITEMS)
         self._ban_generation = 0
+        self._known_users: TTLCache[int, bool] = TTLCache(KNOWN_USER_TTL_SECONDS, KNOWN_USER_MAX_ITEMS)
+        self._known_users_generation = 0
 
-    def invalidate_ban_cache(self, user_id: int) -> None:
+    def _remember_user(self, user_id: int, generation: int) -> None:
+        """Skip an answer that a deletion has overtaken."""
+        if generation == self._known_users_generation:
+            self._known_users.set(user_id, True)
+
+    def invalidate_ban_cache(self, target_id: int) -> None:
         self._ban_generation += 1
-        self._ban_cache.pop(user_id)
+        self._ban_cache.pop(target_id)
+
+    async def _find_ban(
+        self, collection: AsyncCollection, field: str, target_id: int
+    ) -> dict[str, Any] | None:
+        # Errors propagate and are not cached: a failed lookup must never read as "not banned".
+        cached = self._ban_cache.get(target_id, MISSING)
+        if cached is not MISSING:
+            return cached
+        generation = self._ban_generation
+        record = await collection.find_one({field: target_id})
+        if generation == self._ban_generation:
+            self._ban_cache.set(target_id, record)
+        return record
 
     async def _deduplicate_users(self) -> None:
         pipeline = [
@@ -120,7 +144,12 @@ class Database:
         ]
         keep_ids = [doc["_id"] async for doc in await self.col.aggregate(pipeline)]
         if keep_ids:
-            result = await self.col.delete_many({"_id": {"$nin": keep_ids}})
+            try:
+                result = await self.col.delete_many({"_id": {"$nin": keep_ids}})
+            finally:
+                # Even a failed cleanup may have deleted a new user; let them register again.
+                self._known_users_generation += 1
+                self._known_users.clear()
             if result.deleted_count > 0:
                 logger.warning(f"Deduplicated {result.deleted_count} duplicate user documents.")
 
@@ -160,8 +189,6 @@ class Database:
             ("users.id", create_user_id_index),
             ("tokens.expires_at",
              partial(self.token_col.create_index, "expires_at", expireAfterSeconds=0)),
-            ("tokens.activated",
-             partial(self.token_col.create_index, "activated")),
             # check() and generate() look tokens up by user.
             ("tokens.user_id_activated_expires_at",
              partial(self.token_col.create_index,
@@ -178,8 +205,6 @@ class Database:
              partial(self.files_col.create_index, "canonical_message_id", unique=True)),
             ("files.created_at",
              partial(self.files_col.create_index, "created_at")),
-            ("files.last_seen_at",
-             partial(self.files_col.create_index, "last_seen_at")),
             ("file_ingest_locks.expires_at",
              partial(self.file_ingest_locks_col.create_index, "expires_at", expireAfterSeconds=0)),
             ("preflight.created_at",
@@ -238,12 +263,16 @@ class Database:
             raise
 
     async def add_user(self, user_id: int) -> bool:
+        if user_id in self._known_users:
+            return False
+        generation = self._known_users_generation
         try:
             result = await self.col.update_one(
                 {'id': user_id},
                 {'$setOnInsert': self.new_user(user_id)},
                 upsert=True
             )
+            self._remember_user(user_id, generation)
             if result.upserted_id:
                 logger.debug(f"Added new user {user_id} to database.")
                 return True
@@ -255,8 +284,13 @@ class Database:
 
     async def is_user_exist(self, user_id: int) -> bool:
         """Read-only existence check. For user registration, use add_user() instead."""
+        if user_id in self._known_users:
+            return True
+        generation = self._known_users_generation
         try:
             user = await self.col.find_one({'id': user_id}, {'_id': 1})
+            if user:
+                self._remember_user(user_id, generation)
             return bool(user)
         except Exception as e:
             logger.error(f"Error in is_user_exist for user {user_id}: {e}", exc_info=True)
@@ -311,7 +345,11 @@ class Database:
 
     async def delete_user(self, user_id: int):
         try:
-            await self.col.delete_one({'id': user_id})
+            try:
+                await self.col.delete_one({'id': user_id})
+            finally:
+                self._known_users_generation += 1
+                self._known_users.pop(user_id)
             logger.debug(f"Deleted user {user_id}.")
         except Exception as e:
             logger.error(f"Error in delete_user for user {user_id}: {e}", exc_info=True)
@@ -357,15 +395,7 @@ class Database:
             return False
 
     async def is_user_banned(self, user_id: int) -> dict[str, Any] | None:
-        # Errors propagate and are not cached: a failed lookup must never read as "not banned".
-        cached = self._ban_cache.get(user_id, MISSING)
-        if cached is not MISSING:
-            return cached
-        generation = self._ban_generation
-        record = await self.banned_users_col.find_one({"user_id": user_id})
-        if generation == self._ban_generation:
-            self._ban_cache.set(user_id, record)
-        return record
+        return await self._find_ban(self.banned_users_col, "user_id", user_id)
 
     async def add_banned_channel(
         self, channel_id: int, banned_by: int | None = None,
@@ -378,11 +408,14 @@ class Database:
                 "banned_by": banned_by,
                 "reason": reason
             }
-            await self.banned_channels_col.update_one(
-                {"channel_id": channel_id},
-                {"$set": ban_data},
-                upsert=True
-            )
+            try:
+                await self.banned_channels_col.update_one(
+                    {"channel_id": channel_id},
+                    {"$set": ban_data},
+                    upsert=True
+                )
+            finally:
+                self.invalidate_ban_cache(channel_id)
             logger.debug(f"Added/Updated banned channel {channel_id}. Reason: {reason}")
         except Exception as e:
             logger.error(f"Error in add_banned_channel for channel {channel_id}: {e}", exc_info=True)
@@ -390,7 +423,10 @@ class Database:
 
     async def remove_banned_channel(self, channel_id: int) -> bool:
         try:
-            result = await self.banned_channels_col.delete_one({"channel_id": channel_id})
+            try:
+                result = await self.banned_channels_col.delete_one({"channel_id": channel_id})
+            finally:
+                self.invalidate_ban_cache(channel_id)
             if result.deleted_count > 0:
                 logger.debug(f"Removed banned channel {channel_id}.")
                 return True
@@ -400,8 +436,7 @@ class Database:
             return False
 
     async def is_channel_banned(self, channel_id: int) -> dict[str, Any] | None:
-        # Errors propagate: a failed lookup must never read as "not banned".
-        return await self.banned_channels_col.find_one({"channel_id": channel_id})
+        return await self._find_ban(self.banned_channels_col, "channel_id", channel_id)
 
     async def save_main_token(
         self,
@@ -472,16 +507,6 @@ class Database:
     async def get_file_by_hash(self, public_hash: str) -> dict[str, Any] | None:
         return await self.files_col.find_one({"public_hash": public_hash})
 
-    async def get_file_by_message_id(self, canonical_message_id: int) -> dict[str, Any] | None:
-        try:
-            return await self.files_col.find_one({"canonical_message_id": canonical_message_id})
-        except Exception as e:
-            logger.error(
-                f"Error getting file by message_id {canonical_message_id}: {e}",
-                exc_info=True
-            )
-            return None
-
     async def create_file_record(self, file_record: dict[str, Any]) -> None:
         try:
             await self.files_col.insert_one(file_record)
@@ -526,28 +551,6 @@ class Database:
                 f"{_index_failure_reason(e)}"
             )
             raise
-
-    async def touch_file_record(
-        self,
-        public_hash: str,
-        *,
-        reused: bool = False,
-        raise_on_error: bool = False
-    ) -> bool:
-        try:
-            update_doc: dict[str, Any] = {
-                "$set": {"last_seen_at": datetime.datetime.now(datetime.UTC)},
-                "$inc": {"seen_count": 1}
-            }
-            if reused:
-                update_doc["$inc"]["reuse_count"] = 1
-            await self.files_col.update_one({"public_hash": public_hash}, update_doc)
-            return True
-        except Exception as e:
-            logger.error(f"Error touching canonical file {public_hash}: {e}", exc_info=True)
-            if raise_on_error:
-                raise
-            return False
 
     async def acquire_file_ingest_claim(
         self,

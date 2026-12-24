@@ -308,7 +308,6 @@ def _load_runtime() -> SimpleNamespace:
     from Thunder.server import stream_routes as sr
     from Thunder.utils import logger as thunder_logger, preflight
     from Thunder.utils.bot_utils import build_fallback_token, build_media_paths
-    from Thunder.utils.canonical_files import drain_background_touch_tasks
     from Thunder.utils.custom_dl import CHUNK_SIZE, ByteStreamer
     from Thunder.utils.database import db
     from Thunder.utils.flood_wait import with_flood_retry
@@ -340,7 +339,6 @@ def _load_runtime() -> SimpleNamespace:
         build_fallback_token=build_fallback_token,
         build_media_paths=build_media_paths,
         preflight=preflight,
-        drain_background_touch_tasks=drain_background_touch_tasks,
         CHUNK_SIZE=CHUNK_SIZE,
         ByteStreamer=ByteStreamer,
         db=db,
@@ -928,7 +926,6 @@ async def _cleanup_benchmark(
     if getattr(rt.StreamBot, "is_initialized", False) or getattr(rt.StreamBot, "is_connected", False):
         await step("bot stop", lambda: rt.with_flood_retry(lambda: rt.StreamBot.stop()))
     await step("client storage", lambda: rt.close_client_storage(rt.StreamBot))
-    await step("background touches", rt.drain_background_touch_tasks)
     await step("database", rt.db.close)
     await step("shortener", rt.close_shortener)
     remove_instrumentation(rt, active)

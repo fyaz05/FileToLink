@@ -13,7 +13,7 @@ python3 update.py
 
 Add `--verbose` to either Python command for full check output. Logs go to `Thunder/logs/bot.txt` (`$TMPDIR/thunder/logs/bot.txt` fallback); `/status` serves cached startup counts and monotonic uptime (`server.status` is `ready` or `degraded`; `configuration` exposes `passed`, `warnings`, `failures`, `indexes_ok`, `ready`, `degraded`).
 
-`update.py` exit codes: `0` updated/skipped; `1` safe abort (dependencies untouched); `2` install/validation failed after an installer ran; `3` another updater holds the lock. `thunder.sh` refuses to start on `2`/`3`.
+`update.py` exit codes: `0` updated/skipped; `1` safe abort (dependencies untouched); `2` install/validation failed after an installer ran; `3` another updater holds the lock. `thunder.sh` passes `--if-changed`, which skips a commit that is already verified; a manual run always reinstalls and rechecks. `thunder.sh` refuses to start on `2`/`3`.
 
 ## Structure
 
@@ -40,6 +40,9 @@ Plugins: `admin.py`, `common.py`, `stream.py`, `callbacks.py`.
 ## Gotchas
 
 - Create `LOOP` before importing `Thunder.bot`; wzgram binds clients at creation.
+- Load plugins before `StreamBot.start()`; updates received without handlers are dropped.
+- `/restart` requests a normal shutdown (`utils/restart.py`); `__main__` replaces the process afterwards.
+- Keep `SLEEP_THRESHOLD` well below `DEFAULT_MAX_FLOOD_WAIT_SECONDS`; wzgram sleeps out shorter waits before `with_flood_retry()` can refuse them.
 - Clean up sessions (`close_client_storage`) on failed/cancelled starts; `load_session()`/`connect()` can leave `SQLiteStorage`'s thread open.
 - `db` is a `Database` wrapper, not the raw Mongo client.
 - `is_admin()` (bot admin/owner in a chat) and `owner_only()` (callback owner) are async helpers, not filters; use `filters.user(Var.OWNER_ID)` on owner handlers.
@@ -60,6 +63,8 @@ Container runs use uid `10001` without a build toolchain; `.dockerignore` exclud
 - Lint, formatting, import sort, and async/typing rules live in `pyproject.toml`.
 - Keep the event loop non-blocking: use async I/O (or `asyncio.to_thread()` for sync libraries) and `asyncio.sleep()`.
 - Wrap Telegram calls in `with_flood_retry(lambda: ...)` (or `functools.partial(...)` in loops; `Thunder/utils/flood_wait.py`), never a pre-built coroutine object; use `sleep_flood_wait(e)` only without retries.
+- Send to the storage channel through `send_to_storage()` (`Thunder/utils/bot_utils.py`), which allows one message at a time.
+- Start slow handlers with `run_in_background()` (`Thunder/utils/bot_utils.py`), so commands keep their update workers.
 - Route user/media handlers through `handle_rate_limited_request()` (`Thunder/utils/rate_limiter.py`).
 - Log exceptions with `logger.error(..., exc_info=True)`.
 - Keep all text lean and to the point: comments, docstrings, docs, logs, errors, test names/messages, and config comments must state only what is necessary; remove the rest.

@@ -5,9 +5,11 @@ notifications that go to the owner or the log channel.
 """
 
 import asyncio
+import contextlib
 import hashlib
 import re
 import unicodedata
+from collections.abc import Awaitable, Callable, Coroutine
 from typing import Any
 from urllib.parse import quote
 
@@ -18,11 +20,13 @@ from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message, 
 
 from Thunder.utils.database import db
 from Thunder.utils.file_properties import get_fname, get_fsize, get_uniqid
-from Thunder.utils.flood_wait import DEFAULT_MAX_FLOOD_WAIT_SECONDS, with_flood_retry
+from Thunder.utils.flood_wait import with_flood_retry
 from Thunder.utils.human_readable import humanbytes
 from Thunder.utils.logger import logger
 from Thunder.utils.messages import MSG_BUTTON_GET_HELP, MSG_DC_UNKNOWN, MSG_DC_USER_INFO, MSG_NEW_USER
 from Thunder.utils.shortener import shorten
+from Thunder.utils.task_utils import cancel_and_join
+from Thunder.utils.ttl_cache import TTLCache
 from Thunder.vars import Var
 
 FALLBACK_HASH_LENGTH = 8
@@ -87,6 +91,20 @@ def build_fallback_token(message_id: int, file_unique_id: str) -> str:
     return f"{message_id}-{build_fallback_tag(message_id, file_unique_id)}"
 
 
+def escape_markdown(text: str, *, code: bool = False, html: bool = True) -> str:
+    """Escape text for a wzgram Markdown message so it is shown as written.
+
+    `code` is for text inside backticks. Pass `html=False` when the message is sent with
+    ParseMode.MARKDOWN; the default mode reads HTML too.
+    """
+    if html:
+        text = text.replace("&", "&amp;").replace("<", "&lt;")
+    if code:
+        return re.sub(r"[\\`>]", r"\\\g<0>", text)
+    # wzgram keeps the backslash before a lone * _ ~ | or -, which is not markup.
+    return re.sub(r"[\\`\[\]!>]|([*_~|-])(?=\1)|(?<=([*_~|-]))\2", r"\\\g<0>", text)
+
+
 def utf16_len(text: str) -> int:
     return len(text.encode("utf-16-le")) // 2
 
@@ -143,19 +161,28 @@ async def gen_canonical_links(
 
 
 
+_storage_gate = asyncio.Lock()
+
+
+async def send_to_storage[T](call: Callable[[], Awaitable[T]], *, attempts: int = 2) -> T:
+    """Send to the storage channel one message at a time.
+
+    Parallel senders would share one flood wait, then use up each other's retry.
+    """
+    async with _storage_gate:
+        return await with_flood_retry(call, attempts=attempts)
+
+
 async def notify_own(cli: Client, txt: str):
     o_ids = Var.OWNER_ID if isinstance(Var.OWNER_ID, (list, tuple, set)) else [Var.OWNER_ID]
     targets = [oid for oid in o_ids if oid]
 
     async def send_with_flood_wait(chat_id: int):
-        await with_flood_retry(
-            lambda: cli.send_message(chat_id=chat_id, text=txt),
-            max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
-        )
+        await with_flood_retry(lambda: cli.send_message(chat_id=chat_id, text=txt))
 
     tasks = [send_with_flood_wait(oid) for oid in targets]
     if hasattr(Var, 'BIN_CHANNEL') and isinstance(Var.BIN_CHANNEL, int) and Var.BIN_CHANNEL != 0:
-        tasks.append(send_with_flood_wait(Var.BIN_CHANNEL))
+        tasks.append(send_to_storage(lambda: cli.send_message(chat_id=Var.BIN_CHANNEL, text=txt)))
     if tasks:
         await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -169,7 +196,6 @@ async def reply_user_err(msg: Message, err_txt: str):
             ),
             disable_web_page_preview=True,
         ),
-        max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
     )
 
 
@@ -178,7 +204,6 @@ async def safe_edit_message(message: Message, text: str, *, attempts: int = 2, *
         return await with_flood_retry(
             lambda: message.edit_text(text, **kwargs),
             attempts=attempts,
-            max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
         )
     except MessageNotModified:
         return message
@@ -194,12 +219,44 @@ async def safe_delete_message(message: Message, *, attempts: int = 2) -> None:
         await with_flood_retry(
             lambda: message.delete(),
             attempts=attempts,
-            max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
         )
     except MessageDeleteForbidden:
         logger.debug(f"Failed to delete message {message.id} due to permissions.")
     except Exception as e:
         logger.error(f"Error deleting message {message.id}: {e}", exc_info=True)
+
+
+# Kept so that running tasks are not garbage-collected and shutdown can drain them.
+background_tasks: set[asyncio.Task[None]] = set()
+
+
+def run_in_background(work: Coroutine[Any, Any, None]) -> None:
+    """Do slow work without holding the update worker that commands also need."""
+    task = asyncio.create_task(work)
+    background_tasks.add(task)
+    task.add_done_callback(background_tasks.discard)
+
+
+async def drain_background_tasks(grace: float) -> None:
+    """Let running tasks finish for `grace` seconds, then cancel the rest."""
+    with contextlib.suppress(TimeoutError):
+        async with asyncio.timeout(grace):
+            # Finished work may have started more, such as its log entry.
+            while background_tasks:
+                await asyncio.wait(background_tasks)
+    await cancel_and_join(background_tasks)
+
+
+async def _alert_new_user(cli: Client, uid: int, fname: str | None) -> None:
+    try:
+        await send_to_storage(
+            lambda: cli.send_message(
+                chat_id=Var.BIN_CHANNEL,
+                text=MSG_NEW_USER.format(first_name=escape_markdown(fname or "Unknown"), user_id=uid),
+            )
+        )
+    except Exception as e:
+        logger.error(f"Telegram error sending new-user alert for user {uid}: {e}", exc_info=True)
 
 
 async def log_newusr(cli: Client, uid: int, fname: str | None):
@@ -208,19 +265,8 @@ async def log_newusr(cli: Client, uid: int, fname: str | None):
     except Exception as e:
         logger.error(f"Database error in log_newusr for user {uid}: {e}", exc_info=True)
         return
-    if not is_new:
-        return
-    if hasattr(Var, 'BIN_CHANNEL') and isinstance(Var.BIN_CHANNEL, int) and Var.BIN_CHANNEL != 0:
-        try:
-            await with_flood_retry(
-                lambda: cli.send_message(
-                    chat_id=Var.BIN_CHANNEL,
-                    text=MSG_NEW_USER.format(first_name=fname or "Unknown", user_id=uid),
-                ),
-                max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
-            )
-        except Exception as e:
-            logger.error(f"Telegram error sending new-user alert for user {uid}: {e}", exc_info=True)
+    if is_new:
+        run_in_background(_alert_new_user(cli, uid, fname))
 
 
 async def gen_links(fwd_msg: Message, shortener: bool = True) -> dict[str, str]:
@@ -244,7 +290,8 @@ async def gen_links(fwd_msg: Message, shortener: bool = True) -> dict[str, str]:
 
 async def gen_dc_txt(usr: User) -> str:
     dc_id_val = usr.dc_id if usr.dc_id is not None else MSG_DC_UNKNOWN
-    return MSG_DC_USER_INFO.format(user_name=usr.first_name or 'User', user_id=usr.id, dc_id=dc_id_val)
+    return MSG_DC_USER_INFO.format(
+        user_name=escape_markdown(usr.first_name or 'User'), user_id=usr.id, dc_id=dc_id_val)
 
 
 async def get_user(cli: Client, qry: Any) -> User | None:
@@ -261,31 +308,32 @@ async def get_user(cli: Client, qry: Any) -> User | None:
         target = qry
     if target is None:
         return None
-    result = await with_flood_retry(
-        lambda: cli.get_users(target),
-        max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
-    )
+    result = await with_flood_retry(lambda: cli.get_users(target))
     return result if isinstance(result, User) else None
+
+
+# Confirmed rights only, so making the bot an admin takes effect at once.
+_admin_cache: TTLCache[tuple[int, int], bool] = TTLCache(300, 4096)
 
 
 async def is_admin(cli: Client, chat_id_val: int) -> bool:
     me = cli.me
     if me is None:
         return False
+    key = (me.id, chat_id_val)
+    if key in _admin_cache:
+        return True
     try:
-        member = await with_flood_retry(
-            lambda: cli.get_chat_member(chat_id_val, me.id),
-            max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
-        )
+        member = await with_flood_retry(lambda: cli.get_chat_member(chat_id_val, me.id))
     except Exception:
         return False
     if member is None:
         return False
-    return member.status in [ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER]
+    if member.status not in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER):
+        return False
+    _admin_cache.set(key, True)
+    return True
 
 
 async def reply(msg: Message, **kwargs):
-    return await with_flood_retry(
-        lambda: msg.reply_text(**kwargs, quote=True, disable_web_page_preview=True),
-        max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
-    )
+    return await with_flood_retry(lambda: msg.reply_text(**kwargs, disable_web_page_preview=True))

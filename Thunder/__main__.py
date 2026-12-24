@@ -64,8 +64,8 @@ try:
         set_indexes_ok,
     )
     from Thunder.utils import preflight
+    from Thunder.utils.bot_utils import drain_background_tasks
     from Thunder.utils.broadcast import drain_broadcast_tasks
-    from Thunder.utils.canonical_files import drain_background_touch_tasks
     from Thunder.utils.channel_watch import watch_channel
     from Thunder.utils.commands import set_commands
     from Thunder.utils.database import db
@@ -78,12 +78,17 @@ try:
     from Thunder.utils.logger import logger
     from Thunder.utils.messages import MSG_ADMIN_RESTART_DONE
     from Thunder.utils.rate_limiter import rate_limiter, request_executor
+    from Thunder.utils.restart import (
+        arm as arm_restart,
+        cancel_restart,
+        exec_restart,
+        restart_requested,
+    )
     from Thunder.utils.shortener import (
         begin_close_shortener,
         cancel_shortener_close,
         close_shortener,
     )
-    from Thunder.utils.tokens import cleanup_expired_tokens
     from Thunder.vars import CORRECTIONS, Var
 except ConfigError as config_error:
     _config_path = resolve_config_file()
@@ -153,7 +158,8 @@ def schedule_index_ensure(status: dict) -> asyncio.Task[bool]:
     return task
 
 
-async def import_plugins():
+async def import_plugins(report: preflight.Report) -> int:
+    """Load the plugins; a broken one degrades readiness but keeps existing links working."""
     print("╠════════════════════ IMPORTING PLUGINS ════════════════════╣")
     plugins = sorted(glob.glob(PLUGIN_PATH))
     if not plugins:
@@ -193,7 +199,13 @@ async def import_plugins():
     )
     if failed_plugins:
         print(f"   ▶ Failed plugins: {', '.join(failed_plugins)}")
+        for name in failed_plugins:
+            report.add(
+                preflight.WARN,
+                f"⚠ Plugin {name} could not be loaded; its commands are unavailable. See the log.")
 
+    # Registration is scheduled on the loop; let it finish before updates can arrive.
+    await asyncio.sleep(0)
     return success_count
 
 
@@ -204,7 +216,6 @@ async def notify_owner(message: str) -> None:
     await with_flood_retry(
         lambda: StreamBot.send_message(Var.OWNER_ID, message),
         attempts=3,
-        max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
     )
 
 
@@ -345,6 +356,10 @@ async def _cleanup_services(resources: dict) -> None:
             logger.error(f"Background task {task.get_name()} did not stop after cancellation")
 
     await step("broadcast task cleanup", drain_broadcast_tasks)
+    await step(
+        "background task cleanup",
+        lambda: drain_background_tasks(min(REQUEST_DRAIN_SECONDS, remaining_for_work())),
+    )
     await step("client cleanup", cleanup_clients)
 
     # Early failures happen before the primary is added to multi_clients.
@@ -377,7 +392,6 @@ async def _cleanup_services(resources: dict) -> None:
     if getattr(getattr(StreamBot, "storage", None), "conn", None) is not None:
         await step("primary storage cleanup", lambda: close_client_storage(StreamBot))
 
-    await step("canonical touch task cleanup", drain_background_touch_tasks)
     begin_close_shortener()
     shortener_task = asyncio.create_task(_close_shortener_cleanup(), name="shortener_cleanup_task")
     shortener_timeout = min(
@@ -442,7 +456,7 @@ async def cleanup_services(resources: dict) -> None:
 def start_prewarm() -> preflight.Prewarm:
     return preflight.Prewarm(
         db,
-        Var.SHORTEN_ENABLED or Var.SHORTEN_MEDIA_LINKS,
+        Var.SHORTEN_TOKEN_LINKS or Var.SHORTEN_MEDIA_LINKS,
         Var.URL_SHORTENER_SITE,
         Var.URL_SHORTENER_API_KEY,
     )
@@ -450,10 +464,7 @@ def start_prewarm() -> preflight.Prewarm:
 
 async def _connect_primary():
     """Connect the primary client, retrying one Telegram rate limit per call."""
-    await with_flood_retry(
-        lambda: StreamBot.start(),
-        max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
-    )
+    await with_flood_retry(lambda: StreamBot.start())
 
     bot_info = getattr(StreamBot, "me", None)
     if bot_info is None:
@@ -586,6 +597,8 @@ async def start_services():
     try:
         return await _start_services(resources)
     finally:
+        # A shutdown someone else asked for must not turn into a restart.
+        arm_restart(None)
         await cleanup_services(resources)
 
 
@@ -598,9 +611,14 @@ async def _start_services(resources: dict):
     print_banner()
     print("╔════════════════ INITIALIZING BOT SERVICES ════════════════╗")
 
+    if Var.SLEEP_THRESHOLD >= DEFAULT_MAX_FLOOD_WAIT_SECONDS:
+        logger.warning(
+            f"SLEEP_THRESHOLD is {Var.SLEEP_THRESHOLD}, so long Telegram waits cannot be limited. Set it to 30.")
     report = preflight.Report()
     prewarm = start_prewarm()
     resources["prewarm"] = prewarm
+    # Updates arrive as soon as the client connects and are dropped while no handler exists.
+    await import_plugins(report)
     print("   ▶ Starting Telegram Bot initialization...")
     try:
         bot_info = await _connect_primary()
@@ -679,8 +697,10 @@ async def _start_services(resources: dict):
     ))
 
     async def set_commands_and_report() -> None:
-        await set_commands()
-        print("   ✓ Bot commands set successfully.")
+        if await set_commands():
+            print("   ✓ Bot commands set successfully.")
+        elif Var.SET_COMMANDS:
+            print("   ▶ Bot commands could not be set. See the log.")
 
     try:
         async with asyncio.TaskGroup() as tasks:
@@ -707,8 +727,6 @@ async def _start_services(resources: dict):
         )
         raise SystemExit(1) from None
 
-    await import_plugins()
-
     print("   ▶ Starting Request Executor initialization...")
     try:
         request_executor_task = asyncio.create_task(
@@ -728,10 +746,6 @@ async def _start_services(resources: dict):
         )
         resources["background_tasks"].append(keepalive_task)
         print("   ✓ Keep-alive service started")
-        token_cleanup_task = asyncio.create_task(
-            schedule_token_cleanup(), name="token_cleanup_task"
-        )
-        resources["background_tasks"].append(token_cleanup_task)
         channel_watch_task = None
         if Var.CHANNEL_WATCH_INTERVAL > 0:
             channel_watch_task = asyncio.create_task(
@@ -764,18 +778,6 @@ async def _start_services(resources: dict):
         await idle()
     finally:
         print("   ▶ Shutting down services...")
-
-
-async def schedule_token_cleanup():
-    while True:
-        try:
-            await asyncio.sleep(3 * 3600)
-            await cleanup_expired_tokens()
-        except asyncio.CancelledError:
-            logger.debug("schedule_token_cleanup cancelled cleanly.")
-            break
-        except Exception as e:
-            logger.error(f"Token cleanup error: {e}", exc_info=True)
 
 
 def _shutdown_default_executor(executor: Any, timeout: float) -> None:
@@ -862,6 +864,7 @@ def _install_sigterm_handler(loop: asyncio.AbstractEventLoop, task: asyncio.Task
     def _handle_sigterm(_signum, _frame):
         nonlocal triggered
         global _SIGTERM_RECEIVED
+        cancel_restart()
         if not triggered and not task.done():
             triggered = True
             _SIGTERM_RECEIVED = True
@@ -871,12 +874,27 @@ def _install_sigterm_handler(loop: asyncio.AbstractEventLoop, task: asyncio.Task
     return previous
 
 
+def _handle_sigint(signum, frame):
+    cancel_restart()
+    signal.default_int_handler(signum, frame)
+
+
+def _stop_for_restart(task: asyncio.Task, handlers: dict[signal.Signals, Any]) -> None:
+    """Take the signals back from idle(), so a stop signal can still cancel the restart."""
+    for signum, handler in handlers.items():
+        signal.signal(signum, handler)
+    task.cancel()
+
+
 if __name__ == "__main__":
     main_task = None
     previous_sigterm = None
     try:
         main_task = LOOP.create_task(start_services())
         previous_sigterm = _install_sigterm_handler(LOOP, main_task)
+        signal.signal(signal.SIGINT, _handle_sigint)
+        arm_restart(partial(_stop_for_restart, main_task, {
+            signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM)}))
         LOOP.run_until_complete(main_task)
     except asyncio.CancelledError:
         if _SIGTERM_RECEIVED:
@@ -896,3 +914,11 @@ if __name__ == "__main__":
             signal.signal(signal.SIGTERM, previous_sigterm)
         _cancel_and_drain(main_task)
         _close_loop(LOOP)
+
+    if restart_requested():
+        print("   ▶ Restarting...", flush=True)
+        try:
+            exec_restart()
+        except OSError as e:
+            print(f"   ✖ Could not restart ({type(e).__name__}: {e}). Start the bot again.", flush=True)
+            raise SystemExit(1) from None

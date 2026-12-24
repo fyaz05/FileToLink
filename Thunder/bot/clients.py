@@ -17,7 +17,7 @@ from Thunder.bot import (
     work_loads,
 )
 from Thunder.utils.config_parser import TokenParser
-from Thunder.utils.flood_wait import DEFAULT_MAX_FLOOD_WAIT_SECONDS, FLOOD_WAIT_ERRORS, with_flood_retry
+from Thunder.utils.flood_wait import FLOOD_WAIT_ERRORS, with_flood_retry
 from Thunder.utils.logger import logger
 from Thunder.utils.messages import MSG_SECONDARY_CLIENT_START_FAILED
 from Thunder.utils.preflight import (
@@ -108,7 +108,7 @@ async def _close_failed_client(client_id: int, client) -> None:
         for guard, action, stage, label in (
             (
                 _client_active,
-                lambda: with_flood_retry(lambda: client.stop(), max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS),
+                lambda: with_flood_retry(lambda: client.stop()),
                 "stop",
                 "stopping",
             ),
@@ -137,10 +137,7 @@ async def _cleanup_one_client(client_id: int, client) -> None:
     if _client_active(client):
         for _attempt in range(2):
             try:
-                await with_flood_retry(
-                    partial(client.stop),
-                    max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
-                )
+                await with_flood_retry(partial(client.stop))
             except asyncio.CancelledError:
                 task = asyncio.current_task()
                 if task is not None and task.cancelling():
@@ -276,7 +273,8 @@ async def _start_one_client(
             )
             # Keep unverified starts out of routing and /doctor until checks pass.
             cleanup_registry[client_id] = client
-            await with_flood_retry(lambda: client.start())
+            # Runs in the background, so a long login wait delays only this client.
+            await with_flood_retry(lambda: client.start(), max_wait=None)
         finally:
             if semaphore is not None:
                 semaphore.release()

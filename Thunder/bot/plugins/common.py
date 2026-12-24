@@ -8,7 +8,7 @@ from pyrogram.errors import MessageNotModified
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message, User
 
 from Thunder.bot import StreamBot
-from Thunder.utils.bot_utils import gen_dc_txt, get_user, log_newusr, reply_user_err
+from Thunder.utils.bot_utils import escape_markdown, gen_dc_txt, get_user, log_newusr, reply_user_err
 from Thunder.utils.database import db
 from Thunder.utils.decorators import check_banned
 from Thunder.utils.file_properties import get_fname, get_fsize, parse_fid
@@ -99,10 +99,10 @@ async def start_command(bot: Client, msg: Message):
                 )))
             return await with_flood_retry(lambda: msg.reply_text(text=MSG_TOKEN_INVALID))
 
-    txt = MSG_WELCOME.format(user_name=user.first_name if user else "Unknown")
+    txt = MSG_WELCOME.format(user_name=escape_markdown((user.first_name if user else None) or "Unknown"))
     link, title = await get_force_info(bot)
     if link:
-        txt += f"\n\n{MSG_COMMUNITY_CHANNEL.format(channel_title=title)}"
+        txt += f"\n\n{MSG_COMMUNITY_CHANNEL.format(channel_title=escape_markdown(title))}"
 
     btns = [
         [InlineKeyboardButton(MSG_BUTTON_GET_HELP, callback_data="help_command"),
@@ -182,7 +182,7 @@ async def send_file_dc(msg: Message, file_msg: Message):
             dc_id = fid.dc_id
 
         txt = MSG_DC_FILE_INFO.format(
-            file_name=fname,
+            file_name=escape_markdown(fname, code=True),
             file_size=fsize,
             file_type=type_display,
             dc_id=dc_id

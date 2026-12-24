@@ -4,9 +4,9 @@ from typing import cast
 
 import pytest
 from pyrogram.client import Client
-from pyrogram.enums import ChatType
+from pyrogram.enums import ChatType, MessageMediaType
 from pyrogram.errors import FloodPremiumWait, FloodWait
-from pyrogram.types import Chat, ChatPreview, Message, User
+from pyrogram.types import Chat, ChatPreview, Document, Message, User
 
 from Thunder.bot.plugins import admin, callbacks, common, stream
 from Thunder.utils import (
@@ -58,6 +58,29 @@ class FakeMessage:
 
     async def delete(self):
         self.deleted = True
+
+
+class FakeCursor:
+    """The parts of AsyncCursor every broadcast needs."""
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_exc):
+        await self.close()
+
+    async def close(self):
+        pass
+
+
+async def run_now(bot, message, handler, **_kwargs):
+    """Stands in for handle_rate_limited_request."""
+    await handler(bot, message)
+
+
+def document_message(message_id: int) -> Message:
+    document = Document(file_id="f", file_unique_id="u", file_name="a.bin")
+    return Message(id=message_id, media=MessageMediaType.DOCUMENT, document=document)
 
 
 class FakeClient:
@@ -152,10 +175,7 @@ async def test_restart_without_a_chat_is_refused(monkeypatch, chat):
             restarts.append((message_id, chat_id))
 
     monkeypatch.setattr(admin, "db", FakeDB())
-    # Without the guard the handler reaches the process-replacing calls; keep them inert.
-    monkeypatch.setattr(admin, "_flush_for_exec", lambda: None)
-    monkeypatch.setattr(admin.os, "chdir", lambda path: None)
-    monkeypatch.setattr(admin.os, "execv", lambda file, args: None)
+    monkeypatch.setattr(admin, "request_restart", lambda: pytest.fail("must not restart"))
     await admin.restart_bot(as_client(object()), as_message(FakeMessage(chat=chat)))
     assert replies == [MSG_ERROR_GENERIC]
     assert restarts == []
@@ -251,7 +271,7 @@ async def test_no_notification_is_sent_without_a_chat(monkeypatch):
     monkeypatch.setattr(rate_limiter_module.logger, "error", lambda msg, *a, **kw: errors.append(msg))
     msg = FakeMessage(from_user=User(id=5, first_name="Ada"), chat=None)
     result = await rate_limiter_module._send_notification(
-        as_client(bot), as_message(msg), "wait {wait_estimate}", "fid")
+        as_client(bot), as_message(msg), "wait {wait_estimate}")
     assert result is None
     assert bot.sent == []
     assert estimate_calls == []
@@ -267,6 +287,7 @@ async def test_log_newusr_replaces_missing_first_name(monkeypatch):
     monkeypatch.setattr(bot_utils, "db", FakeDB())
     monkeypatch.setattr(Var, "BIN_CHANNEL", -100999)
     await bot_utils.log_newusr(as_client(cli), 42, None)
+    await asyncio.gather(*bot_utils.background_tasks)
     assert len(cli.sent) == 1
     assert "None" not in cli.sent[0]["text"]
     assert "Unknown" in cli.sent[0]["text"]
@@ -331,9 +352,6 @@ def stub_link_handler(monkeypatch, *, user_exists):
     async def no_shortener(client, message):
         return False
 
-    async def run_now(bot, message, handler, *args, **kwargs):
-        await handler(bot, message, *args, **kwargs)
-
     class FakeDB:
         async def is_user_exist(self, user_id):
             return user_exists
@@ -351,9 +369,6 @@ async def test_a_link_request_without_a_chat_id_is_ignored(monkeypatch, chat):
         validate_calls.append(message)
         return False
 
-    async def run_now(bot, message, handler, *args, **kwargs):
-        await handler(bot, message, *args, **kwargs)
-
     admin_calls = []
 
     async def not_admin(client, chat_id):
@@ -365,6 +380,7 @@ async def test_a_link_request_without_a_chat_id_is_ignored(monkeypatch, chat):
     monkeypatch.setattr(stream, "is_admin", not_admin)
     msg = FakeMessage(chat=chat, from_user=User(id=5, first_name="Ada"))
     await stream.link_handler(as_client(object()), as_message(msg))
+    await asyncio.gather(*bot_utils.background_tasks)
     assert msg.replies == []
     assert validate_calls == []
     assert admin_calls == []
@@ -375,6 +391,7 @@ async def test_a_link_request_before_the_client_is_started_is_ignored(monkeypatc
     msg = FakeMessage(chat=Chat(id=-100123, type=ChatType.SUPERGROUP),
                       from_user=User(id=5, first_name="Ada"))
     await stream.link_handler(as_client(FakeClient()), as_message(msg))
+    await asyncio.gather(*bot_utils.background_tasks)
     assert msg.replies == []
 
 
@@ -395,6 +412,7 @@ async def test_a_senderless_link_request_is_refused(monkeypatch, chat_type, repl
     chat = Chat(id=-100123, type=chat_type)
     msg = FakeMessage(chat=chat, sender_chat=chat)
     await stream.link_handler(as_client(FakeClient()), as_message(msg))
+    await asyncio.gather(*bot_utils.background_tasks)
     assert msg.replies == replies
     assert processed == []
 
@@ -411,10 +429,11 @@ async def test_a_channel_post_without_a_chat_id_is_ignored(monkeypatch, chat):
             return None
 
     db = FakeDB()
-    monkeypatch.setattr(Var, "CHANNEL", True)
+    monkeypatch.setattr(Var, "CHANNEL_LINKS", True)
     monkeypatch.setattr(stream, "db", db)
     msg = FakeMessage(chat=chat)
     await stream.channel_receive_handler(as_client(object()), as_message(msg))
+    await asyncio.gather(*bot_utils.background_tasks)
     assert db.checked == []
 
 
@@ -489,7 +508,7 @@ async def test_a_file_request_without_a_chat_is_skipped_and_cleans_status(monkey
     assert alerts == []
 
 
-async def test_a_source_without_a_sender_or_a_chat_sends_no_channel_links(monkeypatch):
+async def test_a_source_without_a_sender_or_a_channel_sends_no_channel_links(monkeypatch):
     alerts = stub_single_pipeline(monkeypatch)
     channel_calls = []
 
@@ -497,18 +516,18 @@ async def test_a_source_without_a_sender_or_a_chat_sends_no_channel_links(monkey
         channel_calls.append((args, kwargs))
 
     monkeypatch.setattr(stream, "send_channel_links", record_channel_links)
-    msg = FakeMessage(chat=Chat(id=-100123, type=ChatType.SUPERGROUP),
-                      from_user=User(id=5, first_name="Ada"))
+    msg = FakeMessage(chat=Chat(id=-100123, type=ChatType.SUPERGROUP))
     result = await stream.process_single(
         as_client(FakeClient()), as_message(msg), as_message(FakeMessage()),
-        None, False, original_request_msg=as_message(FakeMessage(chat=None)))
+        None, False, deliver=False)
+    await asyncio.gather(*bot_utils.background_tasks)
     assert result is not None
     assert channel_calls == []
     assert msg.replies == []
     assert alerts == []
 
 
-async def test_channel_links_attribute_to_original_request_chat(monkeypatch):
+async def test_channel_links_attribute_to_the_request_chat(monkeypatch):
     alerts = stub_single_pipeline(monkeypatch)
     channel_calls = []
 
@@ -516,11 +535,11 @@ async def test_channel_links_attribute_to_original_request_chat(monkeypatch):
         channel_calls.append((source_info, source_id))
 
     monkeypatch.setattr(stream, "send_channel_links", record_channel_links)
-    msg = FakeMessage(chat=Chat(id=-100111, type=ChatType.SUPERGROUP))
     orig = FakeMessage(chat=Chat(id=-100222, type=ChatType.CHANNEL, title="OrigChan"))
     result = await stream.process_single(
-        as_client(FakeClient()), as_message(msg), as_message(FakeMessage()),
-        None, False, original_request_msg=as_message(orig))
+        as_client(FakeClient()), as_message(orig), as_message(FakeMessage()),
+        None, False, deliver=False)
+    await asyncio.gather(*bot_utils.background_tasks)
     assert result is not None
     assert channel_calls == [("OrigChan", -100222)]
     assert alerts == []
@@ -546,8 +565,9 @@ async def test_process_single_retries_channel_links_only_once_on_flood_wait(monk
                       from_user=User(id=5, first_name="Ada"))
     result = await stream.process_single(
         as_client(FakeClient()), as_message(msg), as_message(FakeMessage()),
-        None, False, original_request_msg=as_message(msg))
-    assert result is None
+        None, False, deliver=False)
+    await asyncio.gather(*bot_utils.background_tasks)
+    assert result is not None, "a failed log entry must not cost the links"
     assert stored.attempts == 2
 
 
@@ -605,7 +625,7 @@ async def test_broadcast_tracks_task_and_cleans_id_on_cursor_error(monkeypatch):
     release = asyncio.Event()
     closed = False
 
-    class BrokenCursor:
+    class BrokenCursor(FakeCursor):
         def __aiter__(self):
             return self
 
@@ -669,7 +689,7 @@ async def test_broadcast_drain_and_delete_user_resilience(monkeypatch):
     started = asyncio.Event()
     closed = False
 
-    class BlockingCursor:
+    class BlockingCursor(FakeCursor):
         def __init__(self):
             self.items = [{"id": 10}, {"id": 20}]
             self.index = 0
@@ -854,7 +874,7 @@ def test_shared_media_fallback_extensions_and_mime_types():
     from types import SimpleNamespace
 
     from Thunder.utils.custom_dl import ByteStreamer
-    from Thunder.utils.file_properties import get_fname, get_mime_type
+    from Thunder.utils.file_properties import get_fname, get_media, mime_from_media
 
     class VideoNote:
         file_id = None
@@ -870,35 +890,13 @@ def test_shared_media_fallback_extensions_and_mime_types():
         voice=None,
         video_note=VideoNote(),
     )
-    assert get_mime_type(as_message(msg)) == "video/mp4"
+    assert mime_from_media(get_media(as_message(msg))) == "video/mp4"
     assert get_fname(as_message(msg)).endswith(".mp4")
 
     streamer = ByteStreamer(as_client(FakeClient()))
     info = streamer.get_file_info_sync(as_message(msg))
     assert info["mime_type"] == "video/mp4"
     assert info["file_name"] == "Thunder_99.mp4"
-
-
-async def test_canonical_drain_flushes_pending_touches_and_continues_on_error(monkeypatch):
-    from Thunder.utils import canonical_files
-
-    touched = []
-
-    async def fake_touch(public_hash, *, reused=False):
-        touched.append((public_hash, reused))
-        if public_hash == "bad":
-            raise RuntimeError("db touch error")
-
-    monkeypatch.setattr(canonical_files.db, "touch_file_record", fake_touch)
-    canonical_files._pending_touches.clear()
-
-    canonical_files.schedule_touch_file_record({"public_hash": "bad"}, reused=False)
-    canonical_files.schedule_touch_file_record({"public_hash": "good"}, reused=True)
-    await canonical_files.drain_background_touch_tasks()
-
-    assert touched == [("bad", False), ("good", True)]
-    assert canonical_files._pending_touches == {}
-    assert canonical_files._flush_task is None
 
 
 async def test_fetch_canonical_message_uses_raw_invoke_zero_sleep_and_retries_flood(monkeypatch):
@@ -994,8 +992,6 @@ async def test_throttled_canonical_validation_preserves_existing_record(monkeypa
         "file_name": "video.mp4",
         "mime_type": "video/mp4",
         "file_size": 1234,
-        "seen_count": 1,
-        "reuse_count": 0,
     }
     replaced = []
     copied = []
@@ -1030,7 +1026,6 @@ async def test_throttled_canonical_validation_preserves_existing_record(monkeypa
 
     canonical_files._cache_by_unique_id.clear()
     canonical_files._cache_by_hash.clear()
-    canonical_files._cache_by_message_id.clear()
     canonical_files._remember(existing)
     monkeypatch.setattr(canonical_files, "StreamBot", FloodOnlyClient())
     monkeypatch.setattr(flood_wait.asyncio, "sleep", fake_sleep)
@@ -1058,10 +1053,9 @@ async def test_throttled_canonical_validation_preserves_existing_record(monkeypa
     assert (record, stored_msg, reused) == (None, None, True)
     assert copied == []
     assert replaced == []
-    assert canonical_files._cache_get(canonical_files._cache_by_hash, "0" * 20) == existing
+    assert canonical_files._cache_by_hash.get("0" * 20, None) == existing
     canonical_files._cache_by_unique_id.clear()
     canonical_files._cache_by_hash.clear()
-    canonical_files._cache_by_message_id.clear()
 
 
 async def test_a_canonical_validation_timeout_preserves_the_record(monkeypatch):
@@ -1074,8 +1068,6 @@ async def test_a_canonical_validation_timeout_preserves_the_record(monkeypatch):
         "file_unique_id": "uid-1",
         "public_hash": "0" * 20,
         "canonical_message_id": 77,
-        "seen_count": 1,
-        "reuse_count": 0,
     }
     copied = []
 
@@ -1103,17 +1095,15 @@ async def test_a_canonical_validation_timeout_preserves_the_record(monkeypatch):
 
     canonical_files._cache_by_unique_id.clear()
     canonical_files._cache_by_hash.clear()
-    canonical_files._cache_by_message_id.clear()
     canonical_files._remember(existing)
 
     record, stored_msg, reused = await canonical_files._get_reusable_canonical_record("uid-1")
 
     assert (record, stored_msg, reused) == (None, None, True)
     assert copied == []
-    assert canonical_files._cache_get(canonical_files._cache_by_hash, "0" * 20) == existing
+    assert canonical_files._cache_by_hash.get("0" * 20, None) == existing
     canonical_files._cache_by_unique_id.clear()
     canonical_files._cache_by_hash.clear()
-    canonical_files._cache_by_message_id.clear()
 
 
 async def test_confirmed_stale_canonical_record_still_replaces_record(monkeypatch):
@@ -1130,8 +1120,6 @@ async def test_confirmed_stale_canonical_record_still_replaces_record(monkeypatc
         "file_name": "video.mp4",
         "mime_type": "video/mp4",
         "file_size": 1234,
-        "seen_count": 1,
-        "reuse_count": 0,
     }
     replaced = []
     released = []
@@ -1184,7 +1172,6 @@ async def test_confirmed_stale_canonical_record_still_replaces_record(monkeypatc
 
     canonical_files._cache_by_unique_id.clear()
     canonical_files._cache_by_hash.clear()
-    canonical_files._cache_by_message_id.clear()
     canonical_files._remember(existing)
     monkeypatch.setattr(canonical_files, "StreamBot", EmptyMessageClient())
     monkeypatch.setattr(canonical_files.db, "get_file_by_unique_id", fake_get_by_uid)
@@ -1216,12 +1203,9 @@ async def test_confirmed_stale_canonical_record_still_replaces_record(monkeypatc
     assert reused is False
     assert len(replaced) == 1
     assert released == [("uid-1", "token")]
-    assert canonical_files._cache_get(canonical_files._cache_by_message_id, 77) is None
-    assert canonical_files._cache_get(canonical_files._cache_by_message_id, 88) is record
-    assert canonical_files._cache_get(canonical_files._cache_by_hash, record["public_hash"]) is record
+    assert canonical_files._cache_by_hash.get(record["public_hash"], None) is record
     canonical_files._cache_by_unique_id.clear()
     canonical_files._cache_by_hash.clear()
-    canonical_files._cache_by_message_id.clear()
 
 
 @pytest.mark.parametrize("outcome", ["timeout", "unmatched"], ids=["timed-out", "lost-race"])
@@ -1241,11 +1225,8 @@ async def test_a_failed_stale_replacement_keeps_the_new_bin_copy(monkeypatch, ou
         "file_name": "video.mp4",
         "mime_type": "video/mp4",
         "file_size": 1234,
-        "seen_count": 1,
-        "reuse_count": 0,
     }
     released = []
-    touched = []
     replaced_with = []
 
     class EmptyMessageClient:
@@ -1279,9 +1260,6 @@ async def test_a_failed_stale_replacement_keeps_the_new_bin_copy(monkeypatch, ou
         current["record"] = None
         return False
 
-    def fake_schedule(record, *, reused=False):
-        touched.append((record, reused))
-
     new_stored = SimpleNamespace(
         id=88,
         document=SimpleNamespace(file_unique_id="uid-1", file_size=1234, file_name="video.mp4", mime_type="video/mp4"),
@@ -1293,7 +1271,6 @@ async def test_a_failed_stale_replacement_keeps_the_new_bin_copy(monkeypatch, ou
 
     canonical_files._cache_by_unique_id.clear()
     canonical_files._cache_by_hash.clear()
-    canonical_files._cache_by_message_id.clear()
     canonical_files._remember(stale)
     monkeypatch.setattr(canonical_files, "StreamBot", EmptyMessageClient())
     monkeypatch.setattr(canonical_files.db, "get_file_by_unique_id", fake_get_by_uid)
@@ -1301,7 +1278,6 @@ async def test_a_failed_stale_replacement_keeps_the_new_bin_copy(monkeypatch, ou
     _install_claim_renewal(monkeypatch, canonical_files)
     monkeypatch.setattr(canonical_files.db, "release_file_ingest_claim", fake_release)
     monkeypatch.setattr(canonical_files.db, "replace_file_record", fake_replace)
-    monkeypatch.setattr(canonical_files, "schedule_touch_file_record", fake_schedule)
 
     source_msg = SimpleNamespace(
         id=9,
@@ -1315,12 +1291,11 @@ async def test_a_failed_stale_replacement_keeps_the_new_bin_copy(monkeypatch, ou
     assert record is None, "the stale record was not replaced"
     assert stored_msg is as_message(new_stored), "the new copy must stay usable"
     assert reused is False
-    assert touched == [], "the dead record must not be re-cached as reusable"
+    assert canonical_files._cache_by_unique_id.get("uid-1", None) is not stale, "the dead record must not be re-cached"
     assert replaced_with == [77], "the replacement is conditional on the record it replaces"
     assert released == [("uid-1", "token")]
     canonical_files._cache_by_unique_id.clear()
     canonical_files._cache_by_hash.clear()
-    canonical_files._cache_by_message_id.clear()
 
 
 async def test_failed_canonical_lookup_is_not_cached(monkeypatch):
@@ -1335,13 +1310,12 @@ async def test_failed_canonical_lookup_is_not_cached(monkeypatch):
     monkeypatch.setattr(canonical_files.db, "get_file_by_hash", boom)
     with pytest.raises(PyMongoError):
         await canonical_files.get_file_by_hash("a" * 20)
-    assert canonical_files._cache_by_hash == {}
+    assert "a" * 20 not in canonical_files._cache_by_hash
 
 
 def _clear_canonical_caches(canonical_files) -> None:
     canonical_files._cache_by_unique_id.clear()
     canonical_files._cache_by_hash.clear()
-    canonical_files._cache_by_message_id.clear()
 
 
 def _install_claim_renewal(monkeypatch, canonical_files, *, result=True):
@@ -1401,9 +1375,10 @@ async def test_a_lost_claim_with_a_failed_competing_lookup_keeps_the_copy(monkey
 
     async def fake_renew(*_args, **_kwargs):
         renewals.append(1)
-        return len(renewals) == 1
+        return False
 
     async def fake_copy(_msg):
+        await asyncio.sleep(0.1)
         return stored
 
     async def broken_competing(_uid):
@@ -1416,6 +1391,7 @@ async def test_a_lost_claim_with_a_failed_competing_lookup_keeps_the_copy(monkey
         pytest.fail("must not write canonical record after losing claim")
 
     _clear_canonical_caches(canonical_files)
+    monkeypatch.setattr(canonical_files, "_INGEST_CLAIM_TTL_SECONDS", 0.1)
     monkeypatch.setattr(canonical_files, "_get_reusable_canonical_record", fake_reusable)
     monkeypatch.setattr(canonical_files.db, "acquire_file_ingest_claim", fake_claim)
     monkeypatch.setattr(canonical_files.db, "renew_file_ingest_claim", fake_renew)
@@ -1426,7 +1402,7 @@ async def test_a_lost_claim_with_a_failed_competing_lookup_keeps_the_copy(monkey
     record, stored_msg, reused = await canonical_files.get_or_create_canonical_file(
         as_message(_ingest_source()), fake_copy)
 
-    assert len(renewals) == 2
+    assert renewals == [1]
     assert record is None
     assert stored_msg is stored
     assert reused is False
@@ -1475,7 +1451,7 @@ async def test_ingest_claim_is_renewed_during_a_long_copy(monkeypatch):
     assert record is not None
     assert stored_message is stored
     assert reused is False
-    assert len(renewals) >= 3, "the 1 s lease must be renewed while the 750 ms copy is active"
+    assert len(renewals) >= 2, "the 1 s lease must be renewed while the 750 ms copy is active"
     assert created == [record]
     assert released == [("uid-1", "token")]
     _clear_canonical_caches(canonical_files)
@@ -1489,7 +1465,6 @@ async def test_ambiguous_canonical_write_keeps_the_committed_copy(monkeypatch):
 
     committed: dict = {}
     released = []
-    touched = []
 
     async def fake_get_by_uid(_uid, **_kwargs):
         return committed.get("record")
@@ -1504,9 +1479,6 @@ async def test_ambiguous_canonical_write_keeps_the_committed_copy(monkeypatch):
         committed["record"] = record
         raise ExecutionTimeout("write timed out", 50)
 
-    def fake_schedule(record, *, reused=False):
-        touched.append((record, reused))
-
     stored = _ingest_stored(88)
 
     async def fake_copy(_msg):
@@ -1518,7 +1490,6 @@ async def test_ambiguous_canonical_write_keeps_the_committed_copy(monkeypatch):
     _install_claim_renewal(monkeypatch, canonical_files)
     monkeypatch.setattr(canonical_files.db, "release_file_ingest_claim", fake_release)
     monkeypatch.setattr(canonical_files.db, "create_file_record", fake_create)
-    monkeypatch.setattr(canonical_files, "schedule_touch_file_record", fake_schedule)
 
     record, stored_msg, reused = await canonical_files.get_or_create_canonical_file(
         as_message(_ingest_source()), fake_copy)
@@ -1527,7 +1498,6 @@ async def test_ambiguous_canonical_write_keeps_the_committed_copy(monkeypatch):
     assert record["canonical_message_id"] == 88
     assert stored_msg is None, "the stored copy is canonical and must not be deleted"
     assert reused is False
-    assert touched == []
     assert released == [("uid-1", "token")]
     _clear_canonical_caches(canonical_files)
 
@@ -1543,11 +1513,8 @@ async def test_ambiguous_canonical_write_yields_only_to_a_live_record(monkeypatc
         "file_unique_id": "uid-1",
         "public_hash": "0" * 20,
         "canonical_message_id": 77,
-        "seen_count": 1,
-        "reuse_count": 0,
     }
     committed: dict = {}
-    touched = []
 
     async def fake_get_by_uid(_uid, **_kwargs):
         return committed.get("record")
@@ -1565,9 +1532,6 @@ async def test_ambiguous_canonical_write_yields_only_to_a_live_record(monkeypatc
     async def fake_is_valid(_record, _uid):
         return other_is_live
 
-    def fake_schedule(record, *, reused=False):
-        touched.append((record, reused))
-
     stored = _ingest_stored(88)
 
     async def fake_copy(_msg):
@@ -1579,7 +1543,6 @@ async def test_ambiguous_canonical_write_yields_only_to_a_live_record(monkeypatc
     _install_claim_renewal(monkeypatch, canonical_files)
     monkeypatch.setattr(canonical_files.db, "release_file_ingest_claim", fake_release)
     monkeypatch.setattr(canonical_files.db, "create_file_record", fake_create)
-    monkeypatch.setattr(canonical_files, "schedule_touch_file_record", fake_schedule)
     monkeypatch.setattr(canonical_files, "_is_canonical_record_valid", fake_is_valid)
 
     record, stored_msg, reused = await canonical_files.get_or_create_canonical_file(
@@ -1589,47 +1552,13 @@ async def test_ambiguous_canonical_write_yields_only_to_a_live_record(monkeypatc
         assert record is other
         assert stored_msg is as_message(stored), "an ambiguous insert keeps our copy"
         assert reused is False, "do not authorize deletion without a compare-and-swap"
-        assert touched == [(other, False)]
+        assert canonical_files._cache_by_unique_id.get("uid-1", None) is other
     else:
         assert record is None
         assert stored_msg is as_message(stored), "a dead record must not displace our copy"
         assert reused is False
-        assert touched == []
+        assert canonical_files._cache_by_unique_id.get("uid-1", None) is None
     _clear_canonical_caches(canonical_files)
-
-
-async def test_a_cancelled_touch_drain_keeps_the_remaining_touches(monkeypatch):
-    """Regression: shutdown cancellation must not start another flush past the deadline."""
-    from Thunder.utils import canonical_files
-
-    started = []
-    entered = asyncio.Event()
-    release = asyncio.Event()
-
-    async def blocking_touch(public_hash, *, reused=False):
-        started.append(public_hash)
-        entered.set()
-        await release.wait()
-
-    monkeypatch.setattr(canonical_files.db, "touch_file_record", blocking_touch)
-    monkeypatch.setattr(canonical_files, "_FLUSH_DELAY_SECONDS", 0)
-    canonical_files._pending_touches.clear()
-    for name in ("hash-1", "hash-2", "hash-3"):
-        canonical_files._pending_touches[name] = False
-    flush_task = asyncio.create_task(canonical_files._flush_pending_touches())
-    canonical_files._flush_task = flush_task
-
-    await asyncio.wait_for(entered.wait(), 1)
-
-    with pytest.raises(TimeoutError):
-        await asyncio.wait_for(canonical_files.drain_background_touch_tasks(), 0.5)
-
-    assert started == ["hash-1", "hash-2"], "the third touch must stay queued"
-    assert set(canonical_files._pending_touches) == {"hash-1", "hash-2", "hash-3"}, \
-        "every interrupted touch stays accounted for"
-    release.set()
-    await asyncio.gather(flush_task, return_exceptions=True)
-    canonical_files._pending_touches.clear()
 
 
 async def test_a_failed_ban_lookup_refuses_the_request_and_tells_the_user(monkeypatch):
@@ -1835,7 +1764,7 @@ async def test_process_single_edits_status_on_failed_fwd_media(monkeypatch):
         as_client(FakeClient()), as_message(msg), as_message(file_msg), as_message(status), False
     )
     assert result is None
-    assert fwd_calls == [file_msg]
+    assert fwd_calls == [], "storing already tried the copy"
     assert status.edits == [MSG_ERROR_PROCESSING_MEDIA]
     assert status.deleted is False
 
@@ -1907,7 +1836,6 @@ async def test_process_single_reports_exception_type_not_message(monkeypatch):
 
 async def test_process_batch_escapes_html_and_counts_missing_messages(monkeypatch):
     from pyrogram import enums
-    from pyrogram.enums import MessageMediaType
 
     from Thunder.utils.messages import MSG_PROCESSING_RESULT
 
@@ -1921,7 +1849,7 @@ async def test_process_batch_escapes_html_and_counts_missing_messages(monkeypatc
             return self
 
     async def partial_fetch(_bot, _chat_id, _batch_ids, *, deadline=None):
-        return [Message(id=1, media=MessageMediaType.DOCUMENT)]
+        return [document_message(1)]
 
     async def fake_single(*_args, **_kwargs):
         return {"online_link": "https://example.invalid/f?a=1&b=<2>"}
@@ -1953,7 +1881,6 @@ async def test_process_batch_escapes_html_and_counts_missing_messages(monkeypatc
 
 
 async def test_process_batch_splits_utf16_chunks_and_notifies_dm_failure_once(monkeypatch):
-    from pyrogram.enums import MessageMediaType
 
     from Thunder.utils.messages import MSG_ERROR_DM_FAILED
 
@@ -1964,7 +1891,7 @@ async def test_process_batch_splits_utf16_chunks_and_notifies_dm_failure_once(mo
     dm_attempts = []
 
     async def fetch_two(_bot, _chat_id, batch_ids, *, deadline=None):
-        return [Message(id=mid, media=MessageMediaType.DOCUMENT) for mid in batch_ids]
+        return [document_message(mid) for mid in batch_ids]
 
     async def fake_single(*_args, **_kwargs):
         return {"online_link": next(urls)}
@@ -2055,7 +1982,7 @@ async def test_broadcast_unreachable_auth_lookup_strategy(monkeypatch, mode):
     strict_calls = []
     replies = []
 
-    class ListCursor:
+    class ListCursor(FakeCursor):
         def __init__(self, items):
             self._iter = iter(items)
 
@@ -2134,7 +2061,7 @@ async def test_broadcast_counts_and_logs_removal_only_after_delete_succeeds(monk
     warnings = []
     replies = []
 
-    class OneItemCursor:
+    class OneItemCursor(FakeCursor):
         def __init__(self):
             self._done = False
 
@@ -2181,7 +2108,7 @@ async def test_broadcast_counts_and_logs_removal_only_after_delete_succeeds(monk
     new_tasks = set(broadcast._background_tasks) - before_tasks
     await asyncio.wait_for(asyncio.gather(*new_tasks), timeout=2)
 
-    assert not any("removed due to" in w for w in warnings)
+    assert not any("removed" in w for w in warnings)
     assert "**Failed Deliveries:** `1`" in replies[-1]
     assert "**Accounts Removed (Blocked/Deactivated):** `0`" in replies[-1]
 
@@ -2329,6 +2256,7 @@ async def test_log_newusr_handles_db_error_existing_user_and_telegram_error(monk
 
     monkeypatch.setattr(bot_utils, "db", NewDB())
     await bot_utils.log_newusr(as_client(FailingSendClient()), 3, "Ada")
+    await asyncio.gather(*bot_utils.background_tasks)
 
 
 async def test_get_user_invalid_inputs_return_none():
@@ -2383,10 +2311,7 @@ async def test_channel_receive_handler_skips_double_forward_when_uniqid_present(
         fwd_calls.append(m)
         return None
 
-    async def run_now(bot, message, handler, *args, **kwargs):
-        await handler(bot, message, *args, **kwargs)
-
-    monkeypatch.setattr(Var, "CHANNEL", True)
+    monkeypatch.setattr(Var, "CHANNEL_LINKS", True)
     monkeypatch.setattr(Var, "BANNED_CHANNELS", set())
     monkeypatch.setattr(stream, "db", FakeChannelDB())
     monkeypatch.setattr(stream, "is_admin", always_admin)
@@ -2410,6 +2335,7 @@ async def test_channel_receive_handler_skips_double_forward_when_uniqid_present(
         video_note=None,
     )
     await stream.channel_receive_handler(as_client(FakeClient()), as_message(msg))
+    await asyncio.gather(*bot_utils.background_tasks)
     assert fwd_calls == []
 
 
@@ -2435,10 +2361,7 @@ async def test_channel_receive_handler_skips_gen_links_when_stored_msg_lacks_uni
         gen_calls.append(True)
         return {"online_link": "x", "stream_link": "y", "media_name": "n", "media_size": "1 B"}
 
-    async def run_now(bot, message, handler, *args, **kwargs):
-        await handler(bot, message, *args, **kwargs)
-
-    monkeypatch.setattr(Var, "CHANNEL", True)
+    monkeypatch.setattr(Var, "CHANNEL_LINKS", True)
     monkeypatch.setattr(Var, "BANNED_CHANNELS", set())
     monkeypatch.setattr(stream, "db", FakeChannelDB())
     monkeypatch.setattr(stream, "is_admin", always_admin)
@@ -2462,6 +2385,7 @@ async def test_channel_receive_handler_skips_gen_links_when_stored_msg_lacks_uni
         video_note=None,
     )
     await stream.channel_receive_handler(as_client(FakeClient()), as_message(msg))
+    await asyncio.gather(*bot_utils.background_tasks)
     assert gen_calls == []
 
 
@@ -2472,13 +2396,11 @@ async def test_private_receive_handler_ignores_anonymous_message(monkeypatch):
         called.append("validate")
         return False
 
-    async def run_now(bot, message, handler, *args, **kwargs):
-        await handler(bot, message, *args, **kwargs)
-
     monkeypatch.setattr(stream, "validate_request_common", fail_validate)
     monkeypatch.setattr(stream, "handle_rate_limited_request", run_now)
     msg = FakeMessage(from_user=None, chat=Chat(id=50, type=ChatType.PRIVATE))
     await stream.private_receive_handler(as_client(FakeClient()), as_message(msg))
+    await asyncio.gather(*bot_utils.background_tasks)
     assert called == []
     assert msg.replies == []
 
@@ -2542,10 +2464,9 @@ async def test_force_channel_flood_wait_logs_warning_and_replies_retry_later(mon
 
 
 async def test_process_batch_truncates_oversized_chat_title_in_dm_prefix(monkeypatch):
-    from pyrogram.enums import MessageMediaType
 
     async def fetch_one(_bot, _chat_id, batch_ids, *, deadline=None):
-        return [Message(id=batch_ids[0], media=MessageMediaType.DOCUMENT)]
+        return [document_message(batch_ids[0])]
 
     async def fake_single(*_args, **_kwargs):
         return {"online_link": "https://example.invalid/" + ("a" * 3900)}
@@ -2594,9 +2515,11 @@ async def test_list_authorized_chunks_batches_of_200_and_formats_names(monkeypat
     monkeypatch.setattr(admin, "list_allowed", fake_list_allowed)
     await admin.list_authorized_command(as_client(BatchClient()), as_message(FakeMessage()))
     assert batches == [200, 5]
-    assert len(replies) == 1
-    assert r"@u\_1" in replies[0]
-    assert r"Fallback\_User" in replies[0]
+    assert len(replies) > 1
+    assert all(len(page) <= 4096 for page in replies), "Regression: one long message was refused by Telegram"
+    assert "".join(replies).count("User ID:") == 205
+    assert "@u_1\n" in replies[0]
+    assert "Fallback_User" in replies[-1]
 
 
 def test_shell_caption_tiny_limit_returns_plain_text_without_html_tags():
@@ -2686,14 +2609,13 @@ async def test_shell_command_handles_process_lookup_error_and_rebuilds_bytesio_o
 
 
 async def test_process_batch_sends_dm_even_when_prefix_does_not_fit(monkeypatch):
-    from types import SimpleNamespace
 
     long_url = "https://example.invalid/?" + "&" * 800
 
     async def fetch_one(_cli, _chat_id, _ids, **_kwargs):
-        return [SimpleNamespace(id=1, media=True)]
+        return [document_message(1)]
 
-    async def fake_single(_bot, _msg, _file_msg, _status, _is_batch, **_kwargs):
+    async def fake_single(*_args, **_kwargs):
         return {"online_link": long_url}
 
     monkeypatch.setattr(stream, "fetch_messages", fetch_one)

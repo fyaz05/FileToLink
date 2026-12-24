@@ -40,6 +40,13 @@ logging.logThreads = False
 logging.logProcesses = False
 
 log_queue = queue.Queue(maxsize=10000)
+SENTINEL_TIMEOUT_SECONDS = 5.0
+
+
+class _Listener(QueueListener):
+    def enqueue_sentinel(self) -> None:
+        """Wait for room; the default raises queue.Full at once."""
+        log_queue.put(None, timeout=SENTINEL_TIMEOUT_SECONDS)
 
 
 def _looks_like_mongo_host(segment: str) -> bool:
@@ -277,13 +284,16 @@ if _console_stream is not None:
         console_handler.stream.reconfigure(encoding="utf-8", errors="replace")
     handlers.append(console_handler)
 
-listener = QueueListener(log_queue, *handlers, respect_handler_level=True)
+listener = _Listener(log_queue, *handlers, respect_handler_level=True)
 listener.start()
 
 logger = logging.getLogger("ThunderBot")
 logger.setLevel(logging.INFO)
 logger.propagate = False
-logger.addHandler(QueueHandler(log_queue))
+_queue_handler = QueueHandler(log_queue)
+logger.addHandler(_queue_handler)
+# Library warnings and errors (wzgram, aiohttp, asyncio) get the same file and redaction.
+logging.getLogger().addHandler(_queue_handler)
 
 if file_handler is None:
     logger.warning("File logging disabled; no writable log directory found")

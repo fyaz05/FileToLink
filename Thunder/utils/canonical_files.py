@@ -3,7 +3,6 @@
 import asyncio
 import datetime
 import hashlib
-from collections import OrderedDict
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from typing import Any
@@ -17,12 +16,12 @@ from Thunder.utils.bot_utils import safe_delete_message
 from Thunder.utils.database import db
 from Thunder.utils.file_properties import fetch_message, get_fname, get_media, get_uniqid, mime_from_media
 from Thunder.utils.flood_wait import (
-    DEFAULT_MAX_FLOOD_WAIT_SECONDS,
     FLOOD_WAIT_ERRORS,
     Deadline,
     with_flood_retry,
 )
 from Thunder.utils.logger import logger
+from Thunder.utils.ttl_cache import TTLCache
 from Thunder.vars import Var
 
 PUBLIC_HASH_LENGTH = 20
@@ -34,19 +33,13 @@ _INGEST_CLAIM_TTL_SECONDS = 60
 _INGEST_CLAIM_WAIT_SECONDS = 15
 _INGEST_CLAIM_POLL_SECONDS = 0.5
 _MAX_INGEST_RETRIES = 10
-_CACHE_PRUNE_INTERVAL = 50
 
-_cache_by_unique_id: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
-_cache_by_hash: OrderedDict[str, tuple[float, dict[str, Any]]] = OrderedDict()
-_cache_by_message_id: OrderedDict[int, tuple[float, dict[str, Any]]] = OrderedDict()
+_cache_by_unique_id: TTLCache[str, dict[str, Any]] = TTLCache(_CACHE_TTL_SECONDS, _CACHE_MAX_ITEMS)
+_cache_by_hash: TTLCache[str, dict[str, Any]] = TTLCache(_CACHE_TTL_SECONDS, _CACHE_MAX_ITEMS)
 
 _upload_locks: dict[str, asyncio.Lock] = {}
 _upload_lock_counts: dict[str, int] = {}
 _upload_locks_guard = asyncio.Lock()
-_insert_counter: int = 0
-_pending_touches: dict[str, bool] = {}
-_flush_task: asyncio.Task | None = None
-_FLUSH_DELAY_SECONDS = 10
 
 
 def build_public_hash(file_unique_id: str) -> str:
@@ -64,7 +57,6 @@ def build_file_record(
     if not media or not file_unique_id:
         return None
 
-    now = datetime.datetime.now(datetime.UTC)
     return {
         "file_unique_id": file_unique_id,
         "public_hash": build_public_hash(file_unique_id),
@@ -75,36 +67,9 @@ def build_file_record(
         "media_type": type(media).__name__.lower(),
         "first_source_chat_id": source_chat_id,
         "first_source_message_id": source_message_id,
-        "created_at": now,
+        "created_at": datetime.datetime.now(datetime.UTC),
         "updated_at": _utc_now_ms(),
-        "last_seen_at": now,
-        "seen_count": 1,
-        "reuse_count": 0
     }
-
-
-def _prune_cache(cache: OrderedDict[Any, tuple[float, dict[str, Any]]]) -> None:
-    now = asyncio.get_running_loop().time()
-    expired_keys = [key for key, (ts, _) in cache.items() if now - ts > _CACHE_TTL_SECONDS]
-    for key in expired_keys:
-        cache.pop(key, None)
-    while len(cache) > _CACHE_MAX_ITEMS:
-        cache.popitem(last=False)
-
-
-def _cache_get(
-    cache: OrderedDict[Any, tuple[float, dict[str, Any]]],
-    key: Any
-) -> dict[str, Any] | None:
-    if key not in cache:
-        return None
-    ts, value = cache[key]
-    now = asyncio.get_running_loop().time()
-    if now - ts > _CACHE_TTL_SECONDS:
-        cache.pop(key, None)
-        return None
-    cache.move_to_end(key)
-    return value
 
 
 _EPOCH = datetime.datetime.min.replace(tzinfo=datetime.UTC)
@@ -133,21 +98,6 @@ def _next_updated_at(previous: Any) -> datetime.datetime:
     return candidate
 
 
-def _live_cached_entry(
-    cache: OrderedDict[Any, tuple[float, dict[str, Any]]],
-    key: Any,
-    now: float,
-) -> tuple[float, dict[str, Any]] | None:
-    cached = cache.get(key)
-    if cached is None:
-        return None
-    ts, record = cached
-    if now - ts > _CACHE_TTL_SECONDS:
-        cache.pop(key, None)
-        return None
-    return cached
-
-
 def _is_newer_record(current: dict[str, Any], incoming: dict[str, Any]) -> bool:
     current_ts = _record_updated_at(current)
     incoming_ts = _record_updated_at(incoming)
@@ -161,108 +111,35 @@ def _is_newer_record(current: dict[str, Any], incoming: dict[str, Any]) -> bool:
     return False
 
 
-def _repopulate_siblings(record: dict[str, Any], ts: float, now: float) -> None:
-    for cache, key in (
-        (_cache_by_unique_id, record.get("file_unique_id")),
-        (_cache_by_hash, record.get("public_hash")),
-        (_cache_by_message_id, record.get("canonical_message_id")),
-    ):
-        if key is None:
-            continue
-        cached = cache.get(key)
-        if cached is not None:
-            existing_ts, existing = cached
-            if now - existing_ts <= _CACHE_TTL_SECONDS and (
-                existing is record or _is_newer_record(existing, record)
-            ):
-                continue
-        cache[key] = (ts, record)
-        cache.move_to_end(key)
-        while len(cache) > _CACHE_MAX_ITEMS:
-            cache.popitem(last=False)
+def _cache_slots(record: dict[str, Any]) -> list[tuple[TTLCache[str, dict[str, Any]], str]]:
+    slots = ((_cache_by_unique_id, record.get("file_unique_id")), (_cache_by_hash, record.get("public_hash")))
+    return [(cache, key) for cache, key in slots if key]
 
 
 def _remember(record: dict[str, Any]) -> dict[str, Any]:
-    global _insert_counter
-    now = asyncio.get_running_loop().time()
-    file_unique_id = record.get("file_unique_id")
-    public_hash = record.get("public_hash")
-    canonical_message_id = record.get("canonical_message_id")
-
-    current_entry = None
-    for cache, key in (
-        (_cache_by_unique_id, file_unique_id),
-        (_cache_by_hash, public_hash),
-    ):
-        if key is None:
-            continue
-        entry = _live_cached_entry(cache, key, now)
-        if entry is not None and (
-            current_entry is None or _is_newer_record(entry[1], current_entry[1])
-        ):
-            current_entry = entry
-    if current_entry is not None and current_entry[1] is not record:
-        current_ts, current = current_entry
-        if _is_newer_record(current, record):
-            _repopulate_siblings(current, current_ts, now)
-            return current
-        previous_message_id = current.get("canonical_message_id")
-        if previous_message_id is not None and previous_message_id != canonical_message_id:
-            _cache_by_message_id.pop(previous_message_id, None)
-
-    is_new_key = (
-        (bool(file_unique_id) and file_unique_id not in _cache_by_unique_id)
-        or (bool(public_hash) and public_hash not in _cache_by_hash)
-        or (canonical_message_id is not None and canonical_message_id not in _cache_by_message_id)
-    )
-    should_prune = False
-    if is_new_key:
-        _insert_counter += 1
-        should_prune = (_insert_counter % _CACHE_PRUNE_INTERVAL == 0)
-
-    if file_unique_id:
-        _cache_by_unique_id[file_unique_id] = (now, record)
-        _cache_by_unique_id.move_to_end(file_unique_id)
-        if should_prune:
-            _prune_cache(_cache_by_unique_id)
-    if public_hash:
-        _cache_by_hash[public_hash] = (now, record)
-        _cache_by_hash.move_to_end(public_hash)
-        if should_prune:
-            _prune_cache(_cache_by_hash)
-    if canonical_message_id is not None:
-        _cache_by_message_id[canonical_message_id] = (now, record)
-        _cache_by_message_id.move_to_end(canonical_message_id)
-        if should_prune:
-            _prune_cache(_cache_by_message_id)
-    return record
+    """Cache `record` unless a newer one is cached already; return the newest."""
+    slots = _cache_slots(record)
+    newest = record
+    for cache, key in slots:
+        cached = cache.get(key, None)
+        if cached is not None and cached is not newest and _is_newer_record(cached, newest):
+            newest = cached
+    for cache, key in slots:
+        # Storing restarts the entry's lifetime, so leave a newer cached record as it is.
+        if newest is record or cache.get(key, None) is not newest:
+            cache.set(key, newest)
+    return newest
 
 
 def _forget(record: dict[str, Any]) -> None:
-    file_unique_id = record.get("file_unique_id")
-    public_hash = record.get("public_hash")
-    canonical_message_id = record.get("canonical_message_id")
-
-    def matches(cache, key) -> bool:
-        cached = cache.get(key)
-        if cached is None:
-            return False
-        cached_record = cached[1]
-        return cached_record is record or (
-            canonical_message_id is not None
-            and cached_record.get("canonical_message_id") == canonical_message_id
-        )
-
-    if file_unique_id and matches(_cache_by_unique_id, file_unique_id):
-        _cache_by_unique_id.pop(file_unique_id, None)
-    if public_hash and matches(_cache_by_hash, public_hash):
-        _cache_by_hash.pop(public_hash, None)
-    if canonical_message_id is not None and matches(_cache_by_message_id, canonical_message_id):
-        _cache_by_message_id.pop(canonical_message_id, None)
+    for cache, key in _cache_slots(record):
+        cached = cache.get(key, None)
+        if cached is not None and cached.get("canonical_message_id") == record.get("canonical_message_id"):
+            cache.pop(key)
 
 
 async def get_file_by_unique_id(file_unique_id: str) -> dict[str, Any] | None:
-    cached = _cache_get(_cache_by_unique_id, file_unique_id)
+    cached = _cache_by_unique_id.get(file_unique_id, None)
     if cached:
         return cached
     record = await db.get_file_by_unique_id(file_unique_id)
@@ -270,94 +147,11 @@ async def get_file_by_unique_id(file_unique_id: str) -> dict[str, Any] | None:
 
 
 async def get_file_by_hash(public_hash: str) -> dict[str, Any] | None:
-    cached = _cache_get(_cache_by_hash, public_hash)
+    cached = _cache_by_hash.get(public_hash, None)
     if cached:
         return cached
     record = await db.get_file_by_hash(public_hash)
     return _remember(record) if record else None
-
-
-async def get_file_by_message_id(canonical_message_id: int) -> dict[str, Any] | None:
-    cached = _cache_get(_cache_by_message_id, canonical_message_id)
-    if cached:
-        return cached
-    record = await db.get_file_by_message_id(canonical_message_id)
-    return _remember(record) if record else None
-
-
-async def touch_file_record(record: dict[str, Any], *, reused: bool = False) -> None:
-    if not record.get("public_hash"):
-        return
-    record["last_seen_at"] = datetime.datetime.now(datetime.UTC)
-    record["seen_count"] = int(record.get("seen_count", 0)) + 1
-    if reused:
-        record["reuse_count"] = int(record.get("reuse_count", 0)) + 1
-    _remember(record)
-    await db.touch_file_record(record["public_hash"], reused=reused, raise_on_error=True)
-
-
-async def _flush_touch_items() -> None:
-    # Pop one at a time: a cancellation mid-flush must leave the rest queued
-    # for the final drain instead of dropping the whole batch.
-    while _pending_touches:
-        public_hash = next(iter(_pending_touches))
-        reused = _pending_touches.pop(public_hash)
-        try:
-            await db.touch_file_record(public_hash, reused=reused)
-        except asyncio.CancelledError:
-            # The write may not have been applied; keep the touch accounted for
-            # and merge the flags like schedule_touch_file_record does.
-            _pending_touches[public_hash] = _pending_touches.get(public_hash, False) or reused
-            raise
-        except Exception as e:
-            logger.error(f"Failed to flush touch for {public_hash}: {type(e).__name__}")
-
-
-async def _flush_pending_touches() -> None:
-    global _flush_task
-    try:
-        await asyncio.sleep(_FLUSH_DELAY_SECONDS)
-        await _flush_touch_items()
-    finally:
-        if _flush_task is asyncio.current_task():
-            _flush_task = None
-
-
-def schedule_touch_file_record(record: dict[str, Any], *, reused: bool = False) -> None:
-    global _flush_task
-    if not record.get("public_hash"):
-        return
-
-    record["last_seen_at"] = datetime.datetime.now(datetime.UTC)
-    record["seen_count"] = int(record.get("seen_count", 0)) + 1
-    if reused:
-        record["reuse_count"] = int(record.get("reuse_count", 0)) + 1
-    _remember(record)
-
-    public_hash = record["public_hash"]
-    _pending_touches[public_hash] = _pending_touches.get(public_hash, False) or reused
-
-    if _flush_task is None or _flush_task.done():
-        _flush_task = asyncio.create_task(_flush_pending_touches())
-
-
-async def drain_background_touch_tasks() -> None:
-    global _flush_task
-    task = _flush_task
-    if task and not task.done():
-        task.cancel()
-        try:
-            await task
-        except asyncio.CancelledError:
-            current = asyncio.current_task()
-            if current is not None and current.cancelling():
-                # The drain itself was cancelled (shutdown deadline): stop now
-                # and let the unprocessed touches stay queued.
-                raise
-    if _flush_task is task:
-        _flush_task = None
-
-    await _flush_touch_items()
 
 
 async def _fetch_canonical_message(record: dict[str, Any]) -> Message | None:
@@ -371,7 +165,6 @@ async def _fetch_canonical_message(record: dict[str, Any]) -> Message | None:
             lambda: fetch_message(
                 StreamBot, int(Var.BIN_CHANNEL), int(canonical_message_id),
                 deadline=deadline),
-            max_wait=DEFAULT_MAX_FLOOD_WAIT_SECONDS,
             deadline=deadline,
         )
     except Exception as e:
@@ -417,7 +210,7 @@ async def _get_reusable_canonical_record(
         is_valid = False
 
     if is_valid:
-        return existing, None, False
+        return _remember(existing), None, False
 
     _forget(existing)
     return None, existing, False
@@ -493,7 +286,7 @@ async def _recover_ambiguous_write(
     if not still_valid:
         logger.warning(f"Other canonical record for {file_unique_id} is stale; keeping our copy")
         return None
-    schedule_touch_file_record(existing, reused=previous_record is not None)
+    _remember(existing)
     # Only a conditional replacement (previous_record set) is a compare-and-
     # swap. An ambiguous insert may have raced another worker when indexes are
     # absent, so keep our uploaded copy and never authorize deleting it.
@@ -506,8 +299,6 @@ def _merge_replacement_record(
 ) -> dict[str, Any]:
     refreshed["created_at"] = existing.get("created_at", refreshed["created_at"])
     refreshed["updated_at"] = _next_updated_at(existing.get("updated_at"))
-    refreshed["seen_count"] = int(existing.get("seen_count", 0)) + 1
-    refreshed["reuse_count"] = int(existing.get("reuse_count", 0))
     refreshed["first_source_chat_id"] = existing.get(
         "first_source_chat_id",
         refreshed.get("first_source_chat_id")
@@ -551,17 +342,27 @@ async def _maintain_ingest_claim(
     file_unique_id: str,
     owner_token: str,
     ttl_seconds: int,
+    confirmed_at: float,
 ) -> AsyncGenerator[Callable[[], Awaitable[bool]]]:
-    """Keep a live distributed claim fresh until the protected work finishes."""
+    """Keep a live distributed claim fresh until the protected work finishes.
+
+    The yielded check asks the database only when ownership was not confirmed recently: no other
+    worker can take a claim before it expires. `confirmed_at` is the loop time before acquiring it.
+    """
     stop = asyncio.Event()
     lost = asyncio.Event()
     renew_lock = asyncio.Lock()
     interval = max(ttl_seconds / 3, 0.001)
+    loop = asyncio.get_running_loop()
 
     async def renew() -> bool:
+        nonlocal confirmed_at
         async with renew_lock:
             if lost.is_set():
                 return False
+            started = loop.time()
+            if started - confirmed_at < interval:
+                return True
             try:
                 still_owned = await db.renew_file_ingest_claim(
                     file_unique_id,
@@ -573,7 +374,9 @@ async def _maintain_ingest_claim(
                     f"Error maintaining ingest claim for {file_unique_id}: {type(e).__name__}"
                 )
                 still_owned = False
-            if not still_owned:
+            if still_owned:
+                confirmed_at = started
+            else:
                 lost.set()
             return still_owned
 
@@ -599,7 +402,7 @@ async def _maintain_ingest_claim(
         cancelled = False
         while not task.done():
             try:
-                await task
+                await asyncio.shield(task)
             except asyncio.CancelledError:
                 cancelled = True
         if cancelled:
@@ -624,9 +427,9 @@ async def get_or_create_canonical_file(
                 # Unconfirmed record: callers must not serve it or copy again.
                 return None, None, True
             if reusable_record:
-                schedule_touch_file_record(reusable_record, reused=True)
                 return reusable_record, None, True
 
+            confirmed_at = asyncio.get_running_loop().time()
             claim_acquired, owner_token = await db.acquire_file_ingest_claim(
                 file_unique_id,
                 ttl_seconds=_INGEST_CLAIM_TTL_SECONDS
@@ -634,7 +437,6 @@ async def get_or_create_canonical_file(
             if not claim_acquired:
                 reusable_record = await _safe_competing_record(file_unique_id)
                 if reusable_record:
-                    schedule_touch_file_record(reusable_record, reused=True)
                     return reusable_record, None, True
                 continue
             # An acquired lease always carries a token; if one ever did not,
@@ -646,13 +448,13 @@ async def get_or_create_canonical_file(
                     file_unique_id,
                     claim_token,
                     _INGEST_CLAIM_TTL_SECONDS,
+                    confirmed_at,
                 ) as renew_claim:
                     reusable_record, stale_record, throttled = await _get_reusable_canonical_record(file_unique_id)
                     if throttled:
                         # Unconfirmed record: callers must not serve it or copy again.
                         return None, None, True
                     if reusable_record:
-                        schedule_touch_file_record(reusable_record, reused=True)
                         return reusable_record, None, True
 
                     # Check ownership before copying even without a stale record:
@@ -666,7 +468,6 @@ async def get_or_create_canonical_file(
                         if not claim_owned:
                             reusable_record = await _safe_competing_record(file_unique_id)
                             if reusable_record:
-                                schedule_touch_file_record(reusable_record, reused=True)
                                 return reusable_record, None, True
                             continue
                         return None, None, False
@@ -675,7 +476,6 @@ async def get_or_create_canonical_file(
                     if not claim_owned:
                         reusable_record = await _safe_competing_record(file_unique_id)
                         if reusable_record:
-                            schedule_touch_file_record(reusable_record, reused=True)
                             return reusable_record, stored_message, True
                         return None, stored_message, False
 
@@ -709,7 +509,6 @@ async def get_or_create_canonical_file(
                     except DuplicateKeyError:
                         reusable_record = await _safe_competing_record(file_unique_id)
                         if reusable_record:
-                            schedule_touch_file_record(reusable_record, reused=True)
                             if stored_message:
                                 await safe_delete_message(stored_message)
                             return reusable_record, None, True

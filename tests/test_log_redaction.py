@@ -3,6 +3,7 @@ import datetime
 import logging
 import os
 import stat
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -327,3 +328,22 @@ async def test_saving_a_token_does_not_log_it(caplog):
         database.logger.removeHandler(caplog.handler)
     assert "Saved main token for user 42" in caplog.text
     assert "secret-access-token" not in caplog.text
+
+
+def test_library_errors_reach_the_log_file_without_secrets(tmp_path):
+    """Regression: wzgram and aiohttp errors skipped bot.txt and printed secrets to stderr."""
+    token = "123456:AA" + "s" * 30
+    code = (
+        "import logging\n"
+        "import Thunder.utils.logger as lg\n"
+        f"logging.getLogger('pyrogram.dispatcher').error('handler failed for %s', {token!r})\n"
+        "logging.getLogger('pyrogram.session').info('routine detail')\n"
+        "lg.listener.stop()\n"
+    )
+    env = {**os.environ, "BOT_TOKEN": token, "LOG_DIR": str(tmp_path / "logs")}
+    result = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    log_text = (tmp_path / "logs" / "bot.txt").read_text(encoding="utf-8")
+    assert "pyrogram.dispatcher - ERROR - handler failed for ***" in log_text
+    assert "routine detail" not in log_text + result.stdout
+    assert token not in log_text + result.stdout + result.stderr

@@ -264,6 +264,13 @@ def parse_int(raw: str, *, minimum: int | None = None,
     return value
 
 
+def env_name(name: str, old_name: str) -> str:
+    """`name`, or `old_name` while only that one is set."""
+    if not clean_env_str(os.getenv(name))[0] and clean_env_str(os.getenv(old_name))[0]:
+        return old_name
+    return name
+
+
 def int_env(name: str, default: int, *, required: bool = False,
             minimum: int | None = None,
             maximum: int | None = None,

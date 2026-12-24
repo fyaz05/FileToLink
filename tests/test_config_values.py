@@ -38,8 +38,11 @@ WZGRAM_VARIABLES = {
 }
 TUNING_VARIABLES = WZGRAM_VARIABLES | {
     "MAX_CONCURRENT_STREAMS_TOTAL", "MAX_CONCURRENT_CLIENT_STARTUPS",
+    "SLEEP_THRESHOLD", "OPERATION_SETUP_DEADLINE", "STREAM_IDLE_TIMEOUT", "WORKERS",
+    "CHANNEL_WATCH_INTERVAL", "MAX_QUEUE_SIZE", "MAX_QUEUE_PER_USER", "BIND_ADDRESS",
 }
-CONFIG_VARIABLES = set(GOOD) | PLATFORM_VARIABLES | TUNING_VARIABLES | {
+OLD_NAMES = {"NAME", "CHANNEL", "NO_PORT", "SHORTEN_ENABLED"}
+CONFIG_VARIABLES = set(GOOD) | PLATFORM_VARIABLES | TUNING_VARIABLES | OLD_NAMES | {
     line.partition("=")[0].strip()
     for line in (REPO / "config_sample.env").read_text(encoding="utf-8").splitlines()
     if line.strip() and not line.lstrip().startswith("#") and "=" in line
@@ -392,8 +395,8 @@ def test_unreadable_config_file_does_not_break_environment_only_startup():
 
 
 def test_str_env_empty_quotes_falls_back_to_default(clean_cv_state, monkeypatch):
-    monkeypatch.setenv("NAME", '""')
-    assert cv.str_env("NAME", "ThunderF2L") == "ThunderF2L"
+    monkeypatch.setenv("DATABASE_NAME", '""')
+    assert cv.str_env("DATABASE_NAME", "ThunderF2L") == "ThunderF2L"
     assert cv.CORRECTIONS == []
 
 
@@ -662,12 +665,12 @@ def test_a_configured_fqdn_beats_the_platform_value():
 def test_a_port_in_fqdn_is_used_not_dropped():
     probe = "from Thunder.vars import Var; print('URL', Var.URL)"
     for overrides, expected in [
-        ({"FQDN": "example.com:8443", "NO_PORT": "True"}, "https://example.com:8443/"),
-        ({"FQDN": "example.com:8443", "NO_PORT": "False", "PORT": "8080"},
+        ({"FQDN": "example.com:8443", "HIDE_PORT": "True"}, "https://example.com:8443/"),
+        ({"FQDN": "example.com:8443", "HIDE_PORT": "False", "PORT": "8080"},
          "https://example.com:8443/"),
-        ({"FQDN": "example.com", "NO_PORT": "False", "PORT": "8080"},
+        ({"FQDN": "example.com", "HIDE_PORT": "False", "PORT": "8080"},
          "https://example.com:8080/"),
-        ({"FQDN": "example.com", "NO_PORT": "True"}, "https://example.com/"),
+        ({"FQDN": "example.com", "HIDE_PORT": "True"}, "https://example.com/"),
     ]:
         result = run(overrides, probe)
         assert result.returncode == 0, result.stderr[-400:]
@@ -706,7 +709,7 @@ def test_an_fqdn_with_a_non_numeric_port_is_a_problem(value):
 def test_a_bind_address_fqdn_yields_to_the_platform_host():
     probe = "from Thunder.vars import Var; print('URL', Var.URL)"
     result = run({"FQDN": "::1", "RENDER_EXTERNAL_URL": "https://real.onrender.com",
-                  "NO_PORT": "True"}, probe)
+                  "HIDE_PORT": "True"}, probe)
     assert result.returncode == 0, result.stderr[-400:]
     assert "URL https://real.onrender.com/" in result.stdout
 
@@ -726,7 +729,7 @@ def test_an_fqdn_with_a_numeric_port_or_brackets_still_parses(value):
 
 def test_bracketed_ipv6_port_is_not_joined_to_the_bind_port():
     probe = "from Thunder.vars import Var; print('URL', Var.URL)"
-    result = run({"FQDN": "[2001:db8::1]:8443", "NO_PORT": "False", "PORT": "8080"}, probe)
+    result = run({"FQDN": "[2001:db8::1]:8443", "HIDE_PORT": "False", "PORT": "8080"}, probe)
     assert result.returncode == 0, result.stderr[-400:]
     assert "URL https://[2001:db8::1]:8443/" in result.stdout
 
@@ -736,7 +739,7 @@ def test_a_discarded_bind_fqdn_does_not_leak_its_port_to_the_platform_host():
     result = run({
         "FQDN": "0.0.0.0:8080",
         "RENDER_EXTERNAL_URL": "https://real.onrender.com",
-        "NO_PORT": "True",
+        "HIDE_PORT": "True",
     }, probe)
     assert result.returncode == 0, result.stderr[-400:]
     assert "URL https://real.onrender.com/" in result.stdout
@@ -747,7 +750,7 @@ def test_a_platform_url_keeps_its_explicit_public_port():
     result = run({
         "FQDN": "",
         "RENDER_EXTERNAL_URL": "https://real.onrender.com:8443",
-        "NO_PORT": "True",
+        "HIDE_PORT": "True",
     }, probe)
     assert result.returncode == 0, result.stderr[-400:]
     assert "URL https://real.onrender.com:8443/" in result.stdout
@@ -782,7 +785,7 @@ def test_an_empty_platform_url_falls_back_to_the_bind_address():
         "FQDN": "",
         "RENDER_EXTERNAL_URL": "https://",
         "BIND_ADDRESS": "0.0.0.0",
-        "NO_PORT": "True",
+        "HIDE_PORT": "True",
     }, probe)
     assert result.returncode == 0, result.stderr[-400:]
     assert "URL https://0.0.0.0/" in result.stdout
@@ -804,6 +807,28 @@ def test_the_placeholder_config_still_imports():
                       "DATABASE_URL": "mongodb://localhost:27017/t"})
     result = run(overrides)
     assert result.returncode == 0, result.stderr[-1200:]
+
+
+@pytest.mark.parametrize(("overrides", "expected"), [
+    ({"NAME": "old", "CHANNEL": "True", "NO_PORT": "False", "SHORTEN_ENABLED": "True"},
+     "old True False True"),
+    ({"NAME": "old", "DATABASE_NAME": "new", "CHANNEL": "True", "CHANNEL_LINKS": "False",
+      "NO_PORT": "False", "HIDE_PORT": "True", "SHORTEN_ENABLED": "True", "SHORTEN_TOKEN_LINKS": "False"},
+     "new False True False"),
+    ({"NAME": "old", "DATABASE_NAME": '""'}, "old False True False"),
+    ({}, "ThunderF2L False True False"),
+])
+def test_old_setting_names_work_until_the_new_ones_are_set(overrides, expected):
+    result = run(overrides, "from Thunder.vars import Var as V; "
+                 "print(V.DATABASE_NAME, V.CHANNEL_LINKS, V.HIDE_PORT, V.SHORTEN_TOKEN_LINKS)")
+    assert result.returncode == 0, result.stderr[-400:]
+    assert expected in result.stdout
+
+
+def test_a_bad_value_is_reported_under_the_name_in_use():
+    result = run({"NO_PORT": "maybe"})
+    assert result.returncode != 0
+    assert "NO_PORT must be True or False" in result.stderr
 
 
 def test_the_sample_env_values_are_verbatim_safe():
@@ -1152,7 +1177,7 @@ def test_vars_bind_address_and_database_name_validation(tmp_path):
     assert "BIND_ADDRESS" in res.stderr
     assert "secret" not in res.stderr
 
-    res = run({**ok_env, "NAME": "é" * 35})
+    res = run({**ok_env, "DATABASE_NAME": "é" * 35})
     assert res.returncode != 0
     assert "64 UTF-8 bytes" in res.stderr
 

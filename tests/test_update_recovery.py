@@ -1,5 +1,6 @@
 """Regression tests for the update.py defects found in review."""
 import os
+import pathlib
 import subprocess
 import sys
 
@@ -629,3 +630,82 @@ def test_preflight_keeps_healthy_checkout_with_stale_bootstrap_marker(tmp_path, 
     assert dropped == []
     assert (app / ".git").is_dir()
 
+
+def test_an_unchanged_upstream_skips_the_work_only_after_a_verified_update(tmp_path, monkeypatch):
+    """Regression: every restart took a backup, ran pip and re-checked the app for nothing."""
+    def git(*args, cwd):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+                       cwd=cwd, env=GIT_ENV, check=True, capture_output=True)
+
+    upstream, app = tmp_path / "upstream", tmp_path / "work" / "app"
+    upstream.mkdir()
+    app.parent.mkdir()
+    git("init", "-q", "-b", "main", cwd=upstream)
+    (upstream / "a.txt").write_text("1", encoding="utf-8")
+    git("add", ".", cwd=upstream)
+    git("commit", "-qm", "1", cwd=upstream)
+    git("clone", "-q", str(upstream), str(app), cwd=tmp_path)
+    monkeypatch.chdir(app)
+    module = load_update()
+    installs, valid = [], [False]
+
+    def install():
+        installs.append(1)
+        return True, True
+
+    monkeypatch.setattr(module, "_install_requirements", install)
+    monkeypatch.setattr(module, "_validate", lambda: valid[0])
+    monkeypatch.setattr(module, "_stale_sessions", list)
+
+    def update():
+        return module._run_update(str(upstream), "main", if_changed=True)
+
+    with pytest.raises(module.DependencyUpdateError):
+        update()
+    valid[0] = True
+    assert update() is True, "a failed check must not be remembered as verified"
+    assert len(installs) == 2
+    assert update() is True
+    assert len(installs) == 2, "nothing changed since the verified update"
+
+    git("branch", "backup/main", cwd=upstream)
+    (upstream / "a.txt").write_text("2", encoding="utf-8")
+    git("commit", "-qam", "2", cwd=upstream)
+    assert update() is True
+    assert len(installs) == 3
+    assert (app / "a.txt").read_text(encoding="utf-8") == "2", "backup/main must not be mistaken for main"
+    assert update() is True
+    assert len(installs) == 3
+
+    assert module._run_update(str(upstream), "main") is True
+    assert len(installs) == 4, "a manual run repairs the environment"
+
+    git("branch", "stable", cwd=upstream)
+    (upstream / "a.txt").write_text("3", encoding="utf-8")
+    git("commit", "-qam", "3", cwd=upstream)
+    valid[0] = False
+    with pytest.raises(module.DependencyUpdateError):
+        update()
+    valid[0] = True
+    git("reset", "-q", "--hard", "stable", cwd=upstream)
+    assert update() is True
+    assert len(installs) == 6, "a failed update voids the old check"
+
+    monkeypatch.setattr(module, "sys_version", "another interpreter")
+    assert update() is True
+    assert len(installs) == 7, "a new interpreter needs its own check"
+
+    # A record that cannot be cleared stops the update before installing.
+    (upstream / "a.txt").write_text("3", encoding="utf-8")
+    git("commit", "-qam", "3", cwd=upstream)
+    real_unlink = pathlib.Path.unlink
+
+    def unlink(self, *args, **kwargs):
+        if self == pathlib.Path(module._VERIFIED):
+            raise PermissionError("in use")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "unlink", unlink)
+    assert module._run_update(str(upstream), "main") is False
+    assert len(installs) == 7
+    assert (app / "a.txt").read_text(encoding="utf-8") == "2", "the code change must be undone"
