@@ -72,7 +72,7 @@ from Thunder.vars import Var
 BATCH_SIZE = 10
 LINK_CHUNK_SIZE = 20
 MESSAGE_DELAY = 0.5
-# Without the stored copy there are no links, so uploads outlast more flood waits than other sends.
+# No stored copy means no links, so uploads retry more than other sends.
 UPLOAD_ATTEMPTS = 4
 
 

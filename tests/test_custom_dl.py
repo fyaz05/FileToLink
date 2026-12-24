@@ -885,7 +885,7 @@ async def test_reset_connections_closes_idle_media_sessions(fails):
 
 
 async def test_an_internal_error_is_not_reported_as_a_missing_file(monkeypatch):
-    """Regression: any unexpected error became "not found", which also blocks a fallback link for a while."""
+    """Regression: any unexpected error became "not found"."""
     async def broken(*_args, **_kwargs):
         raise KeyError("bug")
 

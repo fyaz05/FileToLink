@@ -689,13 +689,13 @@ def test_an_unchanged_upstream_skips_the_work_only_after_a_verified_update(tmp_p
     valid[0] = True
     git("reset", "-q", "--hard", "stable", cwd=upstream)
     assert update() is True
-    assert len(installs) == 6, "the failed update changed the environment, so the old check no longer counts"
+    assert len(installs) == 6, "a failed update voids the old check"
 
     monkeypatch.setattr(module, "sys_version", "another interpreter")
     assert update() is True
     assert len(installs) == 7, "a new interpreter needs its own check"
 
-    # A record that cannot be cleared would outlive a failed install, so nothing may be installed.
+    # A record that cannot be cleared stops the update before installing.
     (upstream / "a.txt").write_text("3", encoding="utf-8")
     git("commit", "-qam", "3", cwd=upstream)
     real_unlink = pathlib.Path.unlink

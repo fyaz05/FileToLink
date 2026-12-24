@@ -45,7 +45,7 @@ SENTINEL_TIMEOUT_SECONDS = 5.0
 
 class _Listener(QueueListener):
     def enqueue_sentinel(self) -> None:
-        """Wait for room: the default raises queue.Full at once when the queue is full."""
+        """Wait for room; the default raises queue.Full at once."""
         log_queue.put(None, timeout=SENTINEL_TIMEOUT_SECONDS)
 
 

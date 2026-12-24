@@ -352,8 +352,7 @@ class TestExecutor:
 
 
 async def test_executor_requeues_after_a_premium_flood(limiter):
-    """Regression: the executor only caught FloodWait, so a premium flood
-    fell into the generic handler and silently dropped the request."""
+    """Regression: a premium flood silently dropped the request."""
     counts = []
 
     async def flaky():

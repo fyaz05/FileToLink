@@ -912,7 +912,7 @@ def _release_lock(fd: int) -> None:
 
 
 def _forget_verified() -> bool:
-    """Dependencies are about to change, so the last check no longer counts; False if it still would."""
+    """Drop the last check before dependencies change; False if it cannot be removed."""
     try:
         Path(_VERIFIED).unlink(missing_ok=True)
     except NotADirectoryError:
@@ -1104,7 +1104,7 @@ def main() -> int:
             logger.info("No UPSTREAM_REPO set, skipping update")
             return 0
         try:
-            # thunder.sh passes the flag; run by hand, the update also repairs the environment.
+            # Without the flag, the update also repairs the environment.
             result = _run_update(repo, branch, if_changed="--if-changed" in argv[1:])
         except DependencyUpdateError:
             return 2

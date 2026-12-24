@@ -11,8 +11,8 @@ from Thunder.utils.logger import logger
 FLOOD_WAIT_ERRORS = (FloodWait, FloodPremiumWait)
 UNKNOWN_WAIT = 60
 MAX_FLOOD_WAIT_SECONDS = 86_400 * 365
-# Longest wait with_flood_retry sleeps out by default. SLEEP_THRESHOLD must stay below it:
-# wzgram sleeps out shorter waits itself, before this limit is checked.
+# Longest wait with_flood_retry sleeps out by default. Keep SLEEP_THRESHOLD below it:
+# wzgram sleeps out shorter waits first.
 DEFAULT_MAX_FLOOD_WAIT_SECONDS = 300.0
 
 

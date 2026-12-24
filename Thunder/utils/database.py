@@ -147,8 +147,7 @@ class Database:
             try:
                 result = await self.col.delete_many({"_id": {"$nin": keep_ids}})
             finally:
-                # A user added after the listing may have been deleted, even if this failed;
-                # let them register again.
+                # Even a failed cleanup may have deleted a new user; let them register again.
                 self._known_users_generation += 1
                 self._known_users.clear()
             if result.deleted_count > 0:

@@ -1,4 +1,4 @@
-"""Uploads survive flood waits, links survive side failures, non-files are refused, and names are shown as written."""
+"""Link generation: flood waits, side failures, non-files and names."""
 import asyncio
 import time
 from types import SimpleNamespace
@@ -187,7 +187,7 @@ async def test_admin_status_is_cached_only_once_confirmed(monkeypatch):
 
 
 async def test_parallel_sends_all_survive_a_busy_storage_channel(monkeypatch):
-    """Regression: parallel uploads and log entries woke from one flood wait together and used up each other's retry."""
+    """Regression: parallel sends woke from one flood wait together and used up each other's retry."""
     window, sent = 0.1, []
 
     async def limited(*_args, **_kwargs):

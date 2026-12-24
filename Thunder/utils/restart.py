@@ -15,7 +15,7 @@ _requested = False
 
 
 def arm(stop: Callable[[], object] | None) -> None:
-    """Register how to begin the shutdown that a restart request needs; None refuses requests."""
+    """Set how a restart request begins shutdown; None refuses requests."""
     global _stop
     _stop = stop
 

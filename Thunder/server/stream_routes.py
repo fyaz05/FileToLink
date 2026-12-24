@@ -110,8 +110,7 @@ _late_replies: dict[int, float] = {}
 # (loop time, bytes) recently sent to viewers
 _delivered: deque[tuple[float, int]] = deque()
 
-# Fallback links whose file is gone or whose tag is wrong. Remembering them briefly keeps repeated
-# requests from costing a Telegram lookup each.
+# Dead or wrongly tagged fallback links, remembered briefly to spare Telegram lookups.
 _dead_tokens: TTLCache[str, bool] = TTLCache(30, 4096)
 
 HEADERS_SENT_KEY = web.RequestKey("thunder_media_headers_sent", bool)

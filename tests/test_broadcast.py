@@ -74,8 +74,7 @@ async def run(monkeypatch, copy, users=1, cursor_error=None):
     (RuntimeError("boom"), False),
 ])
 async def test_only_users_who_are_gone_are_removed(monkeypatch, error, removed):
-    """Regression: PeerIdInvalid, which a new session can cause, and UserDeactivated, which is
-    about the bot itself, deleted the user."""
+    """Regression: PeerIdInvalid and UserDeactivated deleted users who were not gone."""
     async def copy(_user_id):
         raise error
 
