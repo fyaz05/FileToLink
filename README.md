@@ -137,7 +137,7 @@ base64-encoded `config.env` via `CONFIG_ENV_B64` (direct env vars still win).
 | `MAX_BATCH_FILES` | Maximum files in batch processing | `50` |
 | `CHANNEL` | Allow processing messages from channels | `False` |
 | `BANNED_CHANNELS` | Blocked channel IDs | *(empty)* |
-| `SLEEP_THRESHOLD` | Longest flood wait the Telegram library sleeps out itself, in seconds | `30` |
+| `SLEEP_THRESHOLD` | Longest flood wait the Telegram library sleeps out itself, in seconds; some calls always allow 60 | `30` |
 | `OPERATION_SETUP_DEADLINE` | Wall-clock limit for peer resolution, metadata fetch and the first media chunk | `360` |
 | `STREAM_IDLE_TIMEOUT` | Abort a stream after this many seconds without progress; also caps a flood sleep, not the total download | `60` |
 | `MAX_CONCURRENT_STREAMS_TOTAL` | Process-wide active stream cap; `auto` scales to token count (min `16`), numeric overrides, `0` disables; overflow returns `429 + Retry-After` | `auto` (`16` min) |

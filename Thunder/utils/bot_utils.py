@@ -5,6 +5,7 @@ notifications that go to the owner or the log channel.
 """
 
 import asyncio
+import contextlib
 import hashlib
 import re
 import unicodedata
@@ -238,8 +239,11 @@ def run_in_background(work: Coroutine[Any, Any, None]) -> None:
 
 async def drain_background_tasks(grace: float) -> None:
     """Let running tasks finish for `grace` seconds, then cancel the rest."""
-    if background_tasks:
-        await asyncio.wait(background_tasks, timeout=grace)
+    with contextlib.suppress(TimeoutError):
+        async with asyncio.timeout(grace):
+            # Finished work may have started more, such as its log entry.
+            while background_tasks:
+                await asyncio.wait(background_tasks)
     await cancel_and_join(background_tasks)
 
 

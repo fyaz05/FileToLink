@@ -138,6 +138,18 @@ class RateLimiter:
         # Channel posts (negative IDs) are exempt: rejecting one silently loses its links.
         return user_id > 0 and self.user_queue_counts.get(user_id, 0) >= self.user_queue_limit
 
+    def reserve_place(self, user_id: int) -> bool:
+        """Count a request against its user's queue limit before it is queued."""
+        if self.at_user_queue_limit(user_id):
+            return False
+        self.user_queue_counts[user_id] = self.user_queue_counts.get(user_id, 0) + 1
+        return True
+
+    def _release_place(self, user_id: int) -> None:
+        count = self.user_queue_counts.pop(user_id, 0) - 1
+        if count > 0:
+            self.user_queue_counts[user_id] = count
+
     def is_owner(self, user_id: int) -> bool:
         return user_id == Var.OWNER_ID
 
@@ -266,7 +278,8 @@ class RateLimiter:
         logger.debug(f"Re-queued request for user {request_data['user_id']} to {queue_type} queue.")
         return True
 
-    async def add_to_queue(self, func: Callable, user_id: int, *args, **kwargs):
+    async def add_to_queue(self, func: Callable, user_id: int, *args, reserved: bool = False, **kwargs):
+        """Queue a request; `reserved` means reserve_place() already counted it."""
         if self.is_shutdown:
             raise RuntimeError("rate limiter is shut down")
         if not self.enabled:
@@ -279,10 +292,11 @@ class RateLimiter:
         async with self.request_lock:
             if self.is_shutdown:
                 raise RuntimeError("rate limiter is shut down")
-            if self.at_user_queue_limit(user_id):
+            if not reserved and not self.reserve_place(user_id):
                 raise UserQueueFullError("User queue limit reached")
             total_queued = len(self.request_queue) + len(self.priority_queue)
             if total_queued >= self.max_queue_size:
+                self._release_place(user_id)
                 raise QueueFullError("Queue is full")
 
             if is_priority:
@@ -292,7 +306,6 @@ class RateLimiter:
                 self.request_queue.append(request_data)
                 queue_name = "regular"
 
-            self.user_queue_counts[user_id] = self.user_queue_counts.get(user_id, 0) + 1
             logger.debug(f"Added request for user {user_id} to {queue_name} queue. Total queued: {total_queued + 1}")
             self.request_event.set()
 
@@ -300,6 +313,12 @@ class RateLimiter:
         """Run queued requests a few at a time, each user's one by one and in order."""
         logger.debug("Request executor started.")
         jobs: set[asyncio.Task[None]] = set()
+
+        def finished(job: asyncio.Task[None]) -> None:
+            # Wake the executor only once the slot is really free.
+            jobs.discard(job)
+            self.request_event.set()
+
         while not self._shutdown:
             try:
                 await self.request_event.wait()
@@ -330,7 +349,7 @@ class RateLimiter:
                 self._running_users.add(user_id)
                 job = asyncio.create_task(self._run_request(request_data, queue_type))
                 jobs.add(job)
-                job.add_done_callback(jobs.discard)
+                job.add_done_callback(finished)
             except asyncio.CancelledError:
                 logger.debug("Request executor cancelled, shutting down.")
                 for job in jobs:
@@ -364,12 +383,8 @@ class RateLimiter:
             logger.error(f"Error processing queued request for user {user_id}: {e}", exc_info=True)
         finally:
             self._running_users.discard(user_id)
-            async with self.request_lock:
-                if not requeued and user_id in self.user_queue_counts:
-                    self.user_queue_counts[user_id] -= 1
-                    if self.user_queue_counts[user_id] <= 0:
-                        self.user_queue_counts.pop(user_id, None)
-                self.request_event.set()
+            if not requeued:
+                self._release_place(user_id)
 
     async def _retry_after_flood(
         self, e: FloodWait | FloodPremiumWait, request_data: dict, queue_type: str
@@ -478,7 +493,7 @@ async def handle_rate_limited_request(bot: Client, message: Message, handler: Ca
                 await handler(bot, message, *args, **kwargs)
         return
 
-    if rate_limiter.at_user_queue_limit(user_id):
+    if not rate_limiter.reserve_place(user_id):
         await send_user_queue_full_message(bot, message)
         return
 
@@ -497,11 +512,8 @@ async def handle_rate_limited_request(bot: Client, message: Message, handler: Ca
             logger.error(f"Error sending queue notification for user {user_id}: {e}", exc_info=True)
 
     try:
-        await rate_limiter.add_to_queue(handler, user_id, bot, message, *args, **kwargs)
+        await rate_limiter.add_to_queue(handler, user_id, bot, message, *args, reserved=True, **kwargs)
         logger.debug(f"Request for user {user_id} queued.")
-    except UserQueueFullError:
-        # Reached while the notice was being sent.
-        await send_user_queue_full_message(bot, message, kwargs.get('notification_msg'))
     except QueueFullError:
         logger.warning(f"Queue full, request for user {user_id} rejected.")
         if not is_channel:
@@ -571,23 +583,17 @@ async def send_queue_notification(bot: Client, message: Message, is_priority: bo
     return await _send_notification(bot, message, template, **params)
 
 
-async def _refuse(
-    bot: Client, message: Message, template: str, notification_msg: Message | None, **params
-) -> None:
+async def send_queue_full_message(bot: Client, message: Message, notification_msg: Message | None = None):
     """Replace the "In Queue" notice, or send a new message if there is none to edit."""
     if notification_msg and message.from_user and await safe_edit_message(
-            notification_msg, await _notice_text(message.from_user.id, template, **params)):
+            notification_msg, await _notice_text(message.from_user.id, MSG_RATE_LIMIT_QUEUE_FULL)):
         return
-    await _send_notification(bot, message, template, **params)
+    await _send_notification(bot, message, MSG_RATE_LIMIT_QUEUE_FULL)
 
 
-async def send_queue_full_message(bot: Client, message: Message, notification_msg: Message | None = None):
-    await _refuse(bot, message, MSG_RATE_LIMIT_QUEUE_FULL, notification_msg)
-
-
-async def send_user_queue_full_message(bot: Client, message: Message, notification_msg: Message | None = None):
+async def send_user_queue_full_message(bot: Client, message: Message):
     user_id = message.from_user.id if message.from_user else "channel"
     logger.warning(f"Queue limit reached, request for user {user_id} rejected.")
     limit = rate_limiter.user_queue_limit
-    await _refuse(bot, message, MSG_RATE_LIMIT_USER_QUEUE_FULL, notification_msg,
-                  limit=limit, s1="s" if limit > 1 else "")
+    await _send_notification(
+        bot, message, MSG_RATE_LIMIT_USER_QUEUE_FULL, limit=limit, s1="s" if limit > 1 else "")

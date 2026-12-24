@@ -27,6 +27,10 @@ NON_OWNER_ID = Var.OWNER_ID + 1
 OTHER_NON_OWNER_ID = Var.OWNER_ID + 2
 
 
+async def not_authorized(_user_id):
+    return False
+
+
 @pytest.fixture
 def limiter(monkeypatch):
     """An enabled limiter with a small, predictable configuration."""
@@ -368,9 +372,6 @@ async def test_a_flooded_request_waits_in_the_queue_without_holding_a_slot(limit
 
     monkeypatch.setattr(module, "MAX_CONCURRENT_REQUESTS", 1)
     ran = []
-
-    async def not_authorized(_user_id):
-        return False
 
     async def flooded():
         ran.append("flooded")
@@ -923,9 +924,6 @@ async def test_every_batch_file_counts_toward_the_user_limit(limiter, monkeypatc
 
     assert await send_link_command(limiter, monkeypatch, user_id=NON_OWNER_ID, count=5) == [5]
 
-    async def not_authorized(_user_id):
-        return False
-
     monkeypatch.setattr(limiter, "is_authorized_user", not_authorized)
     # Five files at two per minute leave the next slot two minutes after the batch.
     assert await limiter.estimate_wait_time(NON_OWNER_ID) == pytest.approx(120.0)
@@ -995,9 +993,6 @@ async def test_batches_are_not_charged_for_the_owner_or_when_disabled(limiter, m
 @pytest.fixture
 def capped_limiter(limiter, monkeypatch):
     """Two queued requests per user; nobody is authorized."""
-    async def not_authorized(_user_id):
-        return False
-
     monkeypatch.setattr(limiter, "is_authorized_user", not_authorized)
     limiter.max_queue_size = 10
     limiter.max_queue_per_user = 2
@@ -1097,47 +1092,41 @@ async def test_a_finished_request_frees_its_place(capped_limiter, outcome):
     await capped_limiter.add_to_queue(noop, NON_OWNER_ID)
 
 
-@pytest.mark.parametrize("notice", ["not_sent", "editable", "uneditable", "missing"])
-async def test_a_user_at_the_queue_limit_is_told_once(capped_limiter, monkeypatch, notice):
-    """At the limit no "In Queue" notice is sent; one already sent when a race fills the queue is replaced."""
+async def test_a_burst_sends_only_the_notices_it_can_queue(capped_limiter, monkeypatch):
+    """Regression: every file got an "In Queue" notice, then most were edited to "queue full"."""
     from Thunder.utils import rate_limiter as rate_limiter_module
 
     sent = []
-    edits = []
 
-    async def fill_queue():
-        for _ in range(2):
-            await capped_limiter.add_to_queue(noop, NON_OWNER_ID)
-
-    async def edit_text(text):
-        if notice == "uneditable":
-            raise RuntimeError("message deleted")
-        edits.append(text)
-        return True
+    async def edit_text(_text):
+        pytest.fail("no notice should have to be corrected")
 
     async def send_message(*, text, **_kwargs):
         sent.append(text)
-        if notice != "not_sent" and len(sent) == 1:
-            await fill_queue()
-            if notice == "missing":
-                raise RuntimeError("send failed")
+        await asyncio.sleep(0.01)
         return SimpleNamespace(id=11, edit_text=edit_text)
 
     monkeypatch.setattr(rate_limiter_module, "rate_limiter", capped_limiter)
     for _ in range(2):
         await capped_limiter.check_limits(NON_OWNER_ID)
-    if notice == "not_sent":
-        await fill_queue()
     message = SimpleNamespace(
-        id=10, document=None, from_user=SimpleNamespace(id=NON_OWNER_ID), chat=SimpleNamespace(id=NON_OWNER_ID))
-    await handle_rate_limited_request(
+        id=10, from_user=SimpleNamespace(id=NON_OWNER_ID), chat=SimpleNamespace(id=NON_OWNER_ID))
+    await asyncio.gather(*(handle_rate_limited_request(
         cast(Client, SimpleNamespace(send_message=send_message)), cast(Message, message), noop)
-
-    refusals = [text for text in sent + edits if "2 queued requests per user" in text]
-    assert len(refusals) == 1
-    assert (len(sent), len(edits)) == {
-        "not_sent": (1, 0), "editable": (1, 1), "uneditable": (2, 0), "missing": (2, 0)}[notice]
+        for _ in range(12)))
+    assert sum("In Queue" in text for text in sent) == 2
+    assert sum("2 queued requests per user" in text for text in sent) == 10
     assert capped_limiter.user_queue_counts == {NON_OWNER_ID: 2}
+
+
+async def test_a_refused_request_gives_its_place_back(limiter, monkeypatch):
+    limiter.max_queue_size = 1
+    limiter.request_queue.append({"user_id": OTHER_NON_OWNER_ID})
+    monkeypatch.setattr(limiter, "is_authorized_user", not_authorized)
+    assert limiter.reserve_place(NON_OWNER_ID)
+    with pytest.raises(QueueFullError):
+        await limiter.add_to_queue(noop, NON_OWNER_ID, reserved=True)
+    assert limiter.user_queue_counts == {}
 
 
 async def run_executor(limiter, until):
@@ -1192,9 +1181,6 @@ async def test_running_requests_are_bounded(limiter, monkeypatch):
     limiter.max_queue_size = 20
     running = peak = done = 0
 
-    async def not_authorized(_user_id):
-        return False
-
     async def job():
         nonlocal running, peak, done
         running += 1
@@ -1206,8 +1192,10 @@ async def test_running_requests_are_bounded(limiter, monkeypatch):
     monkeypatch.setattr(limiter, "is_authorized_user", not_authorized)
     for offset in range(1, 11):
         await limiter.add_to_queue(job, Var.OWNER_ID + offset)
+    started = time.monotonic()
     await run_executor(limiter, lambda: done == 10)
     assert peak == module.MAX_CONCURRENT_REQUESTS
+    assert time.monotonic() - started < module.QUEUE_RECHECK_SECONDS, "a freed slot is refilled at once"
 
 
 async def test_cancelling_the_executor_cancels_running_requests(limiter):
@@ -1233,9 +1221,6 @@ async def test_cancelling_the_executor_cancels_running_requests(limiter):
 class TestWaitEstimate:
     @pytest.fixture(autouse=True)
     def clock(self, limiter, monkeypatch):
-        async def not_authorized(_user_id):
-            return False
-
         monkeypatch.setattr(limiter, "is_authorized_user", not_authorized)
         monkeypatch.setattr("Thunder.utils.rate_limiter.time.time", lambda: 1000.0)
 
@@ -1271,9 +1256,6 @@ async def test_a_full_queue_replaces_the_in_queue_notice(limiter, monkeypatch):
         sent.append(text)
         limiter.request_queue.extend({"user_id": NON_OWNER_ID + i} for i in range(5, 5 + limiter.max_queue_size))
         return SimpleNamespace(id=11, edit_text=edit_text)
-
-    async def not_authorized(_user_id):
-        return False
 
     monkeypatch.setattr(module, "rate_limiter", limiter)
     monkeypatch.setattr(limiter, "is_authorized_user", not_authorized)
@@ -1349,3 +1331,20 @@ async def test_shutdown_lets_background_work_finish_then_cancels_the_rest():
     await asyncio.wait_for(bot_utils.drain_background_tasks(0.2), 2)
     assert finished == ["short"]
     assert not bot_utils.background_tasks
+
+
+async def test_shutdown_waits_for_work_that_finishing_work_starts():
+    """Regression: the log entry of a request that finished during shutdown was dropped."""
+    logged = []
+
+    async def log():
+        await asyncio.sleep(0.01)
+        logged.append(True)
+
+    async def request():
+        await asyncio.sleep(0.01)
+        bot_utils.run_in_background(log())
+
+    bot_utils.run_in_background(request())
+    await bot_utils.drain_background_tasks(2)
+    assert logged == [True]

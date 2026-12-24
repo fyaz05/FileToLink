@@ -78,7 +78,12 @@ try:
     from Thunder.utils.logger import logger
     from Thunder.utils.messages import MSG_ADMIN_RESTART_DONE
     from Thunder.utils.rate_limiter import rate_limiter, request_executor
-    from Thunder.utils.restart import arm as arm_restart, exec_restart, restart_requested
+    from Thunder.utils.restart import (
+        arm as arm_restart,
+        cancel_restart,
+        exec_restart,
+        restart_requested,
+    )
     from Thunder.utils.shortener import (
         begin_close_shortener,
         cancel_shortener_close,
@@ -606,6 +611,9 @@ async def _start_services(resources: dict):
     print_banner()
     print("╔════════════════ INITIALIZING BOT SERVICES ════════════════╗")
 
+    if Var.SLEEP_THRESHOLD >= DEFAULT_MAX_FLOOD_WAIT_SECONDS:
+        logger.warning(
+            f"SLEEP_THRESHOLD is {Var.SLEEP_THRESHOLD}, so long Telegram waits cannot be limited. Set it to 30.")
     report = preflight.Report()
     prewarm = start_prewarm()
     resources["prewarm"] = prewarm
@@ -856,6 +864,7 @@ def _install_sigterm_handler(loop: asyncio.AbstractEventLoop, task: asyncio.Task
     def _handle_sigterm(_signum, _frame):
         nonlocal triggered
         global _SIGTERM_RECEIVED
+        cancel_restart()
         if not triggered and not task.done():
             triggered = True
             _SIGTERM_RECEIVED = True
@@ -865,12 +874,18 @@ def _install_sigterm_handler(loop: asyncio.AbstractEventLoop, task: asyncio.Task
     return previous
 
 
+def _handle_sigint(signum, frame):
+    cancel_restart()
+    signal.default_int_handler(signum, frame)
+
+
 if __name__ == "__main__":
     main_task = None
     previous_sigterm = None
     try:
         main_task = LOOP.create_task(start_services())
         previous_sigterm = _install_sigterm_handler(LOOP, main_task)
+        signal.signal(signal.SIGINT, _handle_sigint)
         arm_restart(main_task.cancel)
         LOOP.run_until_complete(main_task)
     except asyncio.CancelledError:
@@ -892,7 +907,7 @@ if __name__ == "__main__":
         _cancel_and_drain(main_task)
         _close_loop(LOOP)
 
-    if restart_requested() and not _SIGTERM_RECEIVED:
+    if restart_requested():
         print("   ▶ Restarting...", flush=True)
         try:
             exec_restart()

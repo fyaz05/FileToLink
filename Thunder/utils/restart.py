@@ -1,5 +1,6 @@
 """Restart the process after a normal shutdown."""
 
+import contextlib
 import os
 import shutil
 import sys
@@ -28,23 +29,22 @@ def request_restart() -> bool:
     return True
 
 
+def cancel_restart() -> None:
+    """Being told to stop wins over an earlier /restart."""
+    global _requested
+    _requested = False
+
+
 def restart_requested() -> bool:
     return _requested
 
 
 def _flush_for_exec() -> None:
     """Drain queued logs and stdio buffers before os.execv replaces this process."""
-    try:
-        if getattr(listener, "_thread", None) is not None:
-            listener.stop()
-    except Exception:
-        pass
+    listener.stop()
     for stream in (sys.stdout, sys.stderr):
-        if stream is not None:
-            try:
-                stream.flush()
-            except Exception:
-                pass
+        with contextlib.suppress(Exception):
+            stream.flush()
 
 
 def exec_restart() -> None:

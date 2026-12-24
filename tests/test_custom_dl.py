@@ -620,7 +620,7 @@ async def test_invalid_message_evicts_a_re_cached_entry(sleeps):
         async def invoke(self, rpc, sleep_threshold=None, **_kwargs):
             if self.fail:
                 assert self.streamer is not None
-                self.streamer._remember_message(42, self.stale)
+                self.streamer._message_cache.set(42, self.stale)
                 raise MessageIdInvalid()
             return await super().invoke(rpc, sleep_threshold)
 
@@ -882,3 +882,13 @@ async def test_reset_connections_closes_idle_media_sessions(fails):
     streamer = streamer_for(PooledClient(1))
     await streamer.reset_connections()
     assert calls == [0]
+
+
+async def test_an_internal_error_is_not_reported_as_a_missing_file(monkeypatch):
+    """Regression: any unexpected error became "not found", which also blocks a fallback link for a while."""
+    async def broken(*_args, **_kwargs):
+        raise KeyError("bug")
+
+    monkeypatch.setattr(custom_dl, "fetch_message", broken)
+    with pytest.raises(KeyError):
+        await streamer_for(FloodingClient(1)).get_message(42)

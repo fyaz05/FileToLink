@@ -676,7 +676,7 @@ async def test_secondary_member_failure_makes_no_history_call(monkeypatch, error
     real_create_task = asyncio.create_task
 
     def recording_create_task(coro, *args, **kwargs):
-        created.append(getattr(coro, "__qualname__", ""))
+        created.append(coro)
         return real_create_task(coro, *args, **kwargs)
 
     monkeypatch.setattr(preflight.asyncio, "create_task", recording_create_task)
@@ -684,7 +684,7 @@ async def test_secondary_member_failure_makes_no_history_call(monkeypatch, error
     results = await preflight.check_secondary_client(client, "MULTI_TOKEN1", CHANNEL)
     assert len(results) == 1
     assert results[0][0] == status
-    assert not any("read_history" in name for name in created)
+    assert len(created) == 1, "only the membership lookup"
 
 
 async def test_secondary_member_failure_cancels_blocked_history():

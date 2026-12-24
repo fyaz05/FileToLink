@@ -109,6 +109,8 @@ async def stop(self, *_args, **_kwargs):
     if scenario == "restart-after-terminated":
         events.append("accepted" if restart.request_restart() else "refused")
     self.is_connected = self.is_initialized = False
+    if scenario == "interrupted-after-restart":
+        signal.raise_signal(signal.SIGINT)
 
 
 pyrogram.Client.start, pyrogram.Client.stop = start, stop
@@ -158,11 +160,13 @@ print("EVENTS", events)
 @pytest.mark.parametrize(("scenario", "events"), [
     ("restart", ["stopped", "replaced"]),
     ("terminated-after-restart", ["stopped"]),
+    ("interrupted-after-restart", ["stopped"]),
     ("restart-after-terminated", ["stopped", "refused"]),
 ])
 def test_the_running_bot_is_replaced_only_when_nobody_asked_it_to_stop(tmp_path, scenario, events):
     """Regression: /restart during a service manager's shutdown started the bot again."""
-    env = {**os.environ, "LOG_DIR": str(tmp_path / "logs"), "SESSION_DIR": str(tmp_path / "sessions")}
+    env = {**os.environ, "LOG_DIR": str(tmp_path / "logs"), "SESSION_DIR": str(tmp_path / "sessions"),
+           "SLEEP_THRESHOLD": "600"}
     result = subprocess.run(
         [sys.executable, "-c", END_TO_END, scenario], cwd=REPO, env=env,
         capture_output=True, timeout=60, encoding="utf-8", errors="replace")
@@ -170,3 +174,4 @@ def test_the_running_bot_is_replaced_only_when_nobody_asked_it_to_stop(tmp_path,
     assert f"EVENTS {events}" in result.stdout
     assert "Bot commands could not be set" in result.stdout
     assert "Bot commands set successfully" not in result.stdout
+    assert "SLEEP_THRESHOLD is 600" in result.stdout

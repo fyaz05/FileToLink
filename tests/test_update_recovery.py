@@ -667,11 +667,14 @@ def test_an_unchanged_upstream_skips_the_work_only_after_a_verified_update(tmp_p
     assert update() is True
     assert len(installs) == 2, "nothing changed since the verified update"
 
+    git("branch", "backup/main", cwd=upstream)
     (upstream / "a.txt").write_text("2", encoding="utf-8")
     git("commit", "-qam", "2", cwd=upstream)
     assert update() is True
     assert len(installs) == 3
-    assert (app / "a.txt").read_text(encoding="utf-8") == "2"
+    assert (app / "a.txt").read_text(encoding="utf-8") == "2", "backup/main must not be mistaken for main"
+    assert update() is True
+    assert len(installs) == 3
 
     assert module._run_update(str(upstream), "main") is True
     assert len(installs) == 4, "a manual run repairs the environment"

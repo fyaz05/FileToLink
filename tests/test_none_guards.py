@@ -73,6 +73,11 @@ class FakeCursor:
         pass
 
 
+async def run_now(bot, message, handler, **_kwargs):
+    """Stands in for handle_rate_limited_request."""
+    await handler(bot, message)
+
+
 def document_message(message_id: int) -> Message:
     document = Document(file_id="f", file_unique_id="u", file_name="a.bin")
     return Message(id=message_id, media=MessageMediaType.DOCUMENT, document=document)
@@ -347,9 +352,6 @@ def stub_link_handler(monkeypatch, *, user_exists):
     async def no_shortener(client, message):
         return False
 
-    async def run_now(bot, message, handler, **_kwargs):
-        await handler(bot, message)
-
     class FakeDB:
         async def is_user_exist(self, user_id):
             return user_exists
@@ -366,9 +368,6 @@ async def test_a_link_request_without_a_chat_id_is_ignored(monkeypatch, chat):
     async def fail_if_called(client, message):
         validate_calls.append(message)
         return False
-
-    async def run_now(bot, message, handler, **_kwargs):
-        await handler(bot, message)
 
     admin_calls = []
 
@@ -2312,9 +2311,6 @@ async def test_channel_receive_handler_skips_double_forward_when_uniqid_present(
         fwd_calls.append(m)
         return None
 
-    async def run_now(bot, message, handler, **_kwargs):
-        await handler(bot, message)
-
     monkeypatch.setattr(Var, "CHANNEL", True)
     monkeypatch.setattr(Var, "BANNED_CHANNELS", set())
     monkeypatch.setattr(stream, "db", FakeChannelDB())
@@ -2365,9 +2361,6 @@ async def test_channel_receive_handler_skips_gen_links_when_stored_msg_lacks_uni
         gen_calls.append(True)
         return {"online_link": "x", "stream_link": "y", "media_name": "n", "media_size": "1 B"}
 
-    async def run_now(bot, message, handler, **_kwargs):
-        await handler(bot, message)
-
     monkeypatch.setattr(Var, "CHANNEL", True)
     monkeypatch.setattr(Var, "BANNED_CHANNELS", set())
     monkeypatch.setattr(stream, "db", FakeChannelDB())
@@ -2402,9 +2395,6 @@ async def test_private_receive_handler_ignores_anonymous_message(monkeypatch):
     async def fail_validate(*_args, **_kwargs):
         called.append("validate")
         return False
-
-    async def run_now(bot, message, handler, **_kwargs):
-        await handler(bot, message)
 
     monkeypatch.setattr(stream, "validate_request_common", fail_validate)
     monkeypatch.setattr(stream, "handle_rate_limited_request", run_now)

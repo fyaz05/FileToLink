@@ -229,7 +229,8 @@ class ByteStreamer:
                         self._evict_message(message_id)
                     if isinstance(e, RETRYABLE_STREAM_ERRORS) and not isinstance(e, MISSING_FILE_ERRORS):
                         raise StreamRetryable(2, f"Telegram did not answer ({type(e).__name__})") from e
-                    logger.debug(f"Error fetching message {message_id}: {e}", exc_info=True)
+                    if not isinstance(e, MISSING_FILE_ERRORS):
+                        raise  # Our own fault, not proof that the file is gone.
                     raise FileNotFound(f"Message {message_id} not found") from e
 
             if not message or not message.media:

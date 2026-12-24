@@ -356,8 +356,10 @@ def _preflight(repo: str, branch: str) -> bool | str | None:
         return False
 
     current = (head.stdout or b"").strip()
-    upstream = (check.stdout or b"").split(maxsplit=1)[:1]
-    if current and upstream == [current] and _read_verified() == _verified_state(current):
+    # The pattern also matches branches such as backup/main.
+    wanted = os.fsencode(f"refs/heads/{branch}")
+    heads = [line.split() for line in (check.stdout or b"").splitlines()]
+    if [current, wanted] in heads and _read_verified() == _verified_state(current):
         return _UP_TO_DATE
     return True
 
@@ -912,9 +914,9 @@ def _release_lock(fd: int) -> None:
 def _forget_verified() -> None:
     """Dependencies are about to change, so the last check no longer counts."""
     try:
-        remove(_VERIFIED)
-    except FileNotFoundError:
-        pass
+        Path(_VERIFIED).unlink(missing_ok=True)
+    except NotADirectoryError:
+        pass  # A worktree's .git is a file, so nothing was recorded.
     except OSError as e:
         logger.warning(f"Could not clear the verified commit: {e}")
 

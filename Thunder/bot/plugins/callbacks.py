@@ -42,7 +42,9 @@ def _message(callback_query: CallbackQuery) -> Message:
 async def _answer_error(callback_query: CallbackQuery) -> None:
     """Best-effort error alert when a callback fails."""
     try:
-        await with_flood_retry(lambda: callback_query.answer("An error occurred. Please try again.", show_alert=True))
+        await with_flood_retry(
+            lambda: callback_query.answer("An error occurred. Please try again.", show_alert=True)
+        )
     except Exception as e:
         logger.error(f"Error sending callback error alert: {e}", exc_info=True)
 
