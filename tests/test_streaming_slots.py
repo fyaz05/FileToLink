@@ -1484,10 +1484,10 @@ async def test_global_cap_overflow_returns_429_with_headers_and_no_work(server, 
     assert holder["streamer"].get_message_calls == []
     assert holder["streamer"].stream_calls == []
     assert work_loads[0] == 1
-    assert warnings == []
+    assert warnings == ["Stream refused: at the limit of 1 streams"]
 
 
-async def test_per_client_saturation_returns_503_before_global_cap(server, monkeypatch):
+async def test_per_client_saturation_returns_503_before_global_cap(server, monkeypatch, log):
     base, holder = server
     monkeypatch.setattr(Var, "MAX_CONCURRENT_STREAMS_TOTAL", 1)
     work_loads[0] = sr.MAX_CONCURRENT_PER_CLIENT
@@ -1498,6 +1498,8 @@ async def test_per_client_saturation_returns_503_before_global_cap(server, monke
             await response.read()
     assert holder["streamer"].get_message_calls == []
     assert work_loads[0] == sr.MAX_CONCURRENT_PER_CLIENT
+    assert [r.getMessage() for r in log.records if r.levelname == "WARNING"] == [
+        "Stream refused: all bots are at capacity"]
 
 
 async def test_global_cap_zero_disables_check_on_the_route(server, monkeypatch):

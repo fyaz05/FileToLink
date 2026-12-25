@@ -488,7 +488,8 @@ To add more environment variables after deployment, use the Koyeb dashboard unde
 
 <a href="https://colab.research.google.com/github/fyaz05/Resources/blob/main/FileToLink/FileToLink_Heroku_Deploy.ipynb"><img src="https://colab.research.google.com/assets/colab-badge.svg" alt="Open In Colab" height="40"></a>
 
-Deploy a branch or your own fork. Manual steps below.
+Deploy a branch or your own fork.
+Manual steps below.
 
 > **Note:** Cedar only; Fir does not support the `container` stack.
 
@@ -498,10 +499,11 @@ Deploy a branch or your own fork. Manual steps below.
    heroku create your-app-name --region eu
    heroku stack:set container
    ```
+   Note the address `heroku create` prints; new apps get a random suffix, as in step 3.
 3. Set config vars (changing one restarts the app; `PORT` is injected — do not set it):
    ```bash
    heroku config:set API_ID="your_id" API_HASH="your_hash" BOT_TOKEN="your_token" \
-     BIN_CHANNEL="-100xxx" OWNER_ID="your_id" FQDN="your-app-name.herokuapp.com" \
+     BIN_CHANNEL="-100xxx" OWNER_ID="your_id" FQDN="your-app-name-1234567890ab.herokuapp.com" \
      HAS_SSL="True" HIDE_PORT="True"
    ```
    Or upload an entire local `config.env` (including MongoDB `&` URLs; Heroku's dynamic `PORT` still overrides `config.env`):
@@ -521,7 +523,7 @@ Deploy a branch or your own fork. Manual steps below.
 7. A dyno restart keeps the current image: there is no `.git`, so self-update is
    skipped. Push updated code and redeploy.
 
-> **Heroku:** HTTPS via `FQDN=app.herokuapp.com` + `HAS_SSL=True`; `PORT` is injected, `USER`/`EXPOSE` ignored, UID is non-root. `SIGTERM`→`SIGKILL` is ~30s (R12): cleanup caps (~25s total incl. 2s DB + 2s shortener reserves) reduce risk, not eliminate it. `/tmp/thunder` is ephemeral. See [Configuration](#configuration).
+> **Heroku:** HTTPS via `FQDN` set to the address from `heroku domains` + `HAS_SSL=True` (`FQDN` is optional with [dyno metadata](https://devcenter.heroku.com/articles/dyno-metadata) enabled); `PORT` is injected, `USER`/`EXPOSE` ignored, UID is non-root. `SIGTERM`→`SIGKILL` is ~30s (R12): cleanup caps (~25s total incl. 2s DB + 2s shortener reserves) reduce risk, not eliminate it. `/tmp/thunder` is ephemeral. See [Configuration](#configuration).
 
 ## Reverse Proxy Setup
 
