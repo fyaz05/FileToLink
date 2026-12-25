@@ -10,12 +10,11 @@ PLATFORM_HOST_VARIABLES = (
     "KOYEB_PUBLIC_DOMAIN",
     "RENDER_EXTERNAL_URL",
     "RAILWAY_PUBLIC_DOMAIN",
-    "HEROKU_APP_NAME",
+    "HEROKU_APP_DEFAULT_DOMAIN_NAME",
     "FLY_APP_NAME",
     "WEBSITE_HOSTNAME",  # Azure App Service
 )
 
-HEROKU_SUFFIX = ".herokuapp.com"
 FLY_SUFFIX = ".fly.dev"
 
 
@@ -26,9 +25,6 @@ def platform_host_source(environ=None) -> tuple[str | None, str | None]:
         value = strip_matching_quotes(env.get(name) or "")
         if not value:
             continue
-        if name == "HEROKU_APP_NAME":
-            trimmed = value.rstrip("/.")
-            return name, value if trimmed.lower().endswith(HEROKU_SUFFIX) else f"{value}{HEROKU_SUFFIX}"
         if name == "FLY_APP_NAME":
             trimmed = value.rstrip("/.")
             return name, value if trimmed.lower().endswith(FLY_SUFFIX) else f"{value}{FLY_SUFFIX}"

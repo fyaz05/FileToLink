@@ -19,7 +19,7 @@ _TELEGRAM = {
 # Warnings grouped only with exact copies of themselves.
 _REPEATED = re.compile(
     r"Unable to connect due to network issues|Server sent transport error: "
-    r"|Queue full, request for user |Queue limit reached, request for user ")
+    r"|Stream refused: |Queue full, request for user |Queue limit reached, request for user ")
 _LOGGERS = frozenset({
     "ThunderBot", "pyrogram.client", "pyrogram.session.session", "pyrogram.connection.connection"})
 

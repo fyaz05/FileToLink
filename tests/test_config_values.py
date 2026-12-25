@@ -29,7 +29,7 @@ GOOD = {
 
 PLATFORM_VARIABLES = {
     "KOYEB_PUBLIC_DOMAIN", "RENDER_EXTERNAL_URL", "RAILWAY_PUBLIC_DOMAIN",
-    "HEROKU_APP_NAME", "FLY_APP_NAME", "WEBSITE_HOSTNAME",
+    "HEROKU_APP_DEFAULT_DOMAIN_NAME", "FLY_APP_NAME", "WEBSITE_HOSTNAME",
     "CONFIG_FILE", "CONFIG_ENV_B64",
 }
 WZGRAM_VARIABLES = {
@@ -647,12 +647,18 @@ def test_platform_hosts_are_normalised_like_any_other_value():
         ("RAILWAY_PUBLIC_DOMAIN", "https://my-app.up.railway.app/"): "my-app.up.railway.app",
         ("WEBSITE_HOSTNAME", "my-app.azurewebsites.net"): "my-app.azurewebsites.net",
         ("FLY_APP_NAME", "thunder-app"): "thunder-app.fly.dev",
-        ("HEROKU_APP_NAME", "thunder"): "thunder.herokuapp.com",
+        ("HEROKU_APP_DEFAULT_DOMAIN_NAME", "thunder-1234567890ab.herokuapp.com"):
+            "thunder-1234567890ab.herokuapp.com",
     }
     for (variable, supplied), expected in cases.items():
         resolved = resolve_public_host_source("", None, "0.0.0.0", {variable: supplied})[0]
         assert resolved == expected, f"{variable}={supplied} -> {resolved}"
         assert "://" not in resolved, "a scheme must never reach the URL builder"
+
+
+def test_a_heroku_app_name_is_not_used_as_a_host():
+    """Regression: new apps have a random suffix, so the guess gave broken links."""
+    assert resolve_public_host_source("", None, "0.0.0.0", {"HEROKU_APP_NAME": "thunder"})[0] == "0.0.0.0"
 
 
 def test_a_configured_fqdn_beats_the_platform_value():
@@ -1187,18 +1193,10 @@ def test_public_host_avoids_double_suffix_and_detects_ipv4_mapped_bind(monkeypat
 
     for key in (
         "KOYEB_PUBLIC_DOMAIN", "RENDER_EXTERNAL_URL", "RAILWAY_PUBLIC_DOMAIN",
-        "HEROKU_APP_NAME", "FLY_APP_NAME", "WEBSITE_HOSTNAME",
+        "HEROKU_APP_DEFAULT_DOMAIN_NAME", "FLY_APP_NAME", "WEBSITE_HOSTNAME",
     ):
         monkeypatch.delenv(key, raising=False)
-    monkeypatch.setenv("HEROKU_APP_NAME", ' "my-app.herokuapp.com" ')
-    assert public_host.platform_host_source() == ("HEROKU_APP_NAME", "my-app.herokuapp.com")
-    monkeypatch.setenv("HEROKU_APP_NAME", "my-app.herokuapp.com/")
-    assert public_host.platform_host_source() == ("HEROKU_APP_NAME", "my-app.herokuapp.com/")
-    assert public_host.resolve_public_host_source("", None, "0.0.0.0")[0] == "my-app.herokuapp.com"
-    monkeypatch.setenv("HEROKU_APP_NAME", "my-app.herokuapp.com.")
-    assert public_host.platform_host_source() == ("HEROKU_APP_NAME", "my-app.herokuapp.com.")
-    monkeypatch.delenv("HEROKU_APP_NAME")
-    monkeypatch.setenv("FLY_APP_NAME", "my-fly.fly.dev")
+    monkeypatch.setenv("FLY_APP_NAME", ' "my-fly.fly.dev" ')
     assert public_host.platform_host_source() == ("FLY_APP_NAME", "my-fly.fly.dev")
     monkeypatch.setenv("FLY_APP_NAME", "my-fly.fly.dev/")
     assert public_host.platform_host_source() == ("FLY_APP_NAME", "my-fly.fly.dev/")

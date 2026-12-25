@@ -64,6 +64,7 @@ def test_repeats_become_one_summary(grouper, clock):
     (CLIENT, "Media pool for DC 4 is short by 2 session(s): timed out"),
     (SESSION, "Server sent transport error: 429 (transport flood)"),
     ("ThunderBot", "Queue full, request for user 5 rejected."),
+    ("ThunderBot", "Stream refused: all bots are at capacity"),
     ("ThunderBot", "Queue limit reached, request for user 5 rejected."),
 ])
 def test_each_bulk_warning_is_grouped(grouper, name, message):
