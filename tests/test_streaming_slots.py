@@ -5,18 +5,20 @@ the assertions cover the path a user actually takes rather than a mock of it.
 """
 import asyncio
 import gzip
+import logging
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 import aiohttp
 import pytest
 from aiohttp import web
+from aiohttp.http_exceptions import BadHttpMethod
 from bson.errors import InvalidBSON
 from pymongo.errors import PyMongoError
 from pyrogram.errors import AuthKeyUnregistered, FloodWait
 
 from Thunder.bot import multi_clients, work_loads
-from Thunder.server import stream_routes as sr
+from Thunder.server import _trim_server_errors, stream_routes as sr
 from Thunder.server.exceptions import FileNotFound, InvalidHash, StreamRetryable, StreamThrottled
 from Thunder.utils.bot_utils import build_fallback_token
 from Thunder.utils.flood_wait import Deadline, FloodBudget
@@ -918,6 +920,71 @@ async def test_player_asset_negotiation_and_conditional_requests(server, asset_n
             async with session.get(f"{root}/assets/{blocked}") as missing_resp:
                 assert missing_resp.status == 404
                 await missing_resp.read()
+
+
+@pytest.fixture
+def log(caplog):
+    """Records of the application and web server loggers."""
+    sr.logger.addHandler(caplog.handler)
+    yield caplog
+    sr.logger.removeHandler(caplog.handler)
+
+
+@pytest.mark.parametrize(("range_header", "status"), [("bytes=x-", 400), (f"bytes={FILE_SIZE}-", 416)])
+async def test_a_bad_range_is_not_a_warning(server, log, range_header, status):
+    """Regression: any visitor could fill the log with bad range requests."""
+    base, _ = server
+    async with aiohttp.ClientSession() as session:
+        async with session.get(base, headers={"Range": range_header}) as response:
+            assert response.status == status
+    await wait_for_release()
+    assert [r for r in log.records if r.levelname != "DEBUG"] == []
+
+
+async def test_a_short_transfer_is_logged_once(server, log):
+    """Regression: aiohttp logged it again with a traceback."""
+    base, holder = server
+    holder["streamer"] = FakeStreamer("short")
+    async with aiohttp.ClientSession() as session:
+        with pytest.raises(aiohttp.ClientPayloadError):
+            async with session.get(base) as response:
+                await response.read()
+    await wait_for_release()
+    messages = [r.getMessage() for r in log.records if r.levelname != "DEBUG"]
+    assert len(messages) == 1
+    assert "Short transfer" in messages[0]
+
+
+async def test_a_mid_stream_failure_keeps_its_traceback(server, log):
+    base, holder = server
+    holder["streamer"] = FakeStreamer("fail_mid")
+    async with aiohttp.ClientSession() as session:
+        with pytest.raises(aiohttp.ClientPayloadError):
+            async with session.get(base) as response:
+                await response.read()
+    await wait_for_release()
+    assert [r.levelname for r in log.records if r.name == "aiohttp.server" and r.exc_info] == ["ERROR"]
+
+
+async def test_a_malformed_request_is_one_line(server, log):
+    """Regression: each one logged a traceback."""
+    address = urlsplit(server[0])
+    reader, writer = await asyncio.open_connection(address.hostname, address.port)
+    writer.write(b"GET / HTTP/1.1\r\nHost: a\r\nbad header\r\n\r\n")
+    assert b" 400 " in await reader.readline()
+    writer.close()
+    [record] = [r for r in log.records if r.name == "aiohttp.server" and r.levelname != "DEBUG"]
+    assert record.levelname == "WARNING"
+    assert record.exc_info is None
+    assert "malformed request" in record.getMessage()
+
+
+def test_a_debug_record_is_not_promoted():
+    """Regression: aiohttp logs non-HTTP traffic at debug level."""
+    record = logging.LogRecord(
+        "aiohttp.server", logging.DEBUG, "", 0, "Error", None, (BadHttpMethod, BadHttpMethod("x"), None))
+    assert _trim_server_errors(record)
+    assert record.levelno == logging.DEBUG
 
 
 async def test_unsatisfiable_range_returns_416(server):

@@ -5,6 +5,10 @@ class InvalidHash(Exception):
 class FileNotFound(Exception):
     pass
 
+class ShortTransfer(ConnectionResetError):
+    """The source ended before the promised length; logged where it is raised."""
+
+
 class StreamRetryable(Exception):
     """The file exists but cannot be served right now; retry after the given delay."""
 

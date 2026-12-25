@@ -17,6 +17,7 @@ from pathlib import Path
 from urllib.parse import unquote_plus
 
 from Thunder.utils.config_values import clean_bot_token, clean_env_str
+from Thunder.utils.log_groups import LogGrouper
 
 _default_log_dir = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "logs"
@@ -44,9 +45,41 @@ SENTINEL_TIMEOUT_SECONDS = 5.0
 
 
 class _Listener(QueueListener):
+    """Write queued records, grouping bulk repeats.
+
+    Grouping happens here, not in a logger filter or level: custom_dl reads wzgram's flood
+    warnings as they are logged.
+    """
+
+    def __init__(self, records: queue.Queue, *handlers: logging.Handler) -> None:
+        super().__init__(records, *handlers, respect_handler_level=True)
+        self._records = records
+        self._grouper = LogGrouper()
+
+    def dequeue(self, block: bool) -> logging.LogRecord:
+        while True:
+            if self._grouper.remaining() == 0:
+                self._write_summaries()
+            try:
+                return self._records.get(block, self._grouper.remaining())
+            except queue.Empty:
+                continue
+
+    def handle(self, record: logging.LogRecord) -> None:
+        if self._grouper.admit(record):
+            super().handle(record)
+
+    def _write_summaries(self) -> None:
+        for record in self._grouper.flush():
+            super().handle(record)
+
+    def stop(self) -> None:
+        super().stop()
+        self._write_summaries()
+
     def enqueue_sentinel(self) -> None:
         """Wait for room; the default raises queue.Full at once."""
-        log_queue.put(None, timeout=SENTINEL_TIMEOUT_SECONDS)
+        self._records.put(None, timeout=SENTINEL_TIMEOUT_SECONDS)
 
 
 def _looks_like_mongo_host(segment: str) -> bool:
@@ -284,7 +317,7 @@ if _console_stream is not None:
         console_handler.stream.reconfigure(encoding="utf-8", errors="replace")
     handlers.append(console_handler)
 
-listener = _Listener(log_queue, *handlers, respect_handler_level=True)
+listener = _Listener(log_queue, *handlers)
 listener.start()
 
 logger = logging.getLogger("ThunderBot")

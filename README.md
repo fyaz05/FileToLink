@@ -681,6 +681,11 @@ A: Your browser likely doesn't support the file's audio or video format (codec).
 **Q: Why does the bot sometimes become unresponsive?**
 A: Likely a **Telegram Flood Wait**: Telegram temporarily limits accounts making too many requests. The bot pauses automatically and resumes once the limit lifts.
 
+**Q: The log shows `Connection closed by the server` or `Waiting for N seconds`. Is something broken?**
+A: Not if downloads work. Telegram is limiting downloads, or connections to it are dropping, and the bot retries.
+Repeats are counted in one `Telegram repeats, last 60s: ...` line. If downloads are slow, use fewer
+parallel connections and make sure no other deployment uses the same bot tokens.
+
 **Q: On shutdown I see `Task was destroyed but it is pending!` — is something broken?**
 A: Not if `✓ Database connection closed` printed first. The warning comes from
 library session workers closing during teardown.
